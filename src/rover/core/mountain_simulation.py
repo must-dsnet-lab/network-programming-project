@@ -1,0 +1,231 @@
+"""Fixed-step vehicle and contact model for the local mountain-road prototype."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from math import atan, ceil, cos, hypot, isfinite, pi, remainder, sin, tau
+
+from rover.core.driving import DriveInput
+from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
+
+
+MAX_STEP_S = 0.02
+PLAYER_START_M = 7.0
+PLAYER_LATERAL_M = -0.95
+ONCOMING_LATERAL_M = 1.45
+ONCOMING_SPEED_MPS = 1.6
+DRIVE_SPEED_MPS = 5.0
+EMPTY_ACCEL_MPS2 = 2.4
+COAST_DECEL_MPS2 = 0.24
+BRAKE_DECEL_MPS2 = 3.6
+
+type Point = tuple[float, float]
+type Footprint = tuple[Point, ...]
+
+
+@dataclass(frozen=True)
+class TruckDimensions:
+    length_m: float
+    width_m: float
+
+
+# These use the selected body dimensions. Mass and turning radius below are
+# prototype tuning values until the driving model is calibrated.
+LARGE_TRUCK = TruckDimensions(9.243, 2.60)
+SMALL_TRUCK = TruckDimensions(4.92, 1.80)
+LARGE_TURN_RADIUS_M = 12.0
+LARGE_EMPTY_MASS_KG = 15_000.0
+AGGREGATE_MASS_KG = 8_000.0
+
+
+@dataclass(frozen=True)
+class TruckState:
+    x_m: float
+    y_m: float
+    z_m: float
+    heading_rad: float
+    speed_mps: float
+    s_m: float
+    lateral_m: float
+    dimensions: TruckDimensions
+    pitch_rad: float = 0.0
+
+
+def _at_road_point(
+    point: RoadPoint, lateral_m: float, dimensions: TruckDimensions, *, reverse: bool = False,
+) -> TruckState:
+    x_m, y_m = point.offset_xy(lateral_m)
+    return TruckState(
+        x_m, y_m, point.z_m, point.heading_rad + (pi if reverse else 0), 0.0,
+        point.s_m, lateral_m, dimensions,
+    )
+
+
+def _footprint(truck: TruckState) -> Footprint:
+    half_length = truck.dimensions.length_m / 2
+    half_width = truck.dimensions.width_m / 2
+    forward_x, forward_y = cos(truck.heading_rad), sin(truck.heading_rad)
+    return tuple(
+        (truck.x_m + length * forward_x - width * forward_y,
+         truck.y_m + length * forward_y + width * forward_x)
+        for length, width in (
+            (half_length, half_width), (-half_length, half_width),
+            (-half_length, -half_width), (half_length, -half_width),
+        )
+    )
+
+
+def _edges(points: Footprint) -> Iterator[tuple[Point, Point]]:
+    return zip(points, points[1:] + points[:1])
+
+
+def _has_separating_axis(first: Footprint, second: Footprint) -> bool:
+    for start, end in _edges(first):
+        axis_x, axis_y = end[1] - start[1], start[0] - end[0]
+        a = [x * axis_x + y * axis_y for x, y in first]
+        b = [x * axis_x + y * axis_y for x, y in second]
+        if max(a) < min(b) or max(b) < min(a):
+            return True
+    return False
+
+
+def _point_segment_distance(point: Point, start: Point, end: Point) -> float:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    px, py = point[0] - start[0], point[1] - start[1]
+    fraction = max(0.0, min(1.0, (px * dx + py * dy) / (dx * dx + dy * dy)))
+    return hypot(px - fraction * dx, py - fraction * dy)
+
+
+def _vehicle_clearance(first: Footprint, second: Footprint) -> float:
+    if not (_has_separating_axis(first, second) or _has_separating_axis(second, first)):
+        return 0.0
+    return min(
+        _point_segment_distance(point, start, end)
+        for points, polygon in ((first, second), (second, first))
+        for point in points
+        for start, end in _edges(polygon)
+    )
+
+
+class MountainSimulation:
+    """A manually driven large truck sharing one road with a scripted small truck."""
+
+    def __init__(
+        self, road: MountainRoad | None = None, *, small_truck: bool = True, loaded: bool = True,
+    ) -> None:
+        self.road = prototype_road() if road is None else road
+        self.loaded = loaded
+        self._has_oncoming = small_truck
+        self.reset()
+
+    def reset(self) -> None:
+        self.truck = _at_road_point(self.road.at(PLAYER_START_M), PLAYER_LATERAL_M, LARGE_TRUCK)
+        self.oncoming = (
+            _at_road_point(
+                self.road.at(self.road.bay_start_m + 6.0), ONCOMING_LATERAL_M, SMALL_TRUCK,
+                reverse=True,
+            )
+            if self._has_oncoming else None
+        )
+        self.elapsed_s = 0.0
+        self.closest_clearance_m: float | None = None
+        self.closest_clearance_station_m: float | None = None
+        self.collision: str | None = None
+        self.finished = False
+        self._traffic_started = False
+
+    def _grade(self, station_m: float, heading_rad: float) -> float:
+        back = self.road.at(station_m - 0.5)
+        ahead = self.road.at(station_m + 0.5)
+        grade = (ahead.z_m - back.z_m) / (ahead.s_m - back.s_m)
+        return grade * cos(heading_rad - self.road.at(station_m).heading_rad)
+
+    def _drive(self, controls: DriveInput, dt_s: float) -> TruckState:
+        truck = self.truck
+        if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or controls.brake > 0.0):
+            return truck
+        grade = self._grade(truck.s_m, truck.heading_rad)
+        mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if self.loaded else 0.0)
+        motive_acceleration = (
+            controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg
+            if controls.brake == 0.0 else 0.0
+        )
+        acceleration = motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2 - 9.81 * grade
+        speed = max(0.0, min(DRIVE_SPEED_MPS, truck.speed_mps + acceleration * dt_s))
+        distance = (truck.speed_mps + speed) * dt_s / 2
+        half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)
+        heading = remainder(truck.heading_rad + 2 * half_turn, tau)
+        chord = distance * sin(half_turn) / half_turn if half_turn else distance
+        x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
+        y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
+        projection = self.road.project(x_m, y_m)
+        return replace(
+            truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
+            speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
+            pitch_rad=atan(self._grade(projection.point.s_m, heading)),
+        )
+
+    def _passing_truck(self, dt_s: float) -> TruckState | None:
+        if self.oncoming is None or not self._traffic_started:
+            return self.oncoming
+        station = max(3.0, self.oncoming.s_m - dt_s * ONCOMING_SPEED_MPS)
+        state = _at_road_point(
+            self.road.at(station), self.oncoming.lateral_m, SMALL_TRUCK, reverse=True,
+        )
+        return replace(
+            state, speed_mps=ONCOMING_SPEED_MPS if station > 3.0 else 0.0,
+            pitch_rad=atan(self._grade(station, state.heading_rad)),
+        )
+
+    def _road_contact(self, footprint: Footprint) -> str | None:
+        # Along a curved wall, a truck's side can cross a boundary between its
+        # corners. Check intermediate points at roughly metre-scale intervals.
+        for start, end in _edges(footprint):
+            subdivisions = ceil(hypot(end[0] - start[0], end[1] - start[1]))
+            for step in range(subdivisions):
+                t = step / subdivisions
+                point = self.road.project(
+                    start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t,
+                )
+                lower, upper = self.road.bounds(point.point.s_m)
+                if point.lateral_m > upper + 1e-6:
+                    return "rock_wall"
+                if point.lateral_m < lower - 1e-6:
+                    return "guardrail"
+        return None
+
+    def _advance(self, controls: DriveInput, dt_s: float) -> None:
+        next_truck = self._drive(controls, dt_s)
+        self._traffic_started = self._traffic_started or next_truck.speed_mps > 0.0
+        next_oncoming = self._passing_truck(dt_s)
+        self.elapsed_s += dt_s
+        footprint = _footprint(next_truck)
+        collision = self._road_contact(footprint)
+        if next_oncoming is not None:
+            clearance = _vehicle_clearance(footprint, _footprint(next_oncoming))
+            if self.closest_clearance_m is None or clearance < self.closest_clearance_m:
+                self.closest_clearance_m = clearance
+                self.closest_clearance_station_m = next_truck.s_m
+            if clearance == 0.0:
+                collision = collision or "oncoming"
+        if collision is not None:
+            self.collision = collision
+            self.truck = replace(self.truck, speed_mps=0.0)
+            if self.oncoming is not None:
+                self.oncoming = replace(self.oncoming, speed_mps=0.0)
+            return
+        self.truck = next_truck
+        self.oncoming = next_oncoming
+        if self.truck.s_m >= self.road.length_m - LARGE_TRUCK.length_m / 2 - 0.5:
+            self.finished = True
+            self.truck = replace(self.truck, speed_mps=0.0)
+
+    def step(self, controls: DriveInput, dt_s: float) -> None:
+        if not isfinite(dt_s) or dt_s < 0.0:
+            raise ValueError("dt_s must be finite and non-negative")
+        if dt_s == 0.0 or self.finished or self.collision is not None:
+            return
+        count = ceil(dt_s / MAX_STEP_S)
+        for _ in range(count):
+            self._advance(controls, dt_s / count)
+            if self.finished or self.collision is not None:
+                break
