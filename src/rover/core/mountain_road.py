@@ -9,6 +9,11 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 
 
+STRAIGHT_WIDTH_M = 4.90
+NARROW_BEND_WIDTH_M = 5.18
+PRACTICE_BEND_WIDTH_M = 6.20
+
+
 @dataclass(frozen=True)
 class RoadPoint:
     s_m: float
@@ -131,15 +136,17 @@ def _heading(s_m: float) -> float:
     return _integrated_profile(s_m, _BEND) / 42.0
 
 
-def prototype_road() -> MountainRoad:
+def prototype_road(*, narrow: bool = False) -> MountainRoad:
     """Build the 134 m road with one left bend and a level outer passing bay.
 
     The first 8 m are flat. The grade rises smoothly to 7% at 20 m and
     returns smoothly to level at 72 m. The bay occupies 76–94 m at full
     width, with tapers to 72 m and 98 m. A short descent follows from
-    98–120 m, leading to the upper apron.
+    98–120 m, leading to the upper apron. The narrow option restores the
+    original bend width for comparison.
     """
-    points = [RoadPoint(0.0, 0.0, 0.0, 0.0, 0.0, 4.90)]
+    points = [RoadPoint(0.0, 0.0, 0.0, 0.0, 0.0, STRAIGHT_WIDTH_M)]
+    bend_width_m = NARROW_BEND_WIDTH_M if narrow else PRACTICE_BEND_WIDTH_M
     widen_start_m, full_width_start_m, full_width_end_m, widen_end_m = _BEND_WIDTH
     for station in range(1, 135):
         s_m = float(station)
@@ -156,6 +163,7 @@ def prototype_road() -> MountainRoad:
         z_m = 0.07 * _integrated_profile(s_m, _CLIMB) - 0.035 * _integrated_profile(s_m, _DESCENT)
         widening = _ramp(s_m, widen_start_m, full_width_start_m)
         widening -= _ramp(s_m, full_width_end_m, widen_end_m)
-        points.append(RoadPoint(s_m, x_m, y_m, z_m, heading_rad, 4.90 + 0.28 * widening))
+        width_m = STRAIGHT_WIDTH_M + (bend_width_m - STRAIGHT_WIDTH_M) * widening
+        points.append(RoadPoint(s_m, x_m, y_m, z_m, heading_rad, width_m))
 
     return MountainRoad(tuple(points), bay_start_m=76.0, bay_end_m=94.0)

@@ -4,7 +4,8 @@ from dataclasses import replace
 
 from examples.demo_mountain_prototype import run_reference_drive
 from rover.core.driving import DriveInput
-from rover.core.mountain_simulation import MountainSimulation
+from rover.core.mountain_road import prototype_road
+from rover.core.mountain_simulation import MountainSimulation, _footprint
 
 
 class TestMountainSimulation(unittest.TestCase):
@@ -66,6 +67,15 @@ class TestMountainSimulation(unittest.TestCase):
         self.assertEqual(simulation.closest_clearance_m, 0.0)
         self.assertEqual(simulation.truck.speed_mps, 0.0)
 
+    def test_scripted_truck_stays_inside_the_road_through_the_widening_tapers(self):
+        simulation = MountainSimulation()
+        simulation.step(DriveInput(1, 0, 0), 0.02)
+        for _ in range(500):
+            simulation.step(DriveInput(0, 1, 0), 0.1)
+            oncoming = simulation.oncoming
+            self.assertIsNone(simulation._road_contact(_footprint(oncoming)), f"s={oncoming.s_m:.2f} m")
+        self.assertAlmostEqual(simulation.oncoming.s_m, 3.0)
+
     def test_rejects_invalid_time_step(self):
         simulation = MountainSimulation()
         for dt_s in (-0.1, math.nan, math.inf):
@@ -78,6 +88,12 @@ class TestMountainSimulation(unittest.TestCase):
         self.assertTrue(simulation.finished, simulation.collision)
         self.assertGreater(peak_z_m, 2.0)
         self.assertGreater(peak_z_m, simulation.truck.z_m)
-        self.assertGreater(simulation.closest_clearance_m, 0.05)
+        self.assertGreater(simulation.closest_clearance_m, 0.50)
         self.assertLess(simulation.closest_clearance_m, 1.0)
         self.assertLess(simulation.closest_clearance_station_m, simulation.road.bay_start_m)
+
+    def test_narrow_reference_run_retains_the_original_clearance(self):
+        simulation = MountainSimulation(prototype_road(narrow=True))
+        run_reference_drive(simulation)
+        self.assertTrue(simulation.finished, simulation.collision)
+        self.assertAlmostEqual(simulation.closest_clearance_m, 0.127, places=3)

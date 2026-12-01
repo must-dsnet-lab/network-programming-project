@@ -5,13 +5,15 @@ from dataclasses import dataclass, replace
 from math import atan, ceil, cos, hypot, isfinite, pi, remainder, sin, tau
 
 from rover.core.driving import DriveInput
-from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
+from rover.core.mountain_road import NARROW_BEND_WIDTH_M, MountainRoad, RoadPoint, prototype_road
 
 
 MAX_STEP_S = 0.02
 PLAYER_START_M = 7.0
 PLAYER_LATERAL_M = -0.95
 ONCOMING_LATERAL_M = 1.45
+ONCOMING_PRACTICE_WIDTH_SHARE = 0.42
+ONCOMING_WIDTH_LOOKAHEAD_M = 3.0
 ONCOMING_SPEED_MPS = 1.6
 DRIVE_SPEED_MPS = 5.0
 EMPTY_ACCEL_MPS2 = 2.4
@@ -168,13 +170,27 @@ class MountainSimulation:
         if self.oncoming is None or not self._traffic_started:
             return self.oncoming
         station = max(3.0, self.oncoming.s_m - dt_s * ONCOMING_SPEED_MPS)
+        point = self.road.at(station)
+        lateral_m = self.oncoming.lateral_m + (
+            self._oncoming_practice_offset(station) - self._oncoming_practice_offset(self.oncoming.s_m)
+        )
         state = _at_road_point(
-            self.road.at(station), self.oncoming.lateral_m, SMALL_TRUCK, reverse=True,
+            point, lateral_m, SMALL_TRUCK, reverse=True,
         )
         return replace(
             state, speed_mps=ONCOMING_SPEED_MPS if station > 3.0 else 0.0,
             pitch_rad=atan(self._grade(station, state.heading_rad)),
         )
+
+    def _oncoming_practice_offset(self, station_m: float) -> float:
+        # Use the narrowest width under the truck, including room beyond its
+        # 2.46 m half-length for a corner projecting farther along the bend.
+        width_m = min(
+            self.road.at(station_m - ONCOMING_WIDTH_LOOKAHEAD_M).width_m,
+            self.road.at(station_m).width_m,
+            self.road.at(station_m + ONCOMING_WIDTH_LOOKAHEAD_M).width_m,
+        )
+        return ONCOMING_PRACTICE_WIDTH_SHARE * max(0.0, width_m - NARROW_BEND_WIDTH_M)
 
     def _road_contact(self, footprint: Footprint) -> str | None:
         # Along a curved wall, a truck's side can cross a boundary between its

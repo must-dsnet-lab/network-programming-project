@@ -5,7 +5,17 @@ from rover.core.mountain_road import prototype_road
 
 class TestMountainRoad(unittest.TestCase):
     def setUp(self):
-        self.road = prototype_road()
+        self.road = prototype_road(narrow=True)
+
+    def test_practice_width_changes_only_the_bend(self):
+        practice = prototype_road()
+        for station_m in (4.0, 85.0, 130.0):
+            with self.subTest(station_m=station_m):
+                self.assertEqual(practice.bounds(station_m), self.road.bounds(station_m))
+        self.assertAlmostEqual(practice.at(54.0).width_m, 6.20)
+        self.assertAlmostEqual(self.road.at(54.0).width_m, 5.18)
+        for old, new in zip(self.road.samples, practice.samples, strict=True):
+            self.assertEqual((old.x_m, old.y_m, old.z_m), (new.x_m, new.y_m, new.z_m))
 
     def test_samples_cover_entire_route_at_meter_spacing(self):
         self.assertGreaterEqual(self.road.length_m, 100.0)

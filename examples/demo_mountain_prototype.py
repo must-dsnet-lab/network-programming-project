@@ -5,6 +5,7 @@ import sys
 from math import atan2, hypot, sin
 
 from rover.core.driving import DriveInput
+from rover.core.mountain_road import prototype_road
 from rover.core.mountain_simulation import (
     LARGE_TURN_RADIUS_M,
     MAX_STEP_S,
@@ -56,8 +57,11 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
     parser.add_argument("--solo", action="store_true", help="remove the scripted oncoming small truck")
     parser.add_argument("--empty", action="store_true", help="drive the large truck without aggregate")
+    parser.add_argument("--narrow", action="store_true", help="restore the original narrow bend")
     args = parser.parse_args()
-    simulation = MountainSimulation(small_truck=not args.solo, loaded=not args.empty)
+    simulation = MountainSimulation(
+        prototype_road(narrow=args.narrow), small_truck=not args.solo, loaded=not args.empty,
+    )
     if args.check:
         return _show_check(simulation)
 

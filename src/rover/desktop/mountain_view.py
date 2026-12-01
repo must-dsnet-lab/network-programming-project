@@ -1,10 +1,10 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from dataclasses import dataclass
-from math import cos, hypot, sin
+from math import atan2, cos, hypot, radians, remainder, sin, tau
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QPaintEvent, QPainter, QPolygonF
+from PySide6.QtGui import QColor, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from rover.core.driving import DriveInput
@@ -21,6 +21,11 @@ _LEFT = {Qt.Key.Key_A, Qt.Key.Key_Left}
 _RIGHT = {Qt.Key.Key_D, Qt.Key.Key_Right}
 _DRIVE_KEYS = _THROTTLE | _BRAKE | _LEFT | _RIGHT
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
+_CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
+_CHASE_YAW = atan2(1.45, 15.5)
+_CHASE_PITCH = atan2(5.4, hypot(15.5, 1.45))
+_MIN_ORBIT_PITCH, _MAX_ORBIT_PITCH = radians(12), radians(75)
+_ORBIT_RAD_PER_PIXEL = 0.006
 
 
 def _dot(first: Point3, second: Point3) -> float:
@@ -98,16 +103,41 @@ class _Camera:
             ]))
 
 
-def _rock_ledge(point: RoadPoint, edge_m: float) -> tuple[Point3, ...]:
+def _rock_profile(point: RoadPoint, edge_m: float) -> tuple[tuple[float, float], ...]:
     s_m = point.s_m
     rise = 3.9 + 1.3 * sin(s_m * 0.14) + 0.5 * sin(s_m * 0.59)
     return (
-        _road_vertex(point, edge_m),
-        _road_vertex(point, edge_m + 0.20 + 0.18 * sin(s_m * 0.68), rise * 0.48),
-        _road_vertex(point, edge_m + 1.5 + 0.4 * sin(s_m * 0.8), rise),
-        _road_vertex(point, edge_m + 7.8, rise + 1.9 + 0.9 * sin(s_m * 0.19)),
-        _road_vertex(point, edge_m + 25.0, rise + 5.7),
+        (edge_m, 0.0),
+        (edge_m + 0.20 + 0.18 * sin(s_m * 0.68), rise * 0.48),
+        (edge_m + 1.5 + 0.4 * sin(s_m * 0.8), rise),
+        (edge_m + 7.8, rise + 1.9 + 0.9 * sin(s_m * 0.19)),
+        (edge_m + 25.0, rise + 5.7),
     )
+
+
+def _rock_ledge(point: RoadPoint, edge_m: float) -> tuple[Point3, ...]:
+    return tuple(_road_vertex(point, lateral_m, height_m) for lateral_m, height_m in _rock_profile(point, edge_m))
+
+
+def _eye_above_ledge(road: MountainRoad, pivot: Point3, eye: Point3) -> Point3:
+    # Lift the camera if rock would hide the truck as it orbits to the uphill side.
+    dx, dy = eye[0] - pivot[0], eye[1] - pivot[1]
+    sight_z = pivot[2] - 0.6
+    eye_z = eye[2]
+    for fraction in (0.12, 0.18, 0.24, 0.30, 0.36, 0.44, 0.55, 0.72, 1.0):
+        contact = road.project(pivot[0] + fraction * dx, pivot[1] + fraction * dy)
+        point, lateral_m = contact.point, contact.lateral_m
+        _, edge_m = road.bounds(point.s_m)
+        if lateral_m <= edge_m:
+            continue
+        profile = _rock_profile(point, edge_m)
+        for (inner, low), (outer, high) in zip(profile, profile[1:]):
+            if lateral_m <= outer:
+                slope_height = low + (high - low) * (lateral_m - inner) / (outer - inner)
+                clear_z = point.z_m + slope_height + 0.65
+                eye_z = max(eye_z, sight_z + (clear_z - sight_z) / fraction)
+                break
+    return eye[0], eye[1], eye_z
 
 
 def _valley_slope(point: RoadPoint, edge_m: float) -> tuple[Point3, ...]:
@@ -237,6 +267,9 @@ class MountainWindow(QWidget):
         self.simulation = simulation
         self._pressed: set[int] = set()
         self._overhead = False
+        self._orbit_yaw = 0.0
+        self._orbit_pitch = _CHASE_PITCH
+        self._orbit_drag_position: QPointF | None = None
         self._sections, points = _road_scene(simulation.road)
         bounds = tuple((min(axis), max(axis)) for axis in zip(*points))
         self._scene_center = tuple((low + high) / 2 for low, high in bounds)
@@ -267,7 +300,15 @@ class MountainWindow(QWidget):
                 self._pressed.add(key)
         elif key == Qt.Key.Key_V:
             if not event.isAutoRepeat():
+                self._end_orbit_drag()
                 self._overhead = not self._overhead
+                self.update()
+        elif key == Qt.Key.Key_C:
+            if not event.isAutoRepeat():
+                self._end_orbit_drag()
+                self._overhead = False
+                self._orbit_yaw = 0.0
+                self._orbit_pitch = _CHASE_PITCH
                 self.update()
         elif key == Qt.Key.Key_R:
             if not event.isAutoRepeat():
@@ -289,7 +330,40 @@ class MountainWindow(QWidget):
 
     def focusOutEvent(self, event: QFocusEvent) -> None:
         self._pressed.clear()
+        self._end_orbit_drag()
         super().focusOutEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and not self._overhead:
+            self._orbit_drag_position = event.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._orbit_drag_position is None:
+            super().mouseMoveEvent(event)
+            return
+        delta = event.position() - self._orbit_drag_position
+        self._orbit_drag_position = event.position()
+        self._orbit_yaw = remainder(self._orbit_yaw - delta.x() * _ORBIT_RAD_PER_PIXEL, tau)
+        pitch = self._orbit_pitch - delta.y() * _ORBIT_RAD_PER_PIXEL
+        self._orbit_pitch = max(_MIN_ORBIT_PITCH, min(_MAX_ORBIT_PITCH, pitch))
+        self.update()
+        event.accept()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._orbit_drag_position is not None:
+            self._end_orbit_drag()
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def _end_orbit_drag(self) -> None:
+        if self._orbit_drag_position is not None:
+            self._orbit_drag_position = None
+            self.unsetCursor()
 
     def _camera(self) -> _Camera:
         truck = self.simulation.truck
@@ -301,13 +375,21 @@ class MountainWindow(QWidget):
 
         road = self.simulation.road
         heading = road.at(truck.s_m).heading_rad
-        dx, dy = cos(heading), sin(heading)
-        eye = (truck.x_m - 15.5 * dx + 1.45 * dy, truck.y_m - 15.5 * dy - 1.45 * dx, truck.z_m + 6.8)
-        focus = road.at(truck.s_m + 13.0)
+        pivot = (truck.x_m, truck.y_m, truck.z_m + 1.4)
+        yaw = heading + _CHASE_YAW + self._orbit_yaw
+        reach = _CHASE_DISTANCE_M * cos(self._orbit_pitch)
+        eye = (pivot[0] - reach * cos(yaw), pivot[1] - reach * sin(yaw),
+               pivot[2] + _CHASE_DISTANCE_M * sin(self._orbit_pitch))
+        if self._orbit_yaw:
+            eye = _eye_above_ledge(road, pivot, eye)
+
         if truck.s_m + 8.0 >= road.length_m:
-            target = (truck.x_m + 13.0 * dx, truck.y_m + 13.0 * dy, truck.z_m + 1.0)
+            forward = (truck.x_m + 13.0 * cos(heading), truck.y_m + 13.0 * sin(heading), truck.z_m + 1.0)
         else:
-            target = _road_vertex(focus, -0.45, 1.0)
+            forward = _road_vertex(road.at(truck.s_m + 13.0), -0.45, 1.0)
+        # Keep the approaching road in view from behind, and center the truck during inspection.
+        look_ahead = max(0.0, cos(self._orbit_yaw)) ** 2 * min(1.0, reach / (_CHASE_DISTANCE_M * cos(_CHASE_PITCH)))
+        target = tuple(center + (ahead - center) * look_ahead for center, ahead in zip(pivot, forward))
         return _Camera(eye, target, self.width(), self.height())
 
     def paintEvent(self, event: QPaintEvent) -> None:
@@ -315,7 +397,7 @@ class MountainWindow(QWidget):
             self._draw_backdrop(painter)
             station = self.simulation.truck.s_m
             faces = [face for s_m, section in self._sections
-                     if self._overhead or s_m >= station - 22.0 for face in section]
+                     if self._overhead or self._orbit_yaw or s_m >= station - 22.0 for face in section]
             faces.extend(_truck_faces(self.simulation.truck, small=False, loaded=self.simulation.loaded))
             if self.simulation.oncoming is not None:
                 faces.extend(_truck_faces(self.simulation.oncoming, small=True, loaded=False))
@@ -373,8 +455,8 @@ class MountainWindow(QWidget):
         self._text(painter, 184, 81, f"里程  {truck.s_m:.1f} / {sim.road.length_m:g} m", 12)
         self._text(painter, 184, 105, f"高程  {truck.z_m:.1f} m", 12, muted)
 
-        self._panel(painter, QRectF(width - 246, 22, 224, 117))
-        self._text(painter, width - 229, 49, "俯视视角" if self._overhead else "追车视角", 16, bold=True)
+        self._panel(painter, QRectF(width - 246, 22, 224, 142))
+        self._text(painter, width - 229, 49, "全局俯视" if self._overhead else "第三人称", 16, bold=True)
         if sim.oncoming is None:
             traffic = "对向小货车  未启用"
         else:
@@ -386,6 +468,8 @@ class MountainWindow(QWidget):
         self._text(painter, width - 229, 99, f"最近会车净距  {clearance}", 13, amber)
         self._text(painter, width - 229, 120,
                    f"会车湾  {sim.road.bay_start_m:g}–{sim.road.bay_end_m:g} m", 11, muted)
+        camera_hint = "C  返回正后方" if self._overhead else "左键拖动环视     C  回正"
+        self._text(painter, width - 229, 146, camera_hint, 12)
 
         self._panel(painter, QRectF(22, height - 63, width - 44, 41))
         for index, (keys, label) in enumerate((
@@ -397,7 +481,7 @@ class MountainWindow(QWidget):
 
         if sim.collision or sim.finished:
             message = _COLLISIONS.get(sim.collision, "车辆发生碰撞") if sim.collision else "抵达终点"
-            left, top = width / 2 - 114, height / 2 - 45
+            left, top = 22, height - 159
             self._panel(painter, QRectF(left, top, 228, 84), "#f3382b25" if sim.collision else "#f3233932")
             self._text(painter, left + 23, top + 33, message, 20, amber, bold=True)
             self._text(painter, left + 23, top + 60, "按 R 重新开始", 13)
