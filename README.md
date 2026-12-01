@@ -69,7 +69,7 @@
 
 ### 期末三维盘山小样
 
-通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`V` 切换全局俯视。默认弯道局部加宽供练习，`--narrow` 可复现最初的窄弯。 [运行与参考驾驶复现](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
 
 ### 开发清单（交付归档）
 
