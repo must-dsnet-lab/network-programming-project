@@ -1,0 +1,231 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     lang="zh-CN" width="1320" height="1100" viewBox="0 0 1320 1100" role="img"
+     aria-labelledby="drawing-title drawing-desc">
+  <title id="drawing-title">盘山便道 500 米路线草图</title>
+  <desc id="drawing-desc">平面示意从河谷仓库出发，经下层折返、山腰台地、上层折返和贴崖段，短降进入侧沟口，再爬升至山顶工点。纵断面按场景审阅稿第 2.2 节的建议里程与相对高程绘制。</desc>
+  <defs>
+    <path id="main-alignment" d="M 157,455 H 233
+      C 298,455 312,424 360,414 S 458,405 503,392
+      C 571,373 630,375 678,365 C 741,352 727,296 678,296
+      C 606,296 560,303 507,318 S 408,332 349,333
+      C 294,334 252,327 244,294 C 233,254 267,230 309,230
+      C 375,230 411,225 467,220 S 540,214 580,216
+      C 624,218 665,238 693,210 C 722,180 722,157 748,148
+      C 777,137 786,109 758,95 C 733,82 710,96 670,104
+      C 622,114 586,103 553,87 S 493,71 444,71 H 382"/>
+    <path id="direction-arrow" d="M -7,-4 L 6,0 L -7,4 L -4,0 Z"/>
+    <path id="profile-outline" d="M 112,976 H 188.3 L 406.3,936 H 493.5 L 700.6,881 H 776.9 L 885.9,896 L 1136.6,826 H 1202"/>
+  </defs>
+
+  <rect width="1320" height="1100" fill="#fcfbf7"/>
+  <g font-family="Microsoft YaHei, Noto Sans CJK SC, PingFang SC, sans-serif" fill="#282f2b">
+    <g id="header">
+      <text x="48" y="65" font-size="39" font-weight="700">盘山便道 500 米路线草图</text>
+      <text x="49" y="99" font-size="17" fill="#4e5b54">河谷仓库至山顶工点｜场景定线草案</text>
+      <path d="M 48,117 H 1272" stroke="#bbbdb2"/>
+    </g>
+
+    <g id="plan">
+      <text x="48" y="149" font-size="23" font-weight="700">平面示意</text>
+      <text x="165" y="149" font-size="15" fill="#59645c">地形及道路位置为概念布局，比例待定</text>
+      <g transform="translate(48 166)">
+        <rect width="866" height="510" rx="9" fill="#f4f1e4"/>
+        <g id="terrain">
+          <path d="M 12,22 Q 210,1 332,13 Q 547,34 670,15 Q 782,2 854,26
+            L 856,222 Q 799,269 808,338 Q 737,414 641,406 Q 564,397 496,432
+            Q 382,475 284,423 Q 209,379 149,384 Q 97,394 14,364 Z" fill="#e8e6d2"/>
+          <path d="M 37,18 Q 188,10 281,32 Q 360,47 422,36 Q 521,17 594,50
+            Q 656,73 719,51 Q 795,25 852,56 L 852,175 Q 809,193 786,248
+            Q 765,340 690,358 Q 591,371 537,391 Q 436,429 359,409
+            Q 278,385 224,358 Q 153,341 72,342 L 35,299 Z" fill="#dfe1c8"/>
+          <path d="M 65,29 Q 145,23 242,53 Q 332,82 415,54 Q 500,29 565,61
+            Q 639,102 701,78 Q 790,45 844,72 L 847,139 Q 802,163 768,224
+            Q 752,293 698,317 Q 629,345 562,345 Q 485,347 404,376
+            Q 288,385 219,319 Q 175,277 102,298 L 60,259 Z" fill="#d3d8bc"/>
+          <path d="M 93,41 Q 146,34 224,69 Q 307,108 404,73 Q 482,42 544,74
+            Q 616,117 690,101 Q 771,65 827,81 L 830,117 Q 761,147 730,217
+            Q 703,277 655,291 Q 574,309 518,305 Q 456,305 386,333
+            Q 286,353 242,279 Q 199,227 131,253 L 91,217 Z" fill="#c7ceb2"/>
+          <path d="M 134,65 Q 204,67 249,102 Q 317,158 399,109 Q 470,66 526,99
+            Q 559,120 603,129 Q 671,140 713,118 Q 763,94 796,101
+            Q 737,144 714,198 Q 674,258 631,272 Q 571,289 510,284
+            Q 447,282 389,313 Q 308,321 276,265 Q 238,213 160,219 L 125,186 Z" fill="#bdc5a7"/>
+          <path d="M 171,106 Q 219,111 249,143 Q 303,204 373,153 Q 450,93 507,128
+            Q 568,169 645,156 Q 686,149 723,134 Q 701,160 674,198
+            Q 642,243 573,245 Q 491,235 444,253 Q 401,280 351,283
+            Q 308,283 284,238 Q 253,198 185,190 Z" fill="#b1bc9b"/>
+          <g fill="none" stroke="#879578" stroke-width="1.15" opacity="0.67">
+            <path d="M 52,94 Q 153,66 214,94 Q 286,119 339,112 M 566,41 Q 633,61 690,46 Q 759,21 821,35"/>
+            <path d="M 39,132 Q 123,94 214,113 Q 280,132 317,135 M 531,53 Q 604,92 675,78 Q 764,49 844,59"/>
+            <path d="M 30,184 Q 133,139 208,151 Q 251,160 277,180 M 793,125 Q 835,96 849,96"/>
+            <path d="M 27,241 Q 105,218 161,229 Q 204,238 228,260 M 752,218 Q 810,179 847,175"/>
+            <path d="M 37,295 Q 104,266 176,286 Q 238,303 261,341 M 748,276 Q 811,228 849,228"/>
+            <path d="M 49,341 Q 140,313 206,352 Q 268,389 332,390 M 778,333 Q 821,286 850,275"/>
+            <path d="M 32,368 Q 114,344 166,370 Q 225,395 269,418 M 492,418 Q 544,393 625,402 Q 742,405 802,351"/>
+            <path d="M 126,165 Q 195,153 227,178 Q 266,205 287,224 M 364,207 Q 422,156 474,172 Q 516,184 536,178"/>
+          </g>
+          <path id="river-valley" d="M 6,374 Q 54,400 26,438 Q 6,460 22,478 Q 35,492 76,497
+            H 563 Q 615,476 680,483 Q 759,499 859,458" fill="none" stroke="#d8e7e2" stroke-width="27"/>
+          <path id="river" d="M 6,374 Q 54,400 26,438 Q 6,460 22,478 Q 35,492 76,497
+            H 563 Q 615,476 680,483 Q 759,499 859,458" fill="none" stroke="#739da5" stroke-width="9"/>
+          <path id="side-gorge" d="M 757,130 Q 754,149 741,164 Q 726,181 743,212
+            Q 793,272 735,356 Q 699,413 736,474" fill="none" stroke="#98b3a8" stroke-width="13" stroke-linecap="round"/>
+          <path d="M 757,130 Q 754,149 741,164 Q 726,181 743,212
+            Q 793,272 735,356 Q 699,413 736,474" fill="none" stroke="#779c97" stroke-width="2.3" stroke-dasharray="3 6"/>
+          <path id="cut-rock" d="M 300,216 L 305,203 L 329,201 L 340,190 L 369,197 L 392,186 L 432,192
+            L 460,178 L 478,183 L 489,198 L 457,206 L 407,211 L 366,213 Z" fill="#a99a84"/>
+          <path d="M 313,216 L 324,202 M 335,215 L 348,197 M 364,212 L 371,199 M 387,211 L 404,190
+            M 417,210 L 427,197 M 442,208 L 454,185 M 470,203 L 477,188" fill="none" stroke="#756b5d" stroke-width="1.7"/>
+        </g>
+
+        <g id="stations" fill="#e8d7b8" stroke="#817860" stroke-width="1.6">
+          <path d="M 89,403 H 175 L 203,430 V 468 L 180,477 H 89 L 73,460 V 421 Z"/>
+          <path d="M 278,41 H 421 L 444,59 V 83 L 413,96 H 285 L 270,81 V 53 Z"/>
+        </g>
+        <g fill="#f9f2df" stroke="#a39172" stroke-width="1.25">
+          <rect x="88" y="436" width="43" height="26" rx="2"/>
+          <rect x="288" y="64" width="37" height="21" rx="2"/>
+          <rect x="334" y="64" width="28" height="21" rx="2"/>
+        </g>
+
+        <g id="candidate-bays" fill="#eed6ad" stroke="#9d642f" stroke-width="1.8" stroke-dasharray="4 3">
+          <path d="M 365,335 L 386,350 H 423 L 452,331 Z"/>
+          <path d="M 517,219 L 536,232 L 563,230 L 590,218 Z"/>
+        </g>
+        <g id="road" fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <use xlink:href="#main-alignment" stroke="#fcf8ea" stroke-width="16"/>
+          <use xlink:href="#main-alignment" stroke="#283d38" stroke-width="12"/>
+          <use xlink:href="#main-alignment" stroke="#f3ebd8" stroke-width="1.65" stroke-dasharray="7 7"/>
+        </g>
+        <g id="uphill-direction" fill="#fff4d8">
+          <use xlink:href="#direction-arrow" transform="translate(271 449) rotate(-19)"/>
+          <use xlink:href="#direction-arrow" transform="translate(545 383) rotate(-11)"/>
+          <use xlink:href="#direction-arrow" transform="translate(552 307) rotate(168)"/>
+          <use xlink:href="#direction-arrow" transform="translate(467 220) rotate(-5)"/>
+          <use xlink:href="#direction-arrow" transform="translate(682 219) rotate(-34)"/>
+          <use xlink:href="#direction-arrow" transform="translate(673 103) rotate(168)"/>
+          <use xlink:href="#direction-arrow" transform="translate(475 72) rotate(180)"/>
+        </g>
+        <g id="prototype-reference-areas" fill="none" stroke="#684477" stroke-width="2" stroke-dasharray="6 5">
+          <path d="M 355,428 Q 479,445 576,404 Q 630,391 685,390
+            Q 756,383 749,323 Q 738,274 673,277 Q 548,277 463,308
+            Q 411,320 358,310 Q 326,311 324,345 Q 317,395 355,428 Z"/>
+          <path d="M 639,222 Q 657,193 696,168 Q 711,144 735,138
+            Q 759,131 757,153 Q 743,165 727,199 Q 702,242 674,245 Q 653,246 639,222 Z"/>
+        </g>
+
+        <g id="plan-annotations" font-size="15" font-weight="700">
+          <text x="93" y="427">山脚仓库</text>
+          <text x="287" y="57">山顶工点</text>
+          <text x="103" y="492" fill="#315d68">河谷</text>
+          <text x="253" y="393">贴坡爬升</text>
+          <text x="756" y="386">下层折返</text>
+          <text x="469" y="270">山腰台地</text>
+          <path d="M 506,277 L 518,303 M 185,278 H 231 M 786,166 L 751,167" fill="none" stroke="#596650" stroke-width="1.35"/>
+          <text x="113" y="282">上层折返</text>
+          <text x="524" y="195">上层山肩</text>
+          <text x="790" y="170">侧沟口</text>
+          <text x="764" y="219">短下坡</text>
+          <text x="561" y="77">对坡再爬升</text>
+        </g>
+        <g id="cliff-section" font-size="14" font-weight="700">
+          <text x="313" y="178" fill="#4b3d2e">上行左侧 · 挖方岩壁</text>
+          <text x="333" y="251" fill="#3e5048">上行右侧 · 临谷</text>
+        </g>
+        <g id="candidate-bay-labels" font-size="13" fill="#76471b">
+          <text x="365" y="372">会车湾候选</text>
+          <text x="521" y="251">会车湾候选</text>
+        </g>
+        <rect x="0.5" y="0.5" width="865" height="509" rx="9" fill="none" stroke="#abb2a1"/>
+      </g>
+    </g>
+
+    <g id="legend" transform="translate(940 166)">
+      <rect width="332" height="510" rx="9" fill="#f6f4ec" stroke="#d6d4c6"/>
+      <text x="22" y="40" font-size="21" font-weight="700">图例与定线说明</text>
+      <g font-size="15">
+        <path d="M 24,70 H 69" fill="none" stroke="#283d38" stroke-width="10" stroke-linecap="round"/>
+        <use xlink:href="#direction-arrow" fill="#fff4d8" transform="translate(47 70)"/>
+        <text x="87" y="75">主路与上行方向</text>
+        <path d="M 24,109 H 69" stroke="#739da5" stroke-width="8" stroke-linecap="round"/>
+        <text x="87" y="114">河谷水系</text>
+        <path d="M 24,148 L 34,143 H 58 L 69,148 L 58,154 H 34 Z" fill="#eed6ad" stroke="#9d642f" stroke-width="1.8" stroke-dasharray="4 3"/>
+        <text x="87" y="153">候选会车湾</text>
+        <rect x="24" y="178" width="45" height="17" rx="8" fill="none" stroke="#684477" stroke-width="2" stroke-dasharray="6 5"/>
+        <text x="87" y="191">原型取样地形示意</text>
+      </g>
+      <path d="M 22,210 H 310 M 22,346 H 310" stroke="#d8d6c9"/>
+      <text x="22" y="241" font-size="17" font-weight="700" fill="#684477">134 m 可驾驶几何原型</text>
+      <g font-size="14" fill="#4e5b54">
+        <text x="22" y="266">取样初段爬升、弯道、台地和短下坡。</text>
+        <text x="22" y="291">原型独立计里。虚线标出代表地形，</text>
+        <text x="22" y="316">对应全线的具体桩号待定。</text>
+      </g>
+      <text x="22" y="378" font-size="17" font-weight="700">普通直段净宽暂按 4.90 m</text>
+      <g font-size="14" fill="#4e5b54">
+        <text x="22" y="403">按车身扫掠范围校核弯道及局部加宽。</text>
+        <text x="22" y="428">候选湾需校核视距、坡度、进出方向。</text>
+        <text x="22" y="453">平面走向与纵断高程随地形复核。</text>
+      </g>
+    </g>
+
+    <g id="longitudinal-profile">
+      <path d="M 48,704 H 1272" stroke="#bbbdb2"/>
+      <text x="48" y="741" font-size="23" font-weight="700">纵断面</text>
+      <text x="145" y="741" font-size="15" fill="#59645c">按场景审阅稿 §2.2 的建议节点连线，纵向比例放大</text>
+      <text x="112" y="794" font-size="15" fill="#4e5b54">相对山脚高程 z（m）</text>
+      <rect x="112" y="826" width="1090" height="150" fill="#f6f5ed"/>
+      <path d="M 112,826 H 1202 M 112,876 H 1202 M 112,926 H 1202 M 112,976 H 1202"
+        fill="none" stroke="#cccec0" stroke-width="1"/>
+      <path d="M 188.3,826 V 976 M 406.3,826 V 976 M 493.5,826 V 976 M 700.6,826 V 976
+        M 776.9,826 V 976 M 885.9,826 V 976 M 1136.6,826 V 976 M 1202,826 V 976"
+        fill="none" stroke="#c0c5b7" stroke-width="1" stroke-dasharray="4 5"/>
+      <path d="M 112,976 H 188.3 L 406.3,936 H 493.5 L 700.6,881 H 776.9 L 885.9,896 L 1136.6,826 H 1202 V 976 Z"
+        fill="#dce2cf" fill-opacity="0.68"/>
+      <path d="M 112,822 V 976 H 1207" fill="none" stroke="#6c786d" stroke-width="1.35"/>
+      <use xlink:href="#profile-outline" fill="none" stroke="#283d38" stroke-width="3.4" stroke-linejoin="round"/>
+      <path d="M 776.9,881 L 885.9,896" fill="none" stroke="#9d642f" stroke-width="3.4"/>
+      <g fill="#fcfbf7" stroke="#283d38" stroke-width="2">
+        <circle cx="112" cy="976" r="4"/><circle cx="188.3" cy="976" r="4"/>
+        <circle cx="406.3" cy="936" r="4"/><circle cx="493.5" cy="936" r="4"/>
+        <circle cx="700.6" cy="881" r="4"/><circle cx="776.9" cy="881" r="4"/>
+        <circle cx="885.9" cy="896" r="4"/><circle cx="1136.6" cy="826" r="4"/>
+        <circle cx="1202" cy="826" r="4"/>
+      </g>
+      <g font-size="14" fill="#4e5b54" text-anchor="end">
+        <text x="99" y="831">30</text><text x="99" y="881">20</text>
+        <text x="99" y="931">10</text><text x="99" y="981">0</text>
+      </g>
+      <g font-size="14" text-anchor="middle">
+        <text x="451" y="920">8 m</text>
+        <text x="739" y="865">19 m</text>
+        <text x="886" y="917" fill="#76471b">16 m</text>
+        <text x="1170" y="812">30 m</text>
+      </g>
+      <g font-size="13" font-weight="700" fill="#405747" text-anchor="middle">
+        <text x="149" y="954">仓库</text>
+        <text x="304" y="921">初段爬升</text>
+        <text x="450" y="958">山腰台地</text>
+        <text x="605" y="897">折返至上层</text>
+        <text x="740" y="905">上层山肩</text>
+        <text x="824" y="871" fill="#76471b">侧沟下降</text>
+        <text x="1029" y="843">对坡再爬升</text>
+        <text x="1169" y="850">工点</text>
+      </g>
+      <g font-size="14" fill="#4e5b54" text-anchor="middle">
+        <text x="112" y="1002">0</text><text x="188.3" y="1002">35</text>
+        <text x="406.3" y="1002">135</text><text x="493.5" y="1002">175</text>
+        <text x="700.6" y="1002">270</text><text x="776.9" y="1002">305</text>
+        <text x="885.9" y="1002">355</text><text x="1136.6" y="1002">470</text>
+        <text x="1202" y="1002">500</text>
+      </g>
+      <text x="1202" y="1033" font-size="15" fill="#4e5b54" text-anchor="end">沿主路中心线里程 s（m）</text>
+    </g>
+
+    <g id="source-note">
+      <path d="M 48,1052 H 1272" stroke="#bbbdb2"/>
+      <text x="48" y="1078" font-size="14" fill="#59645c">里程、高程依据《盘山便道远程运输仿真 · 场景审阅稿》§2.2</text>
+    </g>
+  </g>
+</svg>

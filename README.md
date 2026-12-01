@@ -67,6 +67,10 @@
 
 [详细开发路线](docs/development-roadmap.md) · [AI 与贡献者入口](AGENTS.md) · [图 10 核心函数运行结构](#advanced-runtime-map) · [展开模块与函数关系](docs/runtime-reference.md) · [新增验收记录](docs/verification.md)
 
+### 期末三维盘山小样
+
+通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+
 ### 开发清单（交付归档）
 
 清单保留各开发阶段的实现和验收状态。未勾选项表示历史专项尚无完整留证。原始数据及证据边界见[高级版验收记录](#advanced-acceptance-status)。
