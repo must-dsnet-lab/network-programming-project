@@ -108,6 +108,58 @@ def _vehicle_clearance(first: Footprint, second: Footprint) -> float:
     )
 
 
+def _road_grade(road: MountainRoad, station_m: float, heading_rad: float) -> float:
+    back = road.at(station_m - 0.5)
+    ahead = road.at(station_m + 0.5)
+    grade = (ahead.z_m - back.z_m) / (ahead.s_m - back.s_m)
+    return grade * cos(heading_rad - road.at(station_m).heading_rad)
+
+
+def _drive_truck(
+    road: MountainRoad, truck: TruckState, controls: DriveInput, dt_s: float, *, loaded: bool,
+) -> TruckState:
+    if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or controls.brake > 0.0):
+        return truck
+    grade = _road_grade(road, truck.s_m, truck.heading_rad)
+    mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if loaded else 0.0)
+    motive_acceleration = (
+        controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg
+        if controls.brake == 0.0 else 0.0
+    )
+    acceleration = motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2 - 9.81 * grade
+    speed = max(0.0, min(DRIVE_SPEED_MPS, truck.speed_mps + acceleration * dt_s))
+    distance = (truck.speed_mps + speed) * dt_s / 2
+    half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)
+    heading = remainder(truck.heading_rad + 2 * half_turn, tau)
+    chord = distance * sin(half_turn) / half_turn if half_turn else distance
+    x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
+    y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
+    projection = road.project(x_m, y_m)
+    return replace(
+        truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
+        speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
+        pitch_rad=atan(_road_grade(road, projection.point.s_m, heading)),
+    )
+
+
+def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
+    # Along a curved wall, a truck's side can cross a boundary between its
+    # corners. Check intermediate points at roughly metre-scale intervals.
+    for start, end in _edges(footprint):
+        subdivisions = ceil(hypot(end[0] - start[0], end[1] - start[1]))
+        for step in range(subdivisions):
+            t = step / subdivisions
+            point = road.project(
+                start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t,
+            )
+            lower, upper = road.bounds(point.point.s_m)
+            if point.lateral_m > upper + 1e-6:
+                return "rock_wall"
+            if point.lateral_m < lower - 1e-6:
+                return "guardrail"
+    return None
+
+
 class MountainSimulation:
     """A manually driven large truck sharing one road with a scripted small truck."""
 
@@ -135,37 +187,6 @@ class MountainSimulation:
         self.finished = False
         self._traffic_started = False
 
-    def _grade(self, station_m: float, heading_rad: float) -> float:
-        back = self.road.at(station_m - 0.5)
-        ahead = self.road.at(station_m + 0.5)
-        grade = (ahead.z_m - back.z_m) / (ahead.s_m - back.s_m)
-        return grade * cos(heading_rad - self.road.at(station_m).heading_rad)
-
-    def _drive(self, controls: DriveInput, dt_s: float) -> TruckState:
-        truck = self.truck
-        if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or controls.brake > 0.0):
-            return truck
-        grade = self._grade(truck.s_m, truck.heading_rad)
-        mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if self.loaded else 0.0)
-        motive_acceleration = (
-            controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg
-            if controls.brake == 0.0 else 0.0
-        )
-        acceleration = motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2 - 9.81 * grade
-        speed = max(0.0, min(DRIVE_SPEED_MPS, truck.speed_mps + acceleration * dt_s))
-        distance = (truck.speed_mps + speed) * dt_s / 2
-        half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)
-        heading = remainder(truck.heading_rad + 2 * half_turn, tau)
-        chord = distance * sin(half_turn) / half_turn if half_turn else distance
-        x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
-        y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
-        projection = self.road.project(x_m, y_m)
-        return replace(
-            truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
-            speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
-            pitch_rad=atan(self._grade(projection.point.s_m, heading)),
-        )
-
     def _passing_truck(self, dt_s: float) -> TruckState | None:
         if self.oncoming is None or not self._traffic_started:
             return self.oncoming
@@ -179,7 +200,7 @@ class MountainSimulation:
         )
         return replace(
             state, speed_mps=ONCOMING_SPEED_MPS if station > 3.0 else 0.0,
-            pitch_rad=atan(self._grade(station, state.heading_rad)),
+            pitch_rad=atan(_road_grade(self.road, station, state.heading_rad)),
         )
 
     def _oncoming_practice_offset(self, station_m: float) -> float:
@@ -193,24 +214,10 @@ class MountainSimulation:
         return ONCOMING_PRACTICE_WIDTH_SHARE * max(0.0, width_m - NARROW_BEND_WIDTH_M)
 
     def _road_contact(self, footprint: Footprint) -> str | None:
-        # Along a curved wall, a truck's side can cross a boundary between its
-        # corners. Check intermediate points at roughly metre-scale intervals.
-        for start, end in _edges(footprint):
-            subdivisions = ceil(hypot(end[0] - start[0], end[1] - start[1]))
-            for step in range(subdivisions):
-                t = step / subdivisions
-                point = self.road.project(
-                    start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t,
-                )
-                lower, upper = self.road.bounds(point.point.s_m)
-                if point.lateral_m > upper + 1e-6:
-                    return "rock_wall"
-                if point.lateral_m < lower - 1e-6:
-                    return "guardrail"
-        return None
+        return _road_contact(self.road, footprint)
 
     def _advance(self, controls: DriveInput, dt_s: float) -> None:
-        next_truck = self._drive(controls, dt_s)
+        next_truck = _drive_truck(self.road, self.truck, controls, dt_s, loaded=self.loaded)
         self._traffic_started = self._traffic_started or next_truck.speed_mps > 0.0
         next_oncoming = self._passing_truck(dt_s)
         self.elapsed_s += dt_s

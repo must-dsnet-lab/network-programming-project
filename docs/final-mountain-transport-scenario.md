@@ -188,3 +188,19 @@ python -X utf8 -B -m examples.demo_mountain_prototype --check --empty --solo
 ### 手动试跑
 
 项目负责人手动走完 `471f53f` 的 134 m 原型全程，反馈当前错车难度合理，运动过程无明显问题。本轮评价范围为驾驶操作与车辆运动，外观另行验收。上述净距和用时均来自确定性参考驾驶。
+
+## 8. 本机双车同图原型
+
+两辆大货车共用 134 m 试验路和同一个仿真时钟。A 车满载从山脚出发，B 车空载从上部出发。两辆车分别记录速度、位置、碰撞和到达状态。碰到岩壁或护栏时，涉事车辆停车，仍占据道路。发生两车接触时，两辆车停车。
+
+在第 7 节所用 Python 环境中运行。
+
+```powershell
+python -X utf8 -B -m examples.demo_mountain_prototype --dual
+python -X utf8 -B -m examples.demo_mountain_prototype --dual --ai A
+python -X utf8 -B -m examples.demo_mountain_prototype --dual --ai B
+```
+
+A 车用 **W / S** 加速和制动、**A / D** 转向。B 车用 **↑ / ↓** 加速和制动、**← / →** 转向。按 **Tab** 切换跟拍车辆，**V** 切换全局俯视，**C** 回到所选车辆后方，**R** 重开试跑。用 `--ai` 指定其中一辆交给 AI，另一辆仍使用对应键位。AI 沿本车道低速驾驶，接近对向大车时提前制动。会车预警、湾位分配和站点换班在运输流程阶段接入。
+
+无窗口复跑可在命令后加 `--check`。脚本检查两辆车从相反方向开始移动，其中一辆制动停稳后，另一辆仍能继续移动。三种驾驶员配置使用同一套检查条件。Windows 本机复跑均通过。两车均为手动时，前 2 秒 A 车里程从 7.00 m 增至 9.65 m，B 车从 127.00 m 降至 122.68 m。第 4 秒 A 车制动至 0.00 m/s，B 车仍以 5.00 m/s 行驶。

@@ -12,6 +12,7 @@ from rover.core.mountain_simulation import (
     PLAYER_LATERAL_M,
     MountainSimulation,
 )
+from rover.core.mountain_traffic import MountainTrafficSimulation
 
 
 def run_reference_drive(simulation: MountainSimulation) -> float:
@@ -52,18 +53,67 @@ def _show_check(simulation: MountainSimulation) -> int:
     return 0 if simulation.finished and simulation.collision is None else 1
 
 
+def _show_dual_check(simulation: MountainTrafficSimulation) -> int:
+    """Verify both trucks move independently while sharing the same road and clock."""
+    accelerate = DriveInput(1.0, 0.0, 0.0)
+    brake = DriveInput(0.0, 1.0, 0.0)
+    initial_a = simulation.vehicle("A").truck.s_m
+    initial_b = simulation.vehicle("B").truck.s_m
+    for _ in range(round(2.0 / MAX_STEP_S)):
+        simulation.step(accelerate, accelerate, MAX_STEP_S)
+    moving_a = simulation.vehicle("A").truck
+    moving_b = simulation.vehicle("B").truck
+
+    # Leave the selected AI in control of its truck in the single-player checks.
+    stopped_id, moving_id = ("B", "A") if simulation.ai_truck == "A" else ("A", "B")
+    controls = (brake, accelerate) if stopped_id == "A" else (accelerate, brake)
+    station_before_braking = simulation.vehicle(moving_id).truck.s_m
+    for _ in range(round(2.0 / MAX_STEP_S)):
+        simulation.step(*controls, MAX_STEP_S)
+    stopped = simulation.vehicle(stopped_id)
+    moving = simulation.vehicle(moving_id)
+    passed = (
+        moving_a.s_m > initial_a
+        and moving_b.s_m < initial_b
+        and stopped.truck.speed_mps == 0.0
+        and moving.truck.speed_mps > 0.0
+        and abs(moving.truck.s_m - station_before_braking) > 0.5
+        and stopped.collision is None
+        and moving.collision is None
+    )
+    print(f"Dual drive: {'passed' if passed else 'failed'}; elapsed: {simulation.elapsed_s:.2f} s")
+    print(f"Truck A: station {initial_a:.2f} -> {moving_a.s_m:.2f} m after 2 s")
+    print(f"Truck B: station {initial_b:.2f} -> {moving_b.s_m:.2f} m after 2 s")
+    print(
+        f"Truck {stopped_id}: {stopped.truck.speed_mps:.2f} m/s; "
+        f"truck {moving_id}: still moving at {moving.truck.speed_mps:.2f} m/s"
+    )
+    return 0 if passed else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local short mountain-road driving prototype.")
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
     parser.add_argument("--solo", action="store_true", help="remove the scripted oncoming small truck")
     parser.add_argument("--empty", action="store_true", help="drive the large truck without aggregate")
     parser.add_argument("--narrow", action="store_true", help="restore the original narrow bend")
+    parser.add_argument("--dual", action="store_true", help="drive two large trucks on the same road")
+    parser.add_argument("--ai", choices=("A", "B"), help="assign one truck to AI in dual mode")
     args = parser.parse_args()
-    simulation = MountainSimulation(
-        prototype_road(narrow=args.narrow), small_truck=not args.solo, loaded=not args.empty,
-    )
-    if args.check:
-        return _show_check(simulation)
+    if args.ai and not args.dual:
+        parser.error("--ai requires --dual")
+    if args.dual and (args.solo or args.empty):
+        parser.error("--solo and --empty apply only to the single-truck mode")
+
+    road = prototype_road(narrow=args.narrow)
+    if args.dual:
+        simulation = MountainTrafficSimulation(road, ai_truck=args.ai)
+        if args.check:
+            return _show_dual_check(simulation)
+    else:
+        simulation = MountainSimulation(road, small_truck=not args.solo, loaded=not args.empty)
+        if args.check:
+            return _show_check(simulation)
 
     from PySide6.QtWidgets import QApplication
 

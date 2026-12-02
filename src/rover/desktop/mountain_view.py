@@ -1,25 +1,26 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from dataclasses import dataclass
-from math import atan2, cos, hypot, radians, remainder, sin, tau
+from math import atan2, cos, hypot, pi, radians, remainder, sin, tau
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import MountainSimulation, TruckState
+from rover.core.mountain_traffic import MountainTrafficSimulation, TruckId
 
 
 type Point3 = tuple[float, float, float]
 
 _FRAME_MS = 16
-_THROTTLE = {Qt.Key.Key_W, Qt.Key.Key_Up}
-_BRAKE = {Qt.Key.Key_S, Qt.Key.Key_Down}
-_LEFT = {Qt.Key.Key_A, Qt.Key.Key_Left}
-_RIGHT = {Qt.Key.Key_D, Qt.Key.Key_Right}
-_DRIVE_KEYS = _THROTTLE | _BRAKE | _LEFT | _RIGHT
+_WASD = ({Qt.Key.Key_W}, {Qt.Key.Key_S}, {Qt.Key.Key_A}, {Qt.Key.Key_D})
+_ARROWS = ({Qt.Key.Key_Up}, {Qt.Key.Key_Down}, {Qt.Key.Key_Left}, {Qt.Key.Key_Right})
+_SINGLE_TRUCK_KEYS = tuple(letters | arrows for letters, arrows in zip(_WASD, _ARROWS))
+_DRIVE_KEYS = set.union(*_SINGLE_TRUCK_KEYS)
+_TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
 _CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
 _CHASE_YAW = atan2(1.45, 15.5)
@@ -208,7 +209,7 @@ def _road_scene(road: MountainRoad) -> tuple[list[tuple[float, list[_Face]]], tu
     return sections, tuple((point.x_m, point.y_m, point.z_m) for point in points)
 
 
-def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]:
+def _truck_faces(truck: TruckState, *, small: bool, loaded: bool, color: str | None = None) -> list[_Face]:
     half_length = truck.dimensions.length_m / 2
     half_width = truck.dimensions.width_m / 2
     cos_heading, sin_heading = cos(truck.heading_rad), sin(truck.heading_rad)
@@ -236,7 +237,7 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]
     cab_start = half_length * (0.24 if small else 0.36)
     deck_height = 0.88 if small else 1.18
     cab_roof = 2.28 if small else 3.21
-    body_color = "#dc7554" if small else "#d9aa58"
+    body_color = color or ("#dc7554" if small else "#d9aa58")
     box(-half_length, half_length, -half_width * 0.87, half_width * 0.87, 0.42, deck_height, "#252f32")
     box(cab_start, half_length, -half_width, half_width, deck_height, cab_roof, body_color)
     box(cab_start + 0.14, half_length + 0.002, -half_width * 1.002, half_width * 1.002,
@@ -262,11 +263,14 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]
 
 
 class MountainWindow(QWidget):
-    def __init__(self, simulation: MountainSimulation, *, animate: bool = True):
+    def __init__(self, simulation: MountainSimulation | MountainTrafficSimulation, *, animate: bool = True):
         super().__init__()
         self.simulation = simulation
         self._pressed: set[int] = set()
-        self._overhead = False
+        self._overhead = isinstance(simulation, MountainTrafficSimulation)
+        self._followed: TruckId = (
+            "B" if isinstance(simulation, MountainTrafficSimulation) and simulation.ai_truck == "A" else "A"
+        )
         self._orbit_yaw = 0.0
         self._orbit_pitch = _CHASE_PITCH
         self._orbit_drag_position: QPointF | None = None
@@ -274,8 +278,8 @@ class MountainWindow(QWidget):
         bounds = tuple((min(axis), max(axis)) for axis in zip(*points))
         self._scene_center = tuple((low + high) / 2 for low, high in bounds)
         self._scene_span = hypot(bounds[0][1] - bounds[0][0], bounds[1][1] - bounds[1][0])
-        self.setWindowTitle("Rover · 盘山便道")
-        self.setAccessibleName("盘山便道驾驶原型")
+        self.setWindowTitle("Rover · 盘山便道双车" if self._overhead else "Rover · 盘山便道")
+        self.setAccessibleName("盘山便道双车驾驶原型" if self._overhead else "盘山便道驾驶原型")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(760, 480)
         self.resize(1080, 680)
@@ -285,13 +289,35 @@ class MountainWindow(QWidget):
             self._timer.start()
 
     def advance_frame(self) -> None:
-        throttle = int(bool(self._pressed & _THROTTLE))
-        brake = int(bool(self._pressed & _BRAKE))
-        direction = int(bool(self._pressed & _LEFT)) - int(bool(self._pressed & _RIGHT))
-        # Digital keys should allow small heading corrections at road speed.
-        steering = direction * (2.2 / max(2.2, self.simulation.truck.speed_mps))
-        self.simulation.step(DriveInput(throttle, brake, steering), _FRAME_MS / 1000)
+        sim = self.simulation
+        dt_s = _FRAME_MS / 1000
+        if isinstance(sim, MountainTrafficSimulation):
+            a = self._driver_input(sim.vehicle("A").truck, _WASD) if sim.ai_truck != "A" else DriveInput(0, 0, 0)
+            b = self._driver_input(sim.vehicle("B").truck, _ARROWS) if sim.ai_truck != "B" else DriveInput(0, 0, 0)
+            sim.step(a, b, dt_s)
+        else:
+            sim.step(self._driver_input(sim.truck, _SINGLE_TRUCK_KEYS), dt_s)
         self.update()
+
+    def _driver_input(self, truck: TruckState, bindings: tuple[set[Qt.Key], ...]) -> DriveInput:
+        throttle, brake, left, right = (int(bool(self._pressed & keys)) for keys in bindings)
+        # Digital keys should allow small heading corrections at road speed.
+        steering = (left - right) * (2.2 / max(2.2, truck.speed_mps))
+        return DriveInput(throttle, brake, steering)
+
+    def event(self, event: QEvent) -> bool:
+        # QWidget reserves Tab for focus traversal before short-cut key handling.
+        if (
+            event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent)
+            and event.key() == Qt.Key.Key_Tab and isinstance(self.simulation, MountainTrafficSimulation)
+        ):
+            if not event.isAutoRepeat():
+                self._end_orbit_drag()
+                self._followed = "B" if self._followed == "A" else "A"
+                self._overhead = False
+                self.update()
+            return True
+        return super().event(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         key = event.key()
@@ -366,15 +392,17 @@ class MountainWindow(QWidget):
             self.unsetCursor()
 
     def _camera(self) -> _Camera:
-        truck = self.simulation.truck
         if self._overhead:
             x, y, z = self._scene_center
             span = max(self._scene_span, 30.0)
             return _Camera((x + 0.12 * span, y - 0.33 * span, z + 0.78 * span),
                            self._scene_center, self.width(), self.height())
 
-        road = self.simulation.road
-        heading = road.at(truck.s_m).heading_rad
+        sim = self.simulation
+        road = sim.road
+        truck = sim.vehicle(self._followed).truck if isinstance(sim, MountainTrafficSimulation) else sim.truck
+        direction = -1 if isinstance(sim, MountainTrafficSimulation) and self._followed == "B" else 1
+        heading = road.at(truck.s_m).heading_rad + (pi if direction < 0 else 0)
         pivot = (truck.x_m, truck.y_m, truck.z_m + 1.4)
         yaw = heading + _CHASE_YAW + self._orbit_yaw
         reach = _CHASE_DISTANCE_M * cos(self._orbit_pitch)
@@ -383,10 +411,10 @@ class MountainWindow(QWidget):
         if self._orbit_yaw:
             eye = _eye_above_ledge(road, pivot, eye)
 
-        if truck.s_m + 8.0 >= road.length_m:
+        if not 0.0 < truck.s_m + direction * 8.0 < road.length_m:
             forward = (truck.x_m + 13.0 * cos(heading), truck.y_m + 13.0 * sin(heading), truck.z_m + 1.0)
         else:
-            forward = _road_vertex(road.at(truck.s_m + 13.0), -0.45, 1.0)
+            forward = _road_vertex(road.at(truck.s_m + direction * 13.0), -0.45 * direction, 1.0)
         # Keep the approaching road in view from behind, and center the truck during inspection.
         look_ahead = max(0.0, cos(self._orbit_yaw)) ** 2 * min(1.0, reach / (_CHASE_DISTANCE_M * cos(_CHASE_PITCH)))
         target = tuple(center + (ahead - center) * look_ahead for center, ahead in zip(pivot, forward))
@@ -395,16 +423,25 @@ class MountainWindow(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         with QPainter(self) as painter:
             self._draw_backdrop(painter)
-            station = self.simulation.truck.s_m
-            faces = [face for s_m, section in self._sections
-                     if self._overhead or self._orbit_yaw or s_m >= station - 22.0 for face in section]
-            faces.extend(_truck_faces(self.simulation.truck, small=False, loaded=self.simulation.loaded))
-            if self.simulation.oncoming is not None:
-                faces.extend(_truck_faces(self.simulation.oncoming, small=True, loaded=False))
+            sim = self.simulation
+            if isinstance(sim, MountainTrafficSimulation):
+                faces = [face for _, section in self._sections for face in section]
+                for truck_id, color in _TRAFFIC_COLORS.items():
+                    vehicle = sim.vehicle(truck_id)
+                    faces.extend(_truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color))
+            else:
+                faces = [face for s_m, section in self._sections
+                         if self._overhead or self._orbit_yaw or s_m >= sim.truck.s_m - 22.0 for face in section]
+                faces.extend(_truck_faces(sim.truck, small=False, loaded=sim.loaded))
+                if sim.oncoming is not None:
+                    faces.extend(_truck_faces(sim.oncoming, small=True, loaded=False))
             self._camera().draw(painter, faces)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            self._draw_hud(painter)
+            if isinstance(sim, MountainTrafficSimulation):
+                self._draw_traffic_hud(painter, sim)
+            else:
+                self._draw_hud(painter, sim)
 
     def _draw_backdrop(self, painter: QPainter) -> None:
         if self._overhead:
@@ -443,8 +480,53 @@ class MountainWindow(QWidget):
         painter.setPen(QColor(color))
         painter.drawText(QPointF(x, y), text)
 
-    def _draw_hud(self, painter: QPainter) -> None:
-        sim, width, height = self.simulation, self.width(), self.height()
+    def _draw_traffic_hud(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
+        width, height = self.width(), self.height()
+        muted, amber = "#a7bab5", "#f5c87f"
+        for truck_id, color in _TRAFFIC_COLORS.items():
+            vehicle = sim.vehicle(truck_id)
+            truck = vehicle.truck
+            left = 22 if truck_id == "A" else width - 253
+            self._panel(painter, QRectF(left, 22, 231, 126))
+            self._text(painter, left + 16, 49, f"{truck_id}  大货车", 17, color, bold=True)
+            driver = "AI" if sim.ai_truck == truck_id else "玩家"
+            load = "重载" if vehicle.loaded else "空载"
+            self._text(painter, left + 143, 48, f"{driver} · {load}", 12, muted)
+            self._text(painter, left + 16, 91, f"{truck.speed_mps * 3.6:04.1f}", 29, bold=True)
+            self._text(painter, left + 83, 91, "km/h", 11, muted)
+            self._text(painter, left + 129, 90, f"里程  {truck.s_m:.1f} m", 12, muted)
+            if vehicle.collision:
+                status = _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
+            elif vehicle.finished:
+                status = "抵达终点"
+            else:
+                status = "行驶中" if truck.speed_mps > 0 else "停车"
+            self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision else muted)
+            self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
+
+        left = width / 2 - 100
+        self._panel(painter, QRectF(left, 22, 200, 126))
+        camera = "全局俯视" if self._overhead else f"跟车视角  {self._followed}"
+        self._text(painter, left + 16, 48, camera, 15, bold=True)
+        gap = abs(sim.vehicle("B").truck.s_m - sim.vehicle("A").truck.s_m)
+        self._text(painter, left + 16, 74, f"沿路相距  {gap:.1f} m", 12, muted)
+        clearance = "—" if sim.closest_clearance_m is None else f"{sim.closest_clearance_m:.2f} m"
+        self._text(painter, left + 16, 97, f"最近会车净距  {clearance}", 12, amber)
+        detail = (f"会车湾  {sim.road.bay_start_m:g}–{sim.road.bay_end_m:g} m"
+                  if self._overhead else "左键拖动环视")
+        self._text(painter, left + 16, 125, detail, 11, muted)
+
+        controls = (
+            ("A  WASD", _TRAFFIC_COLORS["A"]), ("B  方向键", _TRAFFIC_COLORS["B"]),
+            ("Tab  切换跟车", amber), ("V  全局俯视", amber), ("C  回正", amber), ("R  重开", amber),
+        )
+        self._panel(painter, QRectF(22, height - 63, width - 44, 41))
+        for index, (label, color) in enumerate(controls):
+            x = 39 + index * (width - 75) / len(controls)
+            self._text(painter, x, height - 37, label, 13, color, bold=True)
+
+    def _draw_hud(self, painter: QPainter, sim: MountainSimulation) -> None:
+        width, height = self.width(), self.height()
         truck = sim.truck
         muted, amber = "#a7bab5", "#f5c87f"
         self._panel(painter, QRectF(22, 22, 304, 117))

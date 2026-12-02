@@ -1,12 +1,15 @@
 import unittest
 from dataclasses import replace
+from math import hypot
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
+from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainSimulation
+from rover.core.mountain_traffic import MountainTrafficSimulation
 from rover.desktop.mountain_view import MountainWindow
 from tests.qt_fixture import dispose_widget
 
@@ -159,3 +162,84 @@ class TestMountainView(unittest.TestCase):
         loaded = self._scene()
         self.simulation.loaded = False
         self.assertNotEqual(loaded, self._scene(), "cargo must be visible from uphill")
+
+
+class TestMountainTrafficView(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.simulation = MountainTrafficSimulation()
+        self.window = MountainWindow(self.simulation, animate=False)
+        self.window.resize(960, 600)
+        self.addCleanup(dispose_widget, self.window)
+
+    def _drive(self, window, key):
+        QTest.keyPress(window, key)
+        for _ in range(40):
+            window.advance_frame()
+        QTest.keyRelease(window, key)
+
+    def test_each_pedal_set_drives_its_own_truck_even_when_following_the_other(self):
+        a = self.simulation.vehicle("A").truck
+        b = self.simulation.vehicle("B").truck
+        QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        self._drive(self.window, Qt.Key.Key_W)
+        a_after = self.simulation.vehicle("A").truck
+        self.assertGreater(a_after.s_m, a.s_m)
+        self.assertEqual(self.simulation.vehicle("B").truck, b)
+        self._drive(self.window, Qt.Key.Key_Up)
+        self.assertLess(self.simulation.vehicle("B").truck.s_m, b.s_m)
+        self.assertLessEqual(self.simulation.vehicle("A").truck.speed_mps, a_after.speed_mps)
+
+    def test_manual_pedals_for_ai_change_neither_truck(self):
+        for ai_truck, key in (("A", Qt.Key.Key_W), ("B", Qt.Key.Key_Up)):
+            with self.subTest(ai_truck=ai_truck):
+                sim = MountainTrafficSimulation(ai_truck=ai_truck)
+                window = MountainWindow(sim, animate=False)
+                self.addCleanup(dispose_widget, window)
+                self._drive(window, key)
+                baseline = MountainTrafficSimulation(ai_truck=ai_truck)
+                idle = DriveInput(0, 0, 0)
+                for _ in range(40):
+                    baseline.step(idle, idle, 0.016)
+                self.assertAlmostEqual(sim.elapsed_s, baseline.elapsed_s)
+                for truck in ("A", "B"):
+                    self.assertEqual(sim.vehicle(truck), baseline.vehicle(truck))
+
+    def test_tab_enters_chase_and_switches_the_followed_truck(self):
+        self.window.show()
+        overview = self.window.grab().toImage()
+        distances = []
+        for _ in range(2):
+            QTest.keyClick(self.window, Qt.Key.Key_Tab)
+            eye_x, eye_y, _ = self.window._camera().eye
+            distances.append(tuple(hypot(eye_x - truck.x_m, eye_y - truck.y_m) for truck in (
+                self.simulation.vehicle("A").truck, self.simulation.vehicle("B").truck,
+            )))
+            self.assertNotEqual(self.window.grab().toImage(), overview)
+        b_camera, a_camera = distances
+        self.assertLess(b_camera[1], b_camera[0])
+        self.assertLess(a_camera[0], a_camera[1])
+        QTest.keyClick(self.window, Qt.Key.Key_V)
+        self.assertEqual(self.window.grab().toImage(), overview)
+
+    def test_leaving_overview_follows_local_player_when_a_is_ai(self):
+        sim = MountainTrafficSimulation(ai_truck="A")
+        window = MountainWindow(sim, animate=False)
+        self.addCleanup(dispose_widget, window)
+        QTest.keyClick(window, Qt.Key.Key_V)
+        eye_x, eye_y, _ = window._camera().eye
+        a, b = sim.vehicle("A").truck, sim.vehicle("B").truck
+        self.assertLess(hypot(eye_x - b.x_m, eye_y - b.y_m), hypot(eye_x - a.x_m, eye_y - a.y_m))
+
+    def test_reset_returns_both_trucks_to_the_start(self):
+        start = tuple(self.simulation.vehicle(name) for name in ("A", "B"))
+        self._drive(self.window, Qt.Key.Key_W)
+        self._drive(self.window, Qt.Key.Key_Up)
+        for name, initial in zip(("A", "B"), start):
+            self.assertNotEqual(self.simulation.vehicle(name), initial)
+        QTest.keyClick(self.window, Qt.Key.Key_R)
+        self.assertEqual(tuple(self.simulation.vehicle(name) for name in ("A", "B")), start)
+        self.assertEqual(self.simulation.elapsed_s, 0.0)
