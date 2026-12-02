@@ -73,6 +73,8 @@
 
 加 `--dual` 可在同一台电脑上驾驶两辆大货车。加 `--ai A` 或 `--ai B` 可指定由 AI 驾驶的车辆。`--bay-practice` 从会车湾附近开始练习。 [双车键位与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型)
 
+默认使用 D 挡。单人可用 `Q/E` 或 `Page Down/Page Up` 调整油门上限，松开方向键会保持当前转向，按 `X` 或 `End` 回中。 [精细操控与可选挡位](docs/final-mountain-transport-scenario.md#本机驾驶室与虚拟方向盘)
+
 ### 开发清单（交付归档）
 
 清单保留各开发阶段的实现和验收状态。未勾选项表示历史专项尚无完整留证。原始数据及证据边界见[高级版验收记录](#advanced-acceptance-status)。

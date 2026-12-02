@@ -214,47 +214,82 @@ class TestMountainView(unittest.TestCase):
         self.simulation.loaded = False
         self.assertNotEqual(loaded, self._scene(), "cargo must be visible from uphill")
 
-    def test_keyboard_wheel_and_pedal_apply_partial_input_before_full_travel(self):
+    def test_keyboard_steering_holds_at_partial_angle_until_centered(self):
         with patch.object(self.simulation, "step") as step:
-            QTest.keyPress(self.window, Qt.Key.Key_W)
-            QTest.keyPress(self.window, Qt.Key.Key_A)
+            QTest.keyClick(self.window, Qt.Key.Key_A)
             self.window.advance_frame()
-            first = step.call_args.args[0]
-            self.assertGreater(first.steering, 0)
-            self.assertLess(first.steering, 0.1)
-            self.assertGreater(first.throttle, 0)
-            self.assertLess(first.throttle, 0.1)
+            tapped = step.call_args.args[0].steering
+            self.assertGreater(tapped, 0)
+            self.assertLess(tapped, 0.1)
+            QTest.keyPress(self.window, Qt.Key.Key_A)
             for _ in range(20):
                 self.window.advance_frame()
-            held = step.call_args.args[0]
-            self.assertLess(first.steering, held.steering)
-            self.assertLess(first.throttle, held.throttle)
+            angle = step.call_args.args[0].steering
+            self.assertLess(tapped, angle)
+            self.assertLess(angle, 1.0)
             QTest.keyRelease(self.window, Qt.Key.Key_A)
-            QTest.keyRelease(self.window, Qt.Key.Key_W)
+            for _ in range(30):
+                self.window.advance_frame()
+                self.assertEqual(step.call_args.args[0].steering, angle)
+            QTest.keyClick(self.window, Qt.Key.Key_X)
             self.window.advance_frame()
-            released = step.call_args.args[0]
-            self.assertGreater(released.steering, 0)
-            self.assertLess(released.steering, held.steering)
-            self.assertEqual(released.throttle, 0)
+            self.assertEqual(step.call_args.args[0].steering, 0)
 
-    def test_gear_and_throttle_limit_change_the_driving_input(self):
-        QTest.keyClick(self.window, Qt.Key.Key_1)
-        for _ in range(5):
-            QTest.keyClick(self.window, Qt.Key.Key_Minus)
-        QTest.keyPress(self.window, Qt.Key.Key_W)
+    def test_throttle_trim_holds_partial_pedal_and_brake_overrides_it(self):
+        for _ in range(12):
+            QTest.keyClick(self.window, Qt.Key.Key_Q)
         with patch.object(self.simulation, "step") as step:
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            self.window.advance_frame()
+            self.assertGreater(step.call_args.args[0].throttle, 0)
+            self.assertLess(step.call_args.args[0].throttle, 0.1)
             for _ in range(60):
                 self.window.advance_frame()
-            limited = step.call_args.args[0]
-            self.assertEqual(limited.gear, "1")
-            self.assertAlmostEqual(limited.throttle, 0.5)
-            QTest.keyClick(self.window, Qt.Key.Key_N)
+            self.assertAlmostEqual(step.call_args.args[0].throttle, 0.4)
+            for _ in range(10):
+                self.window.advance_frame()
+                self.assertAlmostEqual(step.call_args.args[0].throttle, 0.4)
+            QTest.keyClick(self.window, Qt.Key.Key_E)
+            for _ in range(5):
+                self.window.advance_frame()
+            self.assertAlmostEqual(step.call_args.args[0].throttle, 0.45)
+            QTest.keyPress(self.window, Qt.Key.Key_Space)
             self.window.advance_frame()
-            self.assertEqual(step.call_args.args[0].gear, "N")
-            QTest.keyClick(self.window, Qt.Key.Key_G)
+            self.assertEqual(step.call_args.args[0].throttle, 0)
+            self.assertEqual(step.call_args.args[0].brake, 1)
+            QTest.keyRelease(self.window, Qt.Key.Key_Space)
             self.window.advance_frame()
-            self.assertEqual(step.call_args.args[0].gear, "D")
+            self.assertGreater(step.call_args.args[0].throttle, 0)
+            QTest.keyRelease(self.window, Qt.Key.Key_W)
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].throttle, 0)
+
+    def test_d_is_default_and_experimental_gears_remain_available(self):
+        with patch.object(self.simulation, "step") as step:
+            for key, gear in ((None, "D"), (Qt.Key.Key_1, "1"), (Qt.Key.Key_N, "N"), (Qt.Key.Key_G, "D")):
+                if key is not None:
+                    QTest.keyClick(self.window, key)
+                self.window.advance_frame()
+                self.assertEqual(step.call_args.args[0].gear, gear)
+
+    def test_throttle_trim_repeats_only_while_the_key_is_held(self):
+        repeat = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Q, Qt.KeyboardModifier.NoModifier, "", True)
+        QTest.keyPress(self.window, Qt.Key.Key_Q)
+        self.app.sendEvent(self.window, repeat)
+        with patch.object(self.simulation, "step") as step:
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            for _ in range(60):
+                self.window.advance_frame()
+            self.assertAlmostEqual(step.call_args.args[0].throttle, 0.9)
+
+            QTest.keyClick(self.window, Qt.Key.Key_R)
+            self.app.sendEvent(self.window, repeat)
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            for _ in range(60):
+                self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].throttle, 1.0)
         QTest.keyRelease(self.window, Qt.Key.Key_W)
+        QTest.keyRelease(self.window, Qt.Key.Key_Q)
 
     def test_cab_uses_truck_heading_and_hides_own_exterior(self):
         chase = self._scene()
@@ -301,20 +336,43 @@ class TestMountainView(unittest.TestCase):
         self.assertGreater(stronger_left, slight_left)
         self.assertLess(right, 0)
 
-    def test_releasing_wheel_losing_focus_switching_view_and_reset_clear_steering(self):
-        for action in ("release", "focus", "view", "reset"):
+    def test_mouse_steering_holds_after_release_and_view_switch(self):
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        end = start_wheel_drag(self.window, -42)
+        QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+        QTest.keyClick(self.window, Qt.Key.Key_C)
+        with patch.object(self.simulation, "step") as step:
+            self.window.advance_frame()
+            self.assertGreater(step.call_args.args[0].steering, 0.1)
+            QTest.keyClick(self.window, Qt.Key.Key_End)
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].steering, 0)
+
+    def test_lost_mouse_capture_ends_drag_and_preserves_last_wheel_angle(self):
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        end = start_wheel_drag(self.window, -42)
+        with patch.object(self.simulation, "step") as step:
+            self.window.advance_frame()
+            angle = step.call_args.args[0].steering
+            self.assertGreater(angle, 0)
+            self.app.sendEvent(self.window, QEvent(QEvent.Type.UngrabMouse))
+            QTest.mouseMove(self.window, end + QPoint(170, 0))
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].steering, angle)
+        QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+
+    def test_focus_loss_reset_and_center_clear_steering_during_drag(self):
+        for action in ("focus", "reset", "center"):
             with self.subTest(action=action):
                 QTest.keyClick(self.window, Qt.Key.Key_C)
                 QTest.keyClick(self.window, Qt.Key.Key_F)
                 QTest.keyClick(self.window, Qt.Key.Key_R)
                 end = start_wheel_drag(self.window, -60)
-                if action == "release":
-                    QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
-                elif action == "focus":
+                if action == "focus":
                     self.app.sendEvent(self.window, QFocusEvent(QEvent.Type.FocusOut))
-                elif action == "view":
-                    QTest.keyClick(self.window, Qt.Key.Key_V)
-                    QTest.keyClick(self.window, Qt.Key.Key_V)
+                elif action == "center":
+                    QTest.keyClick(self.window, Qt.Key.Key_X)
+                    QTest.mouseMove(self.window, end - QPoint(20, 0))
                 else:
                     QTest.keyClick(self.window, Qt.Key.Key_R)
                 before = self.simulation.truck
@@ -322,8 +380,7 @@ class TestMountainView(unittest.TestCase):
                 for _ in range(26):
                     self.window.advance_frame()
                 QTest.keyRelease(self.window, Qt.Key.Key_W)
-                if action != "release":
-                    QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+                QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
                 self.assertGreater(self.simulation.truck.s_m, before.s_m)
                 self.assertEqual(self.simulation.truck.heading_rad, before.heading_rad)
 
@@ -417,21 +474,33 @@ class TestMountainTrafficView(unittest.TestCase):
         QTest.keyRelease(self.window, Qt.Key.Key_Down)
         self.assertEqual(self.simulation.vehicle("B").truck.speed_mps, 0.0)
 
-    def test_selected_truck_gear_and_throttle_limit_do_not_change_other_truck(self):
+    def test_trim_and_center_follow_the_driver_keys_not_the_camera(self):
         QTest.keyClick(self.window, Qt.Key.Key_Tab)
         QTest.keyClick(self.window, Qt.Key.Key_2)
-        for _ in range(5):
-            QTest.keyClick(self.window, Qt.Key.Key_Minus)
+        for _ in range(8):
+            QTest.keyClick(self.window, Qt.Key.Key_Q)
+        QTest.keyClick(self.window, Qt.Key.Key_A)
+        QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        for _ in range(12):
+            QTest.keyClick(self.window, Qt.Key.Key_PageDown)
+        QTest.keyClick(self.window, Qt.Key.Key_Right)
         QTest.keyPress(self.window, Qt.Key.Key_W)
         QTest.keyPress(self.window, Qt.Key.Key_Up)
         with patch.object(self.simulation, "step") as step:
             for _ in range(70):
                 self.window.advance_frame()
             a, b, _ = step.call_args.args
+            self.assertGreater(a.steering, 0)
+            self.assertLess(b.steering, 0)
+            QTest.keyClick(self.window, Qt.Key.Key_End)
+            self.window.advance_frame()
+            next_a, next_b, _ = step.call_args.args
+            self.assertEqual(next_a.steering, a.steering)
+            self.assertEqual(next_b.steering, 0)
         QTest.keyRelease(self.window, Qt.Key.Key_Up)
         QTest.keyRelease(self.window, Qt.Key.Key_W)
         self.assertEqual((a.gear, b.gear), ("D", "2"))
-        self.assertEqual((a.throttle, b.throttle), (1.0, 0.5))
+        self.assertEqual((a.throttle, b.throttle), (0.6, 0.4))
 
     def test_tab_enters_chase_and_switches_the_followed_truck(self):
         self.window.show()
