@@ -8,7 +8,10 @@ from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QKeyEvent, QL
 from PySide6.QtWidgets import QWidget
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import PLAYER_LATERAL_M, MountainDriveInput, MountainGear, MountainSimulation, TruckState
+from rover.core.mountain_simulation import (
+    PLAYER_LATERAL_M, REVERSE_SPEED_MPS, MountainDriveInput, MountainGear, MountainSimulation, TruckState,
+    mountain_forward_speed_limit_mps,
+)
 from rover.core.mountain_traffic import (
     BayPassingPhase, DestinationStatus, MountainTrafficSimulation, TrafficVehicle, TransportAction, TruckId,
 )
@@ -20,6 +23,7 @@ type Point3 = tuple[float, float, float]
 type StationZone = tuple[float, float, str]
 
 _FRAME_MS = 16
+_MAX_FRAME_CATCHUP_MS = 5 * _FRAME_MS
 _SIDE_ARROWS = {Qt.Key.Key_Left, Qt.Key.Key_Right}
 _STEER_KEYS = _SIDE_ARROWS | {Qt.Key.Key_Up, Qt.Key.Key_Down}
 _STEERING_CHORDS = {
@@ -48,6 +52,7 @@ _STEER_RETURN_GAIN = 3.4
 _MIN_STEER_RETURN_PER_S = 0.27
 _MAX_STEER_RETURN_PER_S = 1.25
 _PEDAL_PRESS_PER_S = 1.4
+_MIN_SPEED_STEERING_FACTOR = 0.32
 _STEERING_HINT = "↑+←/→ 转动   按住 ↑ 保舵   松开 ↑ 回中   X 立即回中"
 _TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
@@ -77,6 +82,10 @@ class _DriverControls:
     throttle_limit_pct: int = 0
     gear: MountainGear = MountainGear.AUTO
     reverse_requested: bool = False
+
+    @property
+    def forward_speed_limit_mps(self) -> float | None:
+        return mountain_forward_speed_limit_mps(self.throttle_limit_pct, self.gear)
 
     def set_steering(self, value: float) -> None:
         self.steering = max(-1.0, min(1.0, value))
@@ -478,8 +487,12 @@ class MountainWindow(QWidget):
             limit = controls.throttle_limit_pct / 100
             controls.throttle = min(limit, controls.throttle + _PEDAL_PRESS_PER_S * dt_s)
 
-        steering = controls.steering * (2.2 / max(2.2, truck.speed_mps))
-        return MountainDriveInput(controls.throttle, int(brake), steering, reverse_requested, controls.gear)
+        # Keep steering damped at higher speeds while allowing the road's curve radius.
+        steering_factor = max(_MIN_SPEED_STEERING_FACTOR, 2.2 / max(2.2, truck.speed_mps))
+        return MountainDriveInput(
+            controls.throttle, int(brake), controls.steering * steering_factor, reverse_requested, controls.gear,
+            forward_speed_limit_mps=controls.forward_speed_limit_mps,
+        )
 
     def _adjust_throttle_limit(self, change_pct: int) -> None:
         controls = self._controls
@@ -508,10 +521,17 @@ class MountainWindow(QWidget):
         return "拖动方向盘 · 松手回中" if self._manual_cab() else "旁观 · 方向盘只读"
 
     def _pedal_hint(self) -> str:
-        return (
-            f"W/S 前进/倒车   空格 制动   油门上限 {self._controls.throttle_limit_pct}%"
-            "   Shift 点按升/长按连降"
-        )
+        keys = "W/S 前进/倒车   空格 制动"
+        shift = "Shift 点按升/长按连降"
+        if self._in_cab() and self._manual_cab():
+            return f"{keys}   {shift}"
+        sim = self.simulation
+        truck = sim.vehicle(self._local_truck).truck if isinstance(sim, MountainTrafficSimulation) else sim.truck
+        return f"{keys}   油门上限 {self._controls.throttle_limit_pct}% · {self._speed_limit_label(truck)}   {shift}"
+
+    def _speed_limit_label(self, truck: TruckState) -> str:
+        limit = REVERSE_SPEED_MPS if truck.reversing else self._controls.forward_speed_limit_mps
+        return "空挡滑行" if limit is None else f"限速 {limit * 3.6:.3g} km/h"
 
     def _viewed_truck(self) -> TruckState:
         sim = self.simulation
@@ -798,6 +818,7 @@ class MountainWindow(QWidget):
                 draw_cab(
                     painter, self.width(), self.height(), controls.steering, draggable=self._manual_cab(),
                     throttle=controls.throttle, throttle_limit=controls.throttle_limit_pct / 100, gear=gear,
+                    speed_limit_label=self._speed_limit_label(truck),
                 )
                 draw_mirrors(painter, self.width(), self.height(), sim.road, truck, faces + own_exterior, _Camera)
             if isinstance(sim, MountainTrafficSimulation):
@@ -1149,9 +1170,12 @@ class _TwoTruckWindows(QObject):
         for window in reversed(self.windows):
             window.show()
         self.windows[0].setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self._frame_clock = QElapsedTimer()
+        self._pending_frame_ms = 0
         self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
-        self._timer.timeout.connect(self.advance_frame)
+        self._timer.timeout.connect(self._tick)
         if animate:
+            self._frame_clock.start()
             self._timer.start()
 
     def _arrange(self) -> None:
@@ -1174,6 +1198,17 @@ class _TwoTruckWindows(QObject):
         for window in self.windows:
             window.resize(width, height)
 
+    def _tick(self) -> None:
+        self._advance_elapsed(self._frame_clock.restart())
+
+    def _advance_elapsed(self, elapsed_ms: int) -> None:
+        # A delayed paint can consume more than one timer interval. Bound the
+        # catch-up so a long pause cannot send the trucks lurching forward.
+        self._pending_frame_ms = min(self._pending_frame_ms + elapsed_ms, _MAX_FRAME_CATCHUP_MS)
+        frames, self._pending_frame_ms = divmod(self._pending_frame_ms, _FRAME_MS)
+        for _ in range(frames):
+            self.advance_frame()
+
     def advance_frame(self) -> None:
         a, b = self.windows
         if not (a.isVisible() or b.isVisible()):
@@ -1187,6 +1222,9 @@ class _TwoTruckWindows(QObject):
             window.update()
 
     def reset(self) -> None:
+        self._pending_frame_ms = 0
+        if self._frame_clock.isValid():
+            self._frame_clock.restart()
         self.simulation.reset()
         for window in self.windows:
             window._reset_controls()

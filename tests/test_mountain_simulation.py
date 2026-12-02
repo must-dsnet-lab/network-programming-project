@@ -4,7 +4,8 @@ from dataclasses import replace
 
 from examples.demo_mountain_prototype import run_reference_drive
 from rover.core.driving import DriveInput
-from rover.core.mountain_road import prototype_road
+from rover.core import mountain_simulation
+from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
 from rover.core.mountain_simulation import MountainDriveInput, MountainGear, MountainSimulation, _footprint
 
 
@@ -225,6 +226,61 @@ class TestMountainSimulation(unittest.TestCase):
             self.move(automatic, seconds, MountainDriveInput(*pedals))
             self.move(legacy, seconds, DriveInput(*pedals))
             self.assertEqual(automatic.truck, legacy.truck)
+
+    def test_desktop_throttle_bands_and_optional_gear_limits(self):
+        speed_limit = mountain_simulation.mountain_forward_speed_limit_mps
+        for percent, kmh in zip(range(0, 101, 20), (0, 6, 14, 24, 36, 48), strict=True):
+            with self.subTest(percent=percent):
+                self.assertAlmostEqual(speed_limit(percent), kmh / 3.6)
+        self.assertEqual(speed_limit(100, MountainGear.FIRST), 2.0)
+        self.assertEqual(speed_limit(100, MountainGear.SECOND), 3.4)
+        self.assertAlmostEqual(speed_limit(100, MountainGear.THIRD), 48 / 3.6)
+        self.assertIsNone(speed_limit(100, MountainGear.NEUTRAL))
+
+    def flat_desktop_test_road(self):
+        return MountainRoad((RoadPoint(0, 0, 0, 0, 0, 6), RoadPoint(220, 220, 0, 0, 0, 6)), 140, 160)
+
+    def test_loaded_desktop_truck_reaches_the_selected_band(self):
+        road = self.flat_desktop_test_road()
+        for percent, kmh in zip(range(20, 101, 20), (6, 14, 24, 36, 48), strict=True):
+            with self.subTest(percent=percent):
+                simulation = MountainSimulation(road, loaded=True, small_truck=False)
+                controls = MountainDriveInput(percent / 100, 0, 0, forward_speed_limit_mps=kmh / 3.6)
+                self.move(simulation, 8.0, controls)
+                self.assertAlmostEqual(simulation.truck.speed_mps * 3.6, kmh)
+                self.assertIsNone(simulation.collision)
+
+        held = MountainSimulation(road, loaded=True, small_truck=False)
+        self.move(held, 1.0, MountainDriveInput(1, 0, 0, forward_speed_limit_mps=0.0))
+        self.assertEqual(held.truck.speed_mps, 0.0)
+
+    def test_reducing_desktop_speed_band_is_gradual_and_neutral_keeps_momentum(self):
+        simulation = MountainSimulation(self.flat_desktop_test_road(), small_truck=False)
+        cruise = 48 / 3.6
+        original = replace(simulation.truck, speed_mps=cruise)
+        lower_limit = MountainDriveInput(0.2, 0, 0, forward_speed_limit_mps=6 / 3.6)
+        simulation.truck = original
+        simulation.step(lower_limit, 0.02)
+        self.assertGreater(simulation.truck.speed_mps, cruise - 0.1)
+        self.assertLess(simulation.truck.speed_mps, cruise)
+        self.move(simulation, 1.0, lower_limit)
+        self.assertLess(simulation.truck.speed_mps, cruise - 0.24)
+
+        coast = MountainDriveInput(0, 0, 0, forward_speed_limit_mps=0.0)
+        neutral = MountainDriveInput(1, 0, 0, gear=MountainGear.NEUTRAL)
+        for controls in (coast, neutral):
+            simulation.truck = original
+            self.move(simulation, 1.0, controls)
+            self.assertAlmostEqual(simulation.truck.speed_mps, cruise - 0.24)
+
+    def test_desktop_speed_band_does_not_raise_the_reverse_limit(self):
+        simulation = MountainSimulation(self.flat_desktop_test_road(), small_truck=False)
+        simulation.truck = self.place(simulation, simulation.truck, 30.0, 0.0)
+        controls = MountainDriveInput(1, 0, 0, reverse=True, forward_speed_limit_mps=48 / 3.6)
+        self.move(simulation, 2.0, controls)
+        self.assertAlmostEqual(simulation.truck.speed_mps * 3.6, 4.5)
+        self.assertTrue(simulation.truck.reversing)
+        self.assertLess(simulation.truck.s_m, 30.0)
 
     def test_rejects_invalid_time_step(self):
         simulation = MountainSimulation()

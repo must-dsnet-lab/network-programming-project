@@ -321,6 +321,14 @@ class TestTwinMountainWindows(unittest.TestCase):
         for _ in range(frames):
             self.session.advance_frame()
 
+    def test_shared_clock_catches_up_in_fixed_steps_after_a_delayed_paint(self):
+        self.session._advance_elapsed(41)
+        self.assertAlmostEqual(self.simulation.elapsed_s, 0.032)
+        self.session._advance_elapsed(7)
+        self.assertAlmostEqual(self.simulation.elapsed_s, 0.048)
+        self.session._advance_elapsed(1000)
+        self.assertAlmostEqual(self.simulation.elapsed_s, 0.128)
+
     def test_both_windows_use_the_same_clock_and_independent_keys(self):
         self.assertTrue(self.a.isVisible() and self.b.isVisible())
         self.assertIs(self.a.simulation, self.b.simulation)
@@ -680,16 +688,55 @@ class TestMountainView(unittest.TestCase):
                 self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].steering, 0)
 
-    def test_chase_hud_shows_throttle_limit_after_shift_tap(self):
+    def test_chase_hud_shows_throttle_and_speed_limits_after_shift_tap(self):
         with patch.object(self.window, "_text", wraps=self.window._text) as draw:
-            for at_start, percent in ((True, 0), (False, 20)):
+            for percent, speed in ((0, 0), (20, 6), (40, 14), (60, 24), (80, 36), (100, 48)):
                 with self.subTest(percent=percent):
-                    if not at_start:
+                    if percent:
                         raise_throttle_limit(self.window, steps=1)
                     self.window.grab()
                     labels = [call.args[3] for call in draw.call_args_list]
                     self.assertTrue(any(f"油门上限 {percent}%" in label for label in labels), labels)
+                    self.assertTrue(any(f"限速 {speed} km/h" in label for label in labels), labels)
                     draw.reset_mock()
+
+    def test_selected_speed_limit_reaches_the_simulation(self):
+        with patch.object(self.simulation, "step") as step:
+            for speed in (6, 14, 24, 36, 48):
+                raise_throttle_limit(self.window, steps=1)
+                self.window.advance_frame()
+                self.assertAlmostEqual(step.call_args.args[0].forward_speed_limit_mps, speed / 3.6)
+
+            for key, cap in ((Qt.Key.Key_1, 2.0), (Qt.Key.Key_2, 3.4), (Qt.Key.Key_N, None)):
+                QTest.keyClick(self.window, key)
+                self.window.advance_frame()
+                self.assertEqual(step.call_args.args[0].forward_speed_limit_mps, cap)
+
+    def test_cab_displays_the_speed_limit_for_the_active_drive_mode(self):
+        raise_throttle_limit(self.window, steps=4)
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        with patch("rover.desktop.mountain_view.draw_cab") as draw:
+            self.window.grab()
+            self.assertEqual(draw.call_args.kwargs["speed_limit_label"], "限速 36 km/h")
+            self.assertNotIn("限速", self.window._pedal_hint())
+
+            QTest.keyClick(self.window, Qt.Key.Key_N)
+            self.window.grab()
+            self.assertEqual(draw.call_args.kwargs["speed_limit_label"], "空挡滑行")
+
+            self.simulation.truck = replace(self.simulation.truck, reversing=True)
+            self.window.grab()
+            self.assertEqual(draw.call_args.kwargs["speed_limit_label"], "限速 4.5 km/h")
+
+    def test_high_speed_steering_keeps_enough_range_to_follow_the_bend(self):
+        QTest.keyPress(self.window, Qt.Key.Key_Up)
+        self.window._controls.steering = 1.0
+        truck = self.simulation.truck
+        normal = self.window._driver_input("A", replace(truck, speed_mps=5.0)).steering
+        fast = self.window._driver_input("A", replace(truck, speed_mps=48 / 3.6)).steering
+        self.assertAlmostEqual(normal, 2.2 / 5.0)
+        self.assertGreaterEqual(fast, 12 / 42)
+        self.assertLess(fast, normal)
 
     def test_unused_arrow_chords_do_not_drive_or_turn(self):
         left, right, up, down = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)

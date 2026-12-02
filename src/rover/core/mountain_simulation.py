@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan, ceil, cos, hypot, isfinite, pi, remainder, sin, tau
+from math import atan, ceil, cos, hypot, inf, isfinite, pi, remainder, sin, tau
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import NARROW_BEND_WIDTH_M, MountainRoad, RoadPoint, prototype_road
@@ -19,9 +19,11 @@ ONCOMING_SPEED_MPS = 1.6
 DRIVE_SPEED_MPS = 5.0
 REVERSE_SPEED_MPS = 1.25
 EMPTY_ACCEL_MPS2 = 2.4
+DESKTOP_EMPTY_ACCEL_MPS2 = 3.8
 COAST_DECEL_MPS2 = 0.24
 BRAKE_DECEL_MPS2 = 3.6
 DOWNSHIFT_DECEL_MPS2 = 1.2
+_DESKTOP_SPEED_BANDS_KMH = (0, 6, 14, 24, 36, 48)
 
 type Point = tuple[float, float]
 type Footprint = tuple[Point, ...]
@@ -43,12 +45,29 @@ _FORWARD_GEARS = {
 }
 
 
+def _desktop_gear_speed_limit_mps(gear: MountainGear) -> float:
+    if gear in (MountainGear.FIRST, MountainGear.SECOND):
+        return _FORWARD_GEARS[gear][1]
+    return _DESKTOP_SPEED_BANDS_KMH[-1] / 3.6
+
+
+def mountain_forward_speed_limit_mps(throttle_limit_pct: int, gear: MountainGear = MountainGear.AUTO) -> float | None:
+    """Return the desktop's powered forward cap, or None for neutral."""
+    if type(throttle_limit_pct) is not int or throttle_limit_pct not in range(0, 101, 20):
+        raise ValueError("throttle_limit_pct must be a 20-percent step from 0 to 100")
+    if gear is MountainGear.NEUTRAL:
+        return None
+    band_mps = _DESKTOP_SPEED_BANDS_KMH[throttle_limit_pct // 20] / 3.6
+    return min(band_mps, _desktop_gear_speed_limit_mps(gear))
+
+
 @dataclass(frozen=True)
 class MountainDriveInput(DriveInput):
     """Local mountain-road controls with a requested direction and forward gear."""
 
     reverse: bool = False
     gear: MountainGear = MountainGear.AUTO
+    forward_speed_limit_mps: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -56,6 +75,9 @@ class MountainDriveInput(DriveInput):
             raise ValueError("reverse must be a boolean")
         if not isinstance(self.gear, MountainGear):
             raise ValueError("gear must be a MountainGear")
+        limit = self.forward_speed_limit_mps
+        if limit is not None and (type(limit) not in (int, float) or not 0.0 <= limit <= _DESKTOP_SPEED_BANDS_KMH[-1] / 3.6):
+            raise ValueError("forward_speed_limit_mps must be between 0 and the desktop maximum")
 
 
 @dataclass(frozen=True)
@@ -184,12 +206,31 @@ def _drive_truck(
     # While changing direction, coast or apply the driver's brake until
     # stationary. Opposite-direction input never accelerates the current gear.
     drive_enabled = can_apply_throttle and requested_reverse == reversing
+    requested_limit = local_controls.forward_speed_limit_mps if local_controls is not None and not reversing else None
     speed_limit = REVERSE_SPEED_MPS if reversing else DRIVE_SPEED_MPS
-    traction_factor = 1.0
+    traction_factor, gear_speed_mps = _FORWARD_GEARS.get(gear, (1.0, None))
+    engine_accel_mps2 = EMPTY_ACCEL_MPS2
+    throttle = controls.throttle
     engine_drag_mps2 = 0.0
-    gear_limits = _FORWARD_GEARS.get(gear)
-    if gear_limits is not None:
-        traction_factor, gear_speed_mps = gear_limits
+    if gear is MountainGear.NEUTRAL:
+        speed_limit = inf
+    elif requested_limit is not None:
+        engine_accel_mps2 = DESKTOP_EMPTY_ACCEL_MPS2
+        # Make low pedal settings responsive without changing full-throttle power.
+        throttle *= 1.35 - 0.35 * throttle
+        gear_limit = _desktop_gear_speed_limit_mps(gear)
+        if drive_enabled and throttle > 0.0:
+            target = min(requested_limit, gear_limit)
+            if truck.speed_mps > target:
+                engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
+            drive_enabled = target > 0.0 and truck.speed_mps <= target
+            # Lowering the setting cuts drive and adds drag, preserving speed at the transition.
+            speed_limit = max(truck.speed_mps, target)
+        else:
+            speed_limit = inf
+            if gear in (MountainGear.FIRST, MountainGear.SECOND) and truck.speed_mps > gear_limit:
+                engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
+    elif gear_speed_mps is not None:
         if truck.speed_mps > gear_speed_mps:
             drive_enabled = False
             engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
@@ -198,7 +239,7 @@ def _drive_truck(
         speed_limit = max(truck.speed_mps, gear_speed_mps)
 
     motive_acceleration = (
-        controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg * traction_factor
+        throttle * engine_accel_mps2 * LARGE_EMPTY_MASS_KG / mass_kg * traction_factor
         if drive_enabled else 0.0
     )
     acceleration = (

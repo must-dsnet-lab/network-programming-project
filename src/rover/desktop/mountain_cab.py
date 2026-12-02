@@ -14,7 +14,7 @@ def wheel_bounds(width: int, height: int) -> QRectF:
 
 def draw_cab(
     painter: QPainter, width: int, height: int, steering: float, *, draggable: bool,
-    throttle: float = 0.0, throttle_limit: float = 1.0, gear: str = "D",
+    throttle: float = 0.0, throttle_limit: float = 1.0, gear: str = "D", speed_limit_label: str | None = None,
 ) -> None:
     painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
@@ -43,14 +43,14 @@ def draw_cab(
     bounds = wheel_bounds(width, height)
     steering_deg = steering * _STEERING_WHEEL_LOCK_DEG if draggable else 0.0
     if draggable:
-        _draw_drive_display(painter, width, height, throttle, throttle_limit, gear)
+        _draw_drive_display(painter, width, height, throttle, throttle_limit, gear, speed_limit_label)
         _draw_steering_readout(painter, bounds, steering_deg)
     _draw_wheel(painter, bounds, steering_deg, draggable)
     painter.restore()
 
 
 def _draw_drive_display(
-    painter: QPainter, width: int, height: int, throttle: float, limit: float, gear: str,
+    painter: QPainter, width: int, height: int, throttle: float, limit: float, gear: str, speed_limit_label: str | None,
 ) -> None:
     throttle = max(0.0, min(1.0, throttle))
     limit = max(0.0, min(1.0, limit))
@@ -77,7 +77,8 @@ def _draw_drive_display(
     painter.drawText(QPointF(left, panel.top() + 23), f"油门 {throttle:.0%}")
     painter.setPen(QColor("#b6c0bb"))
     painter.drawText(QRectF(left, panel.top() + 9, panel.right() - left - 14, 17),
-                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"上限 {limit:.0%}")
+                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                     speed_limit_label if speed_limit_label is not None else f"上限 {limit:.0%}")
 
     track = QRectF(left, panel.top() + 36, panel.right() - left - 14, 8)
     painter.fillRect(track, QColor("#38494a"))
