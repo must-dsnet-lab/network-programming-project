@@ -545,7 +545,8 @@ class TestMountainView(unittest.TestCase):
             for _ in range(30):
                 self.window.advance_frame()
             self.assertGreater(abs(step.call_args.args[0].steering), 0.35)
-            for _ in range(70):
+            # A full turn should settle within 82 simulation frames (1.312 s).
+            for _ in range(51):
                 self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].steering, 0)
 

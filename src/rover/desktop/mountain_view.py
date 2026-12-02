@@ -1,7 +1,7 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from dataclasses import dataclass
-from math import atan2, copysign, cos, hypot, pi, radians, remainder, sin, tau
+from math import atan2, copysign, cos, hypot, pi, radians, remainder, sin, tan, tau
 
 from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
@@ -42,9 +42,9 @@ _SHIFT_HOLD_MS = 500
 _SHIFT_REPEAT_MS = 300
 _THROTTLE_STEP_PCT = 20
 _KEYBOARD_STEER_PER_S = 0.8
-_STEER_RETURN_GAIN = 2.8
-_MIN_STEER_RETURN_PER_S = 0.22
-_MAX_STEER_RETURN_PER_S = 1.1
+_STEER_RETURN_GAIN = 3.4
+_MIN_STEER_RETURN_PER_S = 0.27
+_MAX_STEER_RETURN_PER_S = 1.25
 _PEDAL_PRESS_PER_S = 1.4
 _STEERING_HINT = "↑+←/→ 转动   按住 ↑ 保舵   松开 ↑ 回中   X 立即回中"
 _TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
@@ -104,7 +104,7 @@ class _Face:
 class _Camera:
     near_m = 0.35
 
-    def __init__(self, eye: Point3, target: Point3, width: int, height: int):
+    def __init__(self, eye: Point3, target: Point3, width: int, height: int, horizontal_fov_deg: float | None = None):
         self.eye = eye
         dx, dy, dz = (target[i] - eye[i] for i in range(3))
         horizontal = hypot(dx, dy)
@@ -112,7 +112,8 @@ class _Camera:
         self.forward = (dx / distance, dy / distance, dz / distance)
         self.right = (dy / horizontal, -dx / horizontal, 0.0)
         self.up = (-dx * dz / (distance * horizontal), -dy * dz / (distance * horizontal), horizontal / distance)
-        self.focal_length = min(height * 1.02, width * 0.85)
+        self.focal_length = (min(height * 1.02, width * 0.85) if horizontal_fov_deg is None
+                             else width * 0.5 / tan(radians(horizontal_fov_deg) / 2))
         self.center_x = width * 0.5
         self.center_y = height * 0.5
 
