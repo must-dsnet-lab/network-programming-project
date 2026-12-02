@@ -9,7 +9,9 @@ from PySide6.QtWidgets import QWidget
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import MountainDriveInput, MountainGear, MountainSimulation, TruckState
-from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation, TransportAction, TruckId
+from rover.core.mountain_traffic import (
+    BayPassingPhase, DestinationStatus, MountainTrafficSimulation, TrafficVehicle, TransportAction, TruckId,
+)
 from rover.desktop.mountain_cab import draw_cab, wheel_bounds
 from rover.desktop.mountain_mirrors import draw_mirrors, driver_view
 
@@ -58,15 +60,6 @@ _BAY_GUIDANCE = {
 _STATIONS: dict[TruckId, tuple[str, str, str]] = {
     "A": ("山顶工点", "卸货", "#486e69"),
     "B": ("山脚仓库", "装货", "#786c48"),
-}
-_TRANSPORT_FEEDBACK = {
-    TransportAction.MOVING: "车辆在动，请先停稳",
-    TransportAction.COLLISION: "碰撞后按 R 重开",
-    TransportAction.OUTSIDE_STATION: "请驶入目的站",
-    TransportAction.PARKING_BRAKE_REQUIRED: "按 P 驻车后再装卸",
-    TransportAction.ALREADY_SERVICED: "本车已完成装卸",
-    TransportAction.LOADED: "装货完成",
-    TransportAction.UNLOADED: "卸货完成",
 }
 _CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
 _CHASE_YAW = atan2(1.45, 15.5)
@@ -364,7 +357,7 @@ class MountainWindow(QWidget):
         self._wheel_drag_x: float | None = None
         self._wheel_drag_origin = 0.0
         self._controls = _DriverControls()
-        self._transport_feedback: str | None = None
+        self._transport_feedback: TransportAction | None = None
         self._shift_held = QElapsedTimer()
         self._shift_hold_triggered = False
         self._shift_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
@@ -562,7 +555,7 @@ class MountainWindow(QWidget):
                 self._controls.throttle = 0.0
         else:
             outcome = sim.service_cargo(self._local_truck)
-        self._transport_feedback = _TRANSPORT_FEEDBACK.get(outcome)
+        self._transport_feedback = outcome
         self.update()
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
@@ -778,13 +771,17 @@ class MountainWindow(QWidget):
         painter.drawText(QPointF(x, y), text)
 
     def _draw_traffic_hud(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
-        width, height = self.width(), self.height()
+        if sim.transport_demo:
+            self._draw_transport_hud(painter, sim)
+            return
+
+        width = self.width()
         muted, amber = "#a7bab5", "#f5c87f"
         for truck_id, color in _TRAFFIC_COLORS.items():
             vehicle = sim.vehicle(truck_id)
             truck = vehicle.truck
             left = 22 if truck_id == "A" else width - 253
-            self._panel(painter, QRectF(left, 22, 231, 144 if sim.transport_demo else 126))
+            self._panel(painter, QRectF(left, 22, 231, 126))
             self._text(painter, left + 16, 49, f"{truck_id}  大货车", 17, color, bold=True)
             if truck_id == self._local_truck:
                 driver = "本窗" if self._shared_clock else "本机"
@@ -799,25 +796,18 @@ class MountainWindow(QWidget):
             self._text(painter, left + 129, 90, f"里程  {truck.s_m:.1f} m", 12, muted)
             if vehicle.collision:
                 status = _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
-            elif sim.transport_demo and vehicle.parking_brake:
-                status = "驻车制动"
             elif vehicle.finished:
                 status = "抵达终点"
             else:
                 status = _movement_status(truck)
                 if truck.speed_mps == 0 and truck_id == self._local_truck:
                     status += " · W 起步" if self._controls.throttle_limit_pct else " · Shift 升档"
-            highlight = vehicle.collision or truck.reversing or (sim.transport_demo and vehicle.parking_brake)
+            highlight = vehicle.collision or truck.reversing
             self._text(painter, left + 16, 126, status, 13, amber if highlight else muted)
             self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
-            if sim.transport_demo:
-                station, cargo_action, _ = _STATIONS[truck_id]
-                task_state = "已" if vehicle.cargo_serviced else "待"
-                task_color = "#a8d6be" if vehicle.cargo_serviced else "#e9eedf"
-                self._text(painter, left + 16, 148, f"{station} · {task_state}{cargo_action}", 12, task_color)
 
         left = width / 2 - 100
-        self._panel(painter, QRectF(left, 22, 200, 144 if sim.transport_demo else 126))
+        self._panel(painter, QRectF(left, 22, 200, 126))
         if self._overhead:
             camera = "全局俯视"
             detail = f"会车湾  {sim.road.bay_start_m:g}–{sim.road.bay_end_m:g} m"
@@ -828,67 +818,137 @@ class MountainWindow(QWidget):
             camera = f"跟车视角  {self._followed}"
             detail = "左键拖动环视"
         self._text(painter, left + 16, 48, camera, 15, bold=True)
-        if sim.transport_demo:
-            self._draw_transport_status(painter, sim, left + 16)
+        gap = abs(sim.vehicle("B").truck.s_m - sim.vehicle("A").truck.s_m)
+        self._text(painter, left + 16, 74, f"沿路相距  {gap:.1f} m", 12, muted)
+        if sim.passing_phase is None:
+            clearance = "—" if sim.closest_clearance_m is None else f"{sim.closest_clearance_m:.2f} m"
+            self._text(painter, left + 16, 97, f"最近会车净距  {clearance}", 12, amber)
         else:
-            gap = abs(sim.vehicle("B").truck.s_m - sim.vehicle("A").truck.s_m)
-            self._text(painter, left + 16, 74, f"沿路相距  {gap:.1f} m", 12, muted)
-            if sim.passing_phase is None:
-                clearance = "—" if sim.closest_clearance_m is None else f"{sim.closest_clearance_m:.2f} m"
-                self._text(painter, left + 16, 97, f"最近会车净距  {clearance}", 12, amber)
-            else:
-                phase, a_instruction, b_instruction = _BAY_GUIDANCE[sim.passing_phase]
-                self._text(painter, left + 16, 97, f"会车 1 · {phase}", 13, amber, bold=True)
-                detail = a_instruction if self._local_truck == "A" else b_instruction
-            self._text(painter, left + 16, 125, detail, 11, muted)
+            phase, a_instruction, b_instruction = _BAY_GUIDANCE[sim.passing_phase]
+            self._text(painter, left + 16, 97, f"会车 1 · {phase}", 13, amber, bold=True)
+            detail = a_instruction if self._local_truck == "A" else b_instruction
+        self._text(painter, left + 16, 125, detail, 11, muted)
+        self._draw_traffic_controls(painter, transport=False)
 
+    def _draw_traffic_controls(self, painter: QPainter, *, transport: bool) -> None:
+        width, height = self.width(), self.height()
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
         self._text(painter, 39, height - 63, f"{self._local_truck}   {self._pedal_hint()}", 12,
                    _TRAFFIC_COLORS[self._local_truck], bold=True)
-        self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
-        if sim.transport_demo:
-            self._text(painter, width - 176, height - 47, "P 驻车/解除   L 装卸", 12, amber)
+        self._text(painter, 39, height - 47, _STEERING_HINT, 12, "#a7bab5")
+        if transport:
+            self._text(painter, width - 176, height - 47, "P 驻车/解除   L 装卸", 12, "#f5c87f")
 
         self._draw_view_keys(painter, ("Tab  切换视角", "F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
 
-    def _draw_transport_status(self, painter: QPainter, sim: MountainTrafficSimulation, left: float) -> None:
+    def _draw_transport_hud(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
+        width = self.width()
+        muted, amber, green = "#a7bab5", "#f5c87f", "#a8d6be"
         truck_id = self._local_truck
         vehicle = sim.vehicle(truck_id)
-        station, cargo_action, _ = _STATIONS[truck_id]
-        lower, upper = sim.destination_zone(truck_id)
-        remaining = max(lower - vehicle.truck.s_m, vehicle.truck.s_m - upper, 0.0)
-        arrived = sim.in_destination(truck_id)
-        self._text(painter, left, 74, f"目的站 · {station}  {remaining:.1f} m", 12, "#a7bab5")
-        status = "两车运输完成" if sim.transport_complete else "本车装卸完成" if vehicle.cargo_serviced else "运输任务"
-        self._text(painter, left, 97, status, 13, "#f5c87f", bold=True)
-        phase = sim.passing_phase
-        bay_instruction = None
-        if phase is not None:
-            phase_label, a_instruction, b_instruction = _BAY_GUIDANCE[phase]
-            self._text(painter, left, 148, f"会车 1 · {phase_label}", 12, "#a7bab5")
-            if phase is not BayPassingPhase.WAITING:
-                bay_instruction = a_instruction if truck_id == "A" else b_instruction
-                if phase is BayPassingPhase.READY_TO_MERGE and truck_id == "A" and vehicle.parking_brake:
-                    bay_instruction = "按 P 解除驻车后出湾"
-                elif phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING) and truck_id == "B" and vehicle.parking_brake:
-                    bay_instruction = "按 P 解除驻车后通行"
-        if self._transport_feedback is not None:
-            detail = self._transport_feedback
-        elif sim.transport_complete:
-            detail = "A 已卸货 · B 已装货"
-        elif vehicle.cargo_serviced:
-            detail = "等待另一车完成装卸"
-        elif arrived:
-            detail = f"按 L {cargo_action}" if vehicle.parking_brake else "停稳后按 P 驻车"
-        elif bay_instruction is not None and phase is not BayPassingPhase.COMPLETE:
-            detail = bay_instruction
-        elif vehicle.parking_brake:
-            detail = "保持驻车，等 A 车让行" if phase is BayPassingPhase.WAITING and truck_id == "B" else "按 P 解除驻车"
-        elif phase is BayPassingPhase.WAITING:
-            detail = "靠右驶入会车湾停稳" if truck_id == "A" else "到湾口停车等 A 车让行"
+        truck = vehicle.truck
+        destination = sim.destination_status(truck_id)
+        station = _STATIONS[truck_id][0]
+        half_length = truck.dimensions.length_m / 2
+        beyond_bay = (truck.s_m - half_length > sim.road.bay_end_m if truck_id == "A"
+                      else truck.s_m + half_length < sim.road.bay_start_m)
+        phase = None if beyond_bay else sim.passing_phase
+
+        self._panel(painter, QRectF(22, 22, 190, 144))
+        self._text(painter, 38, 49, f"本车 {truck_id}", 19, _TRAFFIC_COLORS[truck_id], bold=True)
+        self._text(painter, 151, 49, "重载" if vehicle.loaded else "空载", 13, muted)
+        self._text(painter, 38, 100, f"{truck.speed_mps * 3.6:04.1f}", 35, bold=True)
+        self._text(painter, 132, 99, "km/h", 11, muted)
+        motion = (_COLLISIONS.get(vehicle.collision, "发生碰撞") if vehicle.collision
+                  else "驻车制动" if vehicle.parking_brake else _movement_status(truck))
+        self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or vehicle.collision else muted)
+        self._text(painter, 125, 138, f"{truck.s_m:.1f} m", 12, muted)
+
+        left = width / 2 - 148
+        self._panel(painter, QRectF(left, 22, 296, 144))
+        camera = "全局俯视" if self._overhead else f"{'驾驶室' if self._in_cab() else '跟车视角'} {self._followed}"
+        self._text(painter, left + 16, 48, camera, 12, muted)
+        if destination.ready:
+            distance = "整车已入站"
+        elif destination.remaining_m == 0.0:
+            distance = "需对齐站区"
         else:
-            detail = "沿标线让整车驶入目的站"
-        self._text(painter, left, 125, detail, 11, "#a7bab5")
+            remaining = destination.remaining_m
+            gap = "<0.1 m" if remaining < 0.1 else f"{remaining:.1f} m"
+            distance = f"整车还差 {gap}"
+        self._text(painter, left + 16, 72, f"{station} · {distance}", 13)
+        action, detail = self._transport_guidance(sim, vehicle, destination, phase)
+        self._text(painter, left + 16, 111, action, 20, green if sim.transport_complete else amber, bold=True)
+        if detail:
+            self._text(painter, left + 16, 140, detail, 12, muted)
+
+        right = width - 212
+        self._panel(painter, QRectF(right, 22, 190, 144))
+        self._text(painter, right + 16, 48, "首程进度", 15, bold=True)
+        for index, (seat, (station, cargo_action, _)) in enumerate(_STATIONS.items()):
+            other = sim.vehicle(seat)
+            mark = "✓" if other.cargo_serviced else "×" if other.collision else "○"
+            color = green if other.cargo_serviced else amber if other.collision else muted
+            self._text(painter, right + 16, 82 + index * 25, f"{mark} {seat} {station}{cargo_action}", 12, color)
+        if phase is not None and not sim.transport_complete:
+            self._text(painter, right + 16, 140, f"会车 1 · {_BAY_GUIDANCE[phase][0]}", 12, muted)
+        self._draw_traffic_controls(painter, transport=True)
+
+    def _transport_guidance(
+        self, sim: MountainTrafficSimulation, vehicle: TrafficVehicle, destination: DestinationStatus,
+        phase: BayPassingPhase | None,
+    ) -> tuple[str, str]:
+        truck_id = self._local_truck
+        truck = vehicle.truck
+        if sim.transport_complete:
+            return "首程完成", ""
+        if vehicle.collision:
+            return "按 R 重开", _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
+        if vehicle.cargo_serviced:
+            return "等待另一车", ""
+        if truck.speed_mps > 0.0 and (destination.ready or self._transport_feedback is TransportAction.MOVING):
+            return "按空格停稳", "停稳后按 P 驻车"
+        if destination.ready:
+            if vehicle.parking_brake:
+                return f"按 L {_STATIONS[truck_id][1]}", ""
+            return "按 P 驻车", "驻车后按 L 装卸"
+
+        if phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
+            if truck_id == "A":
+                return "保持停稳，等 B 车通过", "等候出湾提示"
+            if vehicle.parking_brake:
+                return "按 P 解除驻车后通行", "沿主路低速通过"
+            return _BAY_GUIDANCE[phase][2], "车尾驶离湾段后再停稳"
+        if phase is BayPassingPhase.READY_TO_MERGE:
+            if truck_id == "A" and vehicle.parking_brake:
+                return "按 P 解除驻车后出湾", "确认通道后低速并回主路"
+            return _BAY_GUIDANCE[phase][1 if truck_id == "A" else 2], ""
+        if phase is BayPassingPhase.ABORTED:
+            return "按 R 重开", "本次会车已中止"
+        if phase is BayPassingPhase.WAITING:
+            if vehicle.parking_brake:
+                if truck_id == "B":
+                    return "保持驻车，等 A 车让行", "收到通行提示后再解除驻车"
+                return "按 P 解除驻车", "驶向会车湾"
+            detail = "整车入站后才能装卸" if self._transport_feedback is TransportAction.OUTSIDE_STATION else ""
+            return ("靠右驶入会车湾停稳" if truck_id == "A" else "到湾口停车等 A 车让行"), detail
+
+        if destination.remaining_m > 0.0:
+            road_heading = sim.road.at(truck.s_m).heading_rad
+            uphill = cos(truck.heading_rad - road_heading) >= 0.0
+            key = "W" if uphill == (truck_id == "A") else "S"
+            instruction = f"按 {key} 继续进站"
+        else:
+            key = None
+            instruction = "调整车身位置"
+        if vehicle.parking_brake:
+            return "按 P 解除驻车", f"解除后{instruction}"
+        if key is not None and truck.speed_mps > 0.0 and truck.reversing != (key == "S"):
+            detail = "停稳后按 S 倒车调整" if key == "S" else "停稳后按 W 前进"
+            return "按空格停稳", detail
+        if key and self._controls.throttle_limit_pct == 0:
+            return instruction, "油门上限 0%，先点按 Shift"
+        return instruction, "整车入站后才能装卸"
 
     def _draw_view_keys(self, painter: QPainter, labels: tuple[str, ...]) -> None:
         for index, label in enumerate(labels):

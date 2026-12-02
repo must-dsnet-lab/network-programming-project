@@ -319,6 +319,32 @@ class TestMountainTraffic(unittest.TestCase):
                 self.assertFalse(simulation.in_destination(vehicle_id))
                 self.assertEqual(simulation.service_cargo(vehicle_id), TransportAction.OUTSIDE_STATION)
 
+    def test_destination_status_measures_remaining_entry_distance_from_the_rear(self):
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        for vehicle_id, station_m, lateral_m, remaining_m in (
+            ("A", 119.7, -0.95, 2.9215),
+            ("B", 12.1, 0.95, 0.7215),
+        ):
+            with self.subTest(vehicle_id=vehicle_id):
+                self.place_on_road(simulation, vehicle_id, station_m, lateral_m)
+                status = simulation.destination_status(vehicle_id)
+                self.assertFalse(status.ready)
+                self.assertAlmostEqual(status.remaining_m, remaining_m)
+                self.assertFalse(simulation.in_destination(vehicle_id))
+                self.assertEqual(simulation.service_cargo(vehicle_id), TransportAction.OUTSIDE_STATION)
+
+    def test_zero_remaining_entry_distance_still_requires_station_alignment(self):
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        for vehicle_id, station_m, ready in (("A", 124.0, True), ("B", 10.0, True), ("B", 1.0, False)):
+            with self.subTest(vehicle_id=vehicle_id, station_m=station_m):
+                self.place_on_road(simulation, vehicle_id, station_m, 0.0)
+                status = simulation.destination_status(vehicle_id)
+                self.assertEqual(status.remaining_m, 0.0)
+                self.assertIs(status.ready, ready)
+                self.assertIs(simulation.in_destination(vehicle_id), ready)
+                with self.assertRaises(FrozenInstanceError):
+                    status.ready = True
+
     def test_transport_finished_trucks_can_service_cargo_only_once_and_reset(self):
         simulation = MountainTrafficSimulation(transport_demo=True)
         for vehicle_id, station_m in (("A", 128.0), ("B", 6.0)):

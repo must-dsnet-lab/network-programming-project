@@ -59,6 +59,12 @@ class TransportAction(StrEnum):
 
 
 @dataclass(frozen=True)
+class DestinationStatus:
+    ready: bool
+    remaining_m: float
+
+
+@dataclass(frozen=True)
 class TrafficVehicle:
     truck: TruckState
     loaded: bool
@@ -133,18 +139,35 @@ class MountainTrafficSimulation:
             return self.road.length_m - zone_length_m, self.road.length_m
         return 0.0, zone_length_m
 
-    def in_destination(self, vehicle_id: TruckId) -> bool:
-        truck = self.vehicle(vehicle_id).truck
-        start_m, end_m = self.destination_zone(vehicle_id)
-        if not start_m <= truck.s_m <= end_m:
-            return False
+    def _footprint_in_destination(
+        self, truck: TruckState, corners: tuple[RoadProjection, ...], start_m: float, end_m: float,
+    ) -> bool:
         # Projected stations clamp at the road ends. Also test the physical
         # footprint against the apron end planes.
         return _reverse_footprint_within_ends(self.road, truck) and all(
             start_m <= corner.point.s_m <= end_m
             and abs(corner.lateral_m) <= corner.point.width_m / 2
-            for corner in self._project_corners(truck)
+            for corner in corners
         )
+
+    def in_destination(self, vehicle_id: TruckId) -> bool:
+        truck = self.vehicle(vehicle_id).truck
+        start_m, end_m = self.destination_zone(vehicle_id)
+        if not start_m <= truck.s_m <= end_m:
+            return False
+        return self._footprint_in_destination(truck, self._project_corners(truck), start_m, end_m)
+
+    def destination_status(self, vehicle_id: TruckId) -> DestinationStatus:
+        """Estimate how far forward the whole truck still has to enter its station."""
+        truck = self.vehicle(vehicle_id).truck
+        start_m, end_m = self.destination_zone(vehicle_id)
+        corners = self._project_corners(truck)
+        if vehicle_id == "A":
+            remaining_m = start_m - min(corner.point.s_m for corner in corners)
+        else:
+            remaining_m = max(corner.point.s_m for corner in corners) - end_m
+        ready = start_m <= truck.s_m <= end_m and self._footprint_in_destination(truck, corners, start_m, end_m)
+        return DestinationStatus(ready=ready, remaining_m=max(0.0, remaining_m))
 
     def _transport_action_blocked(self, vehicle: TrafficVehicle) -> TransportAction | None:
         if not self.transport_demo:

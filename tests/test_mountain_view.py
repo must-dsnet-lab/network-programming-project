@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QFocusEvent, QKeyEvent
-from PySide6.QtTest import QTest
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.driving import DriveInput
@@ -52,6 +52,16 @@ class TestMountainTransportView(unittest.TestCase):
             window.grab()
         return [call.args[3] for call in draw_text.call_args_list]
 
+    def place(self, truck_id, station, *, parking_brake=None):
+        vehicle = self.simulation.vehicle(truck_id)
+        point = self.simulation.road.at(station)
+        x_m, y_m = point.offset_xy(vehicle.truck.lateral_m)
+        truck = replace(vehicle.truck, x_m=x_m, y_m=y_m, z_m=point.z_m, s_m=point.s_m,
+                        heading_rad=point.heading_rad + (tau / 2 if truck_id == "B" else 0))
+        self.simulation._vehicles[truck_id] = replace(
+            vehicle, truck=truck, parking_brake=vehicle.parking_brake if parking_brake is None else parking_brake,
+        )
+
     def test_releasing_parking_brake_needs_fresh_propulsion_input(self):
         parked = self.simulation.vehicle("A").truck
         raise_throttle_limit(self.a)
@@ -75,7 +85,7 @@ class TestMountainTransportView(unittest.TestCase):
         self.assertFalse(self.simulation.vehicle("B").parking_brake)
         QTest.keyClick(self.b, Qt.Key.Key_L)
         self.assertFalse(self.simulation.vehicle("B").cargo_serviced)
-        self.assertIn("请驶入目的站", self.labels(self.b))
+        self.assertIn("整车入站后才能装卸", self.labels(self.b))
 
         start, end = self.simulation.destination_zone("B")
         point = self.simulation.road.at((start + end) / 2)
@@ -89,12 +99,13 @@ class TestMountainTransportView(unittest.TestCase):
         QTest.keyClick(self.b, Qt.Key.Key_L)
         self.assertTrue(self.simulation.vehicle("B").cargo_serviced)
         self.assertFalse(self.simulation.vehicle("A").cargo_serviced)
-        self.assertIn("山脚仓库 · 已装货", self.labels(self.a))
+        self.assertIn("✓ B 山脚仓库装货", self.labels(self.a))
 
     def test_hud_shows_both_destinations_and_local_action_keys(self):
         labels = self.labels(self.a)
-        self.assertIn("山顶工点 · 待卸货", labels)
-        self.assertIn("山脚仓库 · 待装货", labels)
+        self.assertIn("○ A 山顶工点卸货", labels)
+        self.assertIn("○ B 山脚仓库装货", labels)
+        self.assertEqual(labels.count("km/h"), 1)
         self.assertTrue(any("P 驻车" in label and "L 装卸" in label for label in labels))
 
     def test_transport_hud_preserves_bay_pass_advice_while_a_is_parked(self):
@@ -107,6 +118,60 @@ class TestMountainTransportView(unittest.TestCase):
         self.assertIn("按 P 解除驻车后通行", b_labels)
         QTest.keyClick(self.b, Qt.Key.Key_P)
         self.assertIn("沿主路低速通过", self.labels(self.b))
+
+    def test_partial_station_arrival_shows_footprint_gap_and_correct_next_action(self):
+        for name, window, station, expected_gap in (("A", self.a, 119.7, 2.9), ("B", self.b, 12.1, 0.7)):
+            with self.subTest(truck=name):
+                self.place(name, station)
+                QTest.keyClick(window, Qt.Key.Key_L)
+                self.assertFalse(self.simulation.vehicle(name).cargo_serviced)
+                labels = self.labels(window)
+                self.assertTrue(any(f"整车还差 {expected_gap:.1f} m" in label for label in labels))
+                self.assertIn("按 P 解除驻车", labels)
+                self.assertFalse(any("等待让行" in label for label in labels))
+
+                QTest.keyClick(window, Qt.Key.Key_P)
+                labels = self.labels(window)
+                self.assertIn("按 W 继续进站", labels)
+                self.assertNotIn("按 P 解除驻车", labels)
+
+    def test_hud_advances_from_park_to_service_to_first_leg_complete(self):
+        self.place("A", 126, parking_brake=False)
+        self.place("B", 8)
+        self.assertIn("按 P 驻车", self.labels(self.a))
+        QTest.keyClick(self.a, Qt.Key.Key_P)
+        self.assertIn("按 L 卸货", self.labels(self.a))
+        QTest.keyClick(self.a, Qt.Key.Key_L)
+        labels = self.labels(self.a)
+        self.assertIn("等待另一车", labels)
+        self.assertIn("✓ A 山顶工点卸货", labels)
+        self.assertIn("按 L 装货", self.labels(self.b))
+        QTest.keyClick(self.b, Qt.Key.Key_L)
+        self.assertIn("首程完成", self.labels(self.a))
+        self.assertIn("✓ B 山脚仓库装货", self.labels(self.b))
+
+    def test_station_hud_does_not_round_a_positive_deficit_to_zero(self):
+        self.place("A", 122.59)
+        destination = self.simulation.destination_status("A")
+        self.assertFalse(destination.ready)
+        self.assertGreater(destination.remaining_m, 0.0)
+        self.assertLess(destination.remaining_m, 0.1)
+        self.assertIn("山顶工点 · 整车还差 <0.1 m", self.labels(self.a))
+
+    def test_station_hud_requests_braking_only_to_change_travel_direction(self):
+        for heading_offset, reversing, expected in (
+            (0.0, False, "按 W 继续进站"),
+            (0.0, True, "按空格停稳"),
+            (tau / 2, False, "按空格停稳"),
+            (tau / 2, True, "按 S 继续进站"),
+        ):
+            with self.subTest(heading_offset=heading_offset, reversing=reversing):
+                self.place("A", 119.7, parking_brake=False)
+                vehicle = self.simulation.vehicle("A")
+                truck = replace(vehicle.truck, speed_mps=0.4, reversing=reversing,
+                                heading_rad=vehicle.truck.heading_rad + heading_offset)
+                self.simulation._vehicles["A"] = replace(vehicle, truck=truck)
+                self.assertIn(expected, self.labels(self.a))
 
 
 class TestTwinMountainWindows(unittest.TestCase):
@@ -527,11 +592,14 @@ class TestMountainView(unittest.TestCase):
                     self.window.advance_frame()
                 self.assertEqual(step.call_args.args[0].throttle, target)
 
+            repeat_timeouts = QSignalSpy(self.window._shift_timer.timeout)
             QTest.keyPress(self.window, Qt.Key.Key_Shift)
-            for delay_ms, target in ((550, 0.8), (300, 0.6), (300, 0.4), (300, 0.2), (300, 0.0), (350, 0.0)):
-                QTest.qWait(delay_ms)
+            for target in (0.8, 0.6, 0.4, 0.2, 0.0):
+                self.assertTrue(repeat_timeouts.wait(1500), f"No Shift timeout for throttle {target}")
                 self.window.advance_frame()
                 self.assertEqual(step.call_args.args[0].throttle, target)
+            QTest.qWait(350)
+            self.assertEqual(repeat_timeouts.count(), 5)
             QTest.keyRelease(self.window, Qt.Key.Key_Shift)
             self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].throttle, 0.0)
