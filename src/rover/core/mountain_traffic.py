@@ -85,6 +85,12 @@ class MountainTrafficSimulation:
     def vehicle(self, vehicle_id: TruckId) -> TrafficVehicle:
         return self._vehicles[vehicle_id]
 
+    def halt(self, vehicle_id: TruckId) -> None:
+        """Stop this truck at its current pose without removing its footprint."""
+        vehicle = self.vehicle(vehicle_id)
+        if vehicle.truck.speed_mps != 0.0:
+            self._vehicles[vehicle_id] = replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0))
+
     def _check_parked_truck(self, other: TruckState) -> float | None:
         """Return the uphill truck's lowest station when the inner path is clear."""
         if not self.road.bay_start_m <= other.s_m <= self.road.bay_end_m:

@@ -3,15 +3,24 @@ from dataclasses import replace
 from math import hypot, remainder, tau
 
 from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QKeyEvent
+from PySide6.QtGui import QFocusEvent, QKeyEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainSimulation
 from rover.core.mountain_traffic import MountainTrafficSimulation
+from rover.desktop.mountain_cab import wheel_bounds
 from rover.desktop.mountain_view import MountainWindow
 from tests.qt_fixture import dispose_widget
+
+
+def start_wheel_drag(window, dx):
+    center = wheel_bounds(window.width(), window.height()).center().toPoint()
+    end = center + QPoint(dx, 0)
+    QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=center)
+    QTest.mouseMove(window, end)
+    return end
 
 
 class TestMountainView(unittest.TestCase):
@@ -203,6 +212,77 @@ class TestMountainView(unittest.TestCase):
         self.simulation.loaded = False
         self.assertNotEqual(loaded, self._scene(), "cargo must be visible from uphill")
 
+    def test_cab_uses_truck_heading_and_hides_own_exterior(self):
+        chase = self._scene()
+        state = self.simulation.truck
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        cab = self._scene()
+        self.assertNotEqual(cab, chase)
+        self.assertEqual(self.simulation.truck, state)
+        self.simulation.loaded = False
+        self.assertEqual(self._scene(), cab)
+        _, before_y, before_z = self.window._camera().eye
+        self.simulation.truck = replace(state, heading_rad=state.heading_rad + 0.3, pitch_rad=0.12)
+        self.assertGreater(self.window._camera().eye[1], before_y)
+        self.assertGreater(self.window._camera().eye[2], before_z)
+        self.assertNotEqual(self._scene(), cab)
+
+    def test_cab_returns_from_overview_and_c_recenters_outside(self):
+        outside = self._scene()
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        inside = self._scene()
+        self.assertNotEqual(inside, outside)
+        QTest.keyClick(self.window, Qt.Key.Key_V)
+        self.assertNotEqual(self._scene(), inside)
+        QTest.keyClick(self.window, Qt.Key.Key_V)
+        self.assertEqual(self._scene(), inside)
+        QTest.keyClick(self.window, Qt.Key.Key_C)
+        self.assertEqual(self._scene(), outside)
+
+    def test_heading_responds_continuously_to_cab_wheel_drag(self):
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        turns = []
+        for dx in (-20, -52, 52):
+            QTest.keyClick(self.window, Qt.Key.Key_R)
+            before = self.simulation.truck.heading_rad
+            end = start_wheel_drag(self.window, dx)
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            for _ in range(26):
+                self.window.advance_frame()
+            QTest.keyRelease(self.window, Qt.Key.Key_W)
+            QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+            turns.append(self.simulation.truck.heading_rad - before)
+        slight_left, stronger_left, right = turns
+        self.assertGreater(slight_left, 0)
+        self.assertGreater(stronger_left, slight_left)
+        self.assertLess(right, 0)
+
+    def test_releasing_wheel_losing_focus_switching_view_and_reset_clear_steering(self):
+        for action in ("release", "focus", "view", "reset"):
+            with self.subTest(action=action):
+                QTest.keyClick(self.window, Qt.Key.Key_C)
+                QTest.keyClick(self.window, Qt.Key.Key_F)
+                QTest.keyClick(self.window, Qt.Key.Key_R)
+                end = start_wheel_drag(self.window, -60)
+                if action == "release":
+                    QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+                elif action == "focus":
+                    self.app.sendEvent(self.window, QFocusEvent(QEvent.Type.FocusOut))
+                elif action == "view":
+                    QTest.keyClick(self.window, Qt.Key.Key_V)
+                    QTest.keyClick(self.window, Qt.Key.Key_V)
+                else:
+                    QTest.keyClick(self.window, Qt.Key.Key_R)
+                before = self.simulation.truck
+                QTest.keyPress(self.window, Qt.Key.Key_W)
+                for _ in range(26):
+                    self.window.advance_frame()
+                QTest.keyRelease(self.window, Qt.Key.Key_W)
+                if action != "release":
+                    QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+                self.assertGreater(self.simulation.truck.s_m, before.s_m)
+                self.assertEqual(self.simulation.truck.heading_rad, before.heading_rad)
+
 
 class TestMountainTrafficView(unittest.TestCase):
     @classmethod
@@ -318,6 +398,42 @@ class TestMountainTrafficView(unittest.TestCase):
         eye_x, eye_y, _ = window._camera().eye
         a, b = sim.vehicle("A").truck, sim.vehicle("B").truck
         self.assertLess(hypot(eye_x - b.x_m, eye_y - b.y_m), hypot(eye_x - a.x_m, eye_y - a.y_m))
+
+    def test_dragging_wheel_while_viewing_ai_does_not_steer_player(self):
+        sim = MountainTrafficSimulation(ai_truck="A")
+        window = MountainWindow(sim, animate=False)
+        self.addCleanup(dispose_widget, window)
+        window.show()
+        QTest.keyClick(window, Qt.Key.Key_F)
+        QTest.keyClick(window, Qt.Key.Key_Tab)
+        a, b = sim.vehicle("A").truck, sim.vehicle("B").truck
+        x, y, _ = window._camera().eye
+        self.assertLess(hypot(x - a.x_m, y - a.y_m), a.dimensions.length_m / 2)
+        end = start_wheel_drag(window, -60)
+        self._drive(window, Qt.Key.Key_W)
+        QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=end)
+        after = sim.vehicle("B").truck
+        self.assertLess(after.s_m, b.s_m)
+        self.assertAlmostEqual(remainder(after.heading_rad - b.heading_rad, tau), 0)
+
+    def test_cab_wheel_steers_the_followed_manual_truck_only(self):
+        self.window.show()
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        a, b = self.simulation.vehicle("A").truck, self.simulation.vehicle("B").truck
+        end = start_wheel_drag(self.window, -40)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        QTest.keyPress(self.window, Qt.Key.Key_Up)
+        for _ in range(26):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_Up)
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        QTest.mouseRelease(self.window, Qt.MouseButton.LeftButton, pos=end)
+        next_a, next_b = self.simulation.vehicle("A").truck, self.simulation.vehicle("B").truck
+        self.assertGreater(next_a.s_m, a.s_m)
+        self.assertLess(next_b.s_m, b.s_m)
+        self.assertEqual(next_a.heading_rad, a.heading_rad)
+        self.assertGreater(remainder(next_b.heading_rad - b.heading_rad, tau), 0)
 
     def test_reset_returns_both_trucks_to_the_start(self):
         start = tuple(self.simulation.vehicle(name) for name in ("A", "B"))
