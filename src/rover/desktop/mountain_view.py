@@ -1,31 +1,81 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from dataclasses import dataclass
-from math import atan2, cos, hypot, radians, remainder, sin, tau
+from math import atan2, copysign, cos, hypot, pi, radians, remainder, sin, tau
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
+from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
 from PySide6.QtWidgets import QWidget
 
-from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import MountainSimulation, TruckState
+from rover.core.mountain_simulation import MountainDriveInput, MountainGear, MountainSimulation, TruckState
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation, TruckId
+from rover.desktop.mountain_cab import draw_cab, wheel_bounds
+from rover.desktop.mountain_mirrors import draw_mirrors, driver_view
 
 
 type Point3 = tuple[float, float, float]
 
 _FRAME_MS = 16
-_THROTTLE = {Qt.Key.Key_W, Qt.Key.Key_Up}
-_BRAKE = {Qt.Key.Key_S, Qt.Key.Key_Down}
-_LEFT = {Qt.Key.Key_A, Qt.Key.Key_Left}
-_RIGHT = {Qt.Key.Key_D, Qt.Key.Key_Right}
-_DRIVE_KEYS = _THROTTLE | _BRAKE | _LEFT | _RIGHT
+_SIDE_ARROWS = {Qt.Key.Key_Left, Qt.Key.Key_Right}
+_STEER_KEYS = _SIDE_ARROWS | {Qt.Key.Key_Up, Qt.Key.Key_Down}
+_STEERING_CHORDS = {
+    frozenset((Qt.Key.Key_Up, Qt.Key.Key_Left)): 1,
+    frozenset((Qt.Key.Key_Up, Qt.Key.Key_Right)): -1,
+}
+_DRIVE_KEYS = _STEER_KEYS | {Qt.Key.Key_W, Qt.Key.Key_S, Qt.Key.Key_Space}
+_SHORTCUT_MODIFIERS = (
+    Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier
+)
+_GEAR_KEYS = {
+    Qt.Key.Key_G: MountainGear.AUTO,
+    Qt.Key.Key_N: MountainGear.NEUTRAL,
+    Qt.Key.Key_1: MountainGear.FIRST,
+    Qt.Key.Key_2: MountainGear.SECOND,
+    Qt.Key.Key_3: MountainGear.THIRD,
+}
+_SHIFT_HOLD_MS = 500
+_SHIFT_REPEAT_MS = 300
+_THROTTLE_STEP_PCT = 20
+_KEYBOARD_STEER_PER_S = 0.8
+_STEER_RETURN_GAIN = 2.8
+_MIN_STEER_RETURN_PER_S = 0.22
+_MAX_STEER_RETURN_PER_S = 1.1
+_PEDAL_PRESS_PER_S = 1.4
+_STEERING_HINT = "↑+←/→ 转动   按住 ↑ 保舵   松开 ↑ 回中   X 立即回中"
+_TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
+_BAY_GUIDANCE = {
+    BayPassingPhase.WAITING: ("等待让行", "减速驶入会车湾", "停车等 A 车让行"),
+    BayPassingPhase.READY_TO_PASS: ("可以通过", "保持停稳，等 B 车通过", "沿主路低速通过"),
+    BayPassingPhase.PASSING: ("正在通过", "保持停稳，等 B 车通过", "继续低速，车尾驶离湾段"),
+    BayPassingPhase.READY_TO_MERGE: ("可以出湾", "确认通道后低速出湾", "已驶离湾段，继续下山"),
+    BayPassingPhase.COMPLETE: ("已完成", "继续上山", "继续下山"),
+    BayPassingPhase.ABORTED: ("已中止", "按 R 重新练习", "按 R 重新练习"),
+}
 _CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
 _CHASE_YAW = atan2(1.45, 15.5)
 _CHASE_PITCH = atan2(5.4, hypot(15.5, 1.45))
 _MIN_ORBIT_PITCH, _MAX_ORBIT_PITCH = radians(12), radians(75)
 _ORBIT_RAD_PER_PIXEL = 0.006
+
+
+@dataclass
+class _DriverControls:
+    steering: float = 0.0
+    throttle: float = 0.0
+    throttle_limit_pct: int = 0
+    gear: MountainGear = MountainGear.AUTO
+    reverse_requested: bool = False
+
+    def set_steering(self, value: float) -> None:
+        self.steering = max(-1.0, min(1.0, value))
+
+
+def _movement_status(truck: TruckState) -> str:
+    if truck.speed_mps == 0:
+        return "已停稳"
+    return "倒车中" if truck.reversing else "行驶中"
 
 
 def _dot(first: Point3, second: Point3) -> float:
@@ -208,7 +258,7 @@ def _road_scene(road: MountainRoad) -> tuple[list[tuple[float, list[_Face]]], tu
     return sections, tuple((point.x_m, point.y_m, point.z_m) for point in points)
 
 
-def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]:
+def _truck_faces(truck: TruckState, *, small: bool, loaded: bool, color: str | None = None) -> list[_Face]:
     half_length = truck.dimensions.length_m / 2
     half_width = truck.dimensions.width_m / 2
     cos_heading, sin_heading = cos(truck.heading_rad), sin(truck.heading_rad)
@@ -236,7 +286,7 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]
     cab_start = half_length * (0.24 if small else 0.36)
     deck_height = 0.88 if small else 1.18
     cab_roof = 2.28 if small else 3.21
-    body_color = "#dc7554" if small else "#d9aa58"
+    body_color = color or ("#dc7554" if small else "#d9aa58")
     box(-half_length, half_length, -half_width * 0.87, half_width * 0.87, 0.42, deck_height, "#252f32")
     box(cab_start, half_length, -half_width, half_width, deck_height, cab_roof, body_color)
     box(cab_start + 0.14, half_length + 0.002, -half_width * 1.002, half_width * 1.002,
@@ -262,59 +312,197 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool) -> list[_Face]
 
 
 class MountainWindow(QWidget):
-    def __init__(self, simulation: MountainSimulation, *, animate: bool = True):
+    reset_requested = Signal()
+
+    def __init__(
+        self, simulation: MountainSimulation | MountainTrafficSimulation, *, animate: bool = True,
+        local_truck: TruckId | None = None,
+    ):
         super().__init__()
         self.simulation = simulation
         self._pressed: set[int] = set()
-        self._overhead = False
+        self._shared_clock = local_truck is not None
+        self._overhead = isinstance(simulation, MountainTrafficSimulation) and not self._shared_clock
+        self._first_person = False
+        self._local_truck: TruckId = local_truck or (
+            "B" if isinstance(simulation, MountainTrafficSimulation) and simulation.ai_truck == "A" else "A"
+        )
+        self._followed: TruckId = self._local_truck
         self._orbit_yaw = 0.0
         self._orbit_pitch = _CHASE_PITCH
         self._orbit_drag_position: QPointF | None = None
+        self._wheel_drag_x: float | None = None
+        self._wheel_drag_origin = 0.0
+        self._controls = _DriverControls()
+        self._shift_held = QElapsedTimer()
+        self._shift_hold_triggered = False
+        self._shift_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self._shift_timer.timeout.connect(self._repeat_throttle_reduction)
         self._sections, points = _road_scene(simulation.road)
         bounds = tuple((min(axis), max(axis)) for axis in zip(*points))
         self._scene_center = tuple((low + high) / 2 for low, high in bounds)
         self._scene_span = hypot(bounds[0][1] - bounds[0][0], bounds[1][1] - bounds[1][0])
-        self.setWindowTitle("Rover · 盘山便道")
-        self.setAccessibleName("盘山便道驾驶原型")
+        if self._shared_clock:
+            self.setWindowTitle(f"Rover · 盘山便道 · {self._local_truck} 车驾驶")
+            self.setAccessibleName(f"{self._local_truck} 车驾驶窗口")
+        else:
+            self.setWindowTitle("Rover · 盘山便道双车" if self._overhead else "Rover · 盘山便道")
+            self.setAccessibleName("盘山便道双车驾驶原型" if self._overhead else "盘山便道驾驶原型")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(760, 480)
         self.resize(1080, 680)
-        self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
-        self._timer.timeout.connect(self.advance_frame)
-        if animate:
+        if animate and not self._shared_clock:
+            self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
+            self._timer.timeout.connect(self.advance_frame)
             self._timer.start()
 
     def advance_frame(self) -> None:
-        throttle = int(bool(self._pressed & _THROTTLE))
-        brake = int(bool(self._pressed & _BRAKE))
-        direction = int(bool(self._pressed & _LEFT)) - int(bool(self._pressed & _RIGHT))
-        # Digital keys should allow small heading corrections at road speed.
-        steering = direction * (2.2 / max(2.2, self.simulation.truck.speed_mps))
-        self.simulation.step(DriveInput(throttle, brake, steering), _FRAME_MS / 1000)
+        if self._shared_clock:
+            return
+        sim = self.simulation
+        dt_s = _FRAME_MS / 1000
+        if isinstance(sim, MountainTrafficSimulation):
+            sim.step(self._driver_input("A", sim.vehicle("A").truck),
+                     self._driver_input("B", sim.vehicle("B").truck), dt_s)
+        else:
+            sim.step(self._driver_input("A", sim.truck), dt_s)
         self.update()
 
+    def _driver_input(self, truck_id: TruckId, truck: TruckState) -> MountainDriveInput:
+        if truck_id != self._local_truck:
+            return MountainDriveInput(0, 0, 0)
+        forward = Qt.Key.Key_W in self._pressed
+        reverse = Qt.Key.Key_S in self._pressed
+        brake = Qt.Key.Key_Space in self._pressed
+        controls = self._controls
+        dt_s = _FRAME_MS / 1000
+        arrows = self._pressed & _STEER_KEYS
+        turn = _STEERING_CHORDS.get(frozenset(arrows), 0)
+        if turn:
+            controls.set_steering(controls.steering + turn * _KEYBOARD_STEER_PER_S * dt_s)
+        elif Qt.Key.Key_Up not in arrows and self._wheel_drag_x is None:
+            angle = abs(controls.steering)
+            # Limit the release from full lock and ease out before reaching center.
+            rate = max(_MIN_STEER_RETURN_PER_S, min(_MAX_STEER_RETURN_PER_S, angle * _STEER_RETURN_GAIN))
+            controls.steering = copysign(max(0.0, angle - rate * dt_s), controls.steering)
+
+        reverse_requested = reverse and not forward
+        if brake or forward == reverse or reverse_requested != controls.reverse_requested:
+            controls.throttle = 0.0
+        controls.reverse_requested = reverse_requested
+        if not brake and forward != reverse:
+            limit = controls.throttle_limit_pct / 100
+            controls.throttle = min(limit, controls.throttle + _PEDAL_PRESS_PER_S * dt_s)
+
+        steering = controls.steering * (2.2 / max(2.2, truck.speed_mps))
+        return MountainDriveInput(controls.throttle, int(brake), steering, reverse_requested, controls.gear)
+
+    def _adjust_throttle_limit(self, change_pct: int) -> None:
+        controls = self._controls
+        controls.throttle_limit_pct = max(0, min(100, controls.throttle_limit_pct + change_pct))
+        controls.throttle = min(controls.throttle, controls.throttle_limit_pct / 100)
+        self.update()
+
+    def _repeat_throttle_reduction(self) -> None:
+        self._shift_hold_triggered = True
+        self._adjust_throttle_limit(-_THROTTLE_STEP_PCT)
+        if self._controls.throttle_limit_pct > 0:
+            self._shift_timer.start(_SHIFT_REPEAT_MS)
+
+    def _cancel_shift(self) -> None:
+        self._shift_timer.stop()
+        self._shift_held.invalidate()
+        self._shift_hold_triggered = False
+
+    def _in_cab(self) -> bool:
+        return self._first_person and not self._overhead
+
+    def _manual_cab(self) -> bool:
+        return self._followed == self._local_truck
+
+    def _cab_hint(self) -> str:
+        return "拖动方向盘 · 松手回中" if self._manual_cab() else "旁观 · 方向盘只读"
+
+    def _pedal_hint(self) -> str:
+        return (
+            f"W/S 前进/倒车   空格 制动   油门上限 {self._controls.throttle_limit_pct}%"
+            "   Shift 点按升/长按连降"
+        )
+
+    def _viewed_truck(self) -> TruckState:
+        sim = self.simulation
+        return sim.vehicle(self._followed).truck if isinstance(sim, MountainTrafficSimulation) else sim.truck
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._clear_active_input()
+        elif event.type() == QEvent.Type.UngrabMouse:
+            self._end_pointer_drag()
+        # QWidget reserves Tab for focus traversal before short-cut key handling.
+        if (
+            event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent)
+            and not (event.modifiers() & _SHORTCUT_MODIFIERS)
+            and event.key() == Qt.Key.Key_Tab and isinstance(self.simulation, MountainTrafficSimulation)
+        ):
+            if not event.isAutoRepeat():
+                self._end_pointer_drag()
+                self._followed = "B" if self._followed == "A" else "A"
+                self._overhead = False
+                self.update()
+            return True
+        return super().event(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.modifiers() & _SHORTCUT_MODIFIERS:
+            super().keyPressEvent(event)
+            return
         key = event.key()
         if key in _DRIVE_KEYS:
             if not event.isAutoRepeat():
                 self._pressed.add(key)
+                if key in _SIDE_ARROWS and self._wheel_drag_x is not None:
+                    self._end_pointer_drag()
+        elif key == Qt.Key.Key_X:
+            if not event.isAutoRepeat():
+                self._pressed.difference_update(_STEER_KEYS)
+                if self._wheel_drag_x is not None:
+                    self._end_pointer_drag()
+                self._controls.steering = 0.0
+                self.update()
+        elif key == Qt.Key.Key_Shift:
+            if not event.isAutoRepeat() and not self._shift_held.isValid():
+                self._shift_held.start()
+                self._shift_timer.start(_SHIFT_HOLD_MS)
+        elif key in _GEAR_KEYS:
+            if not event.isAutoRepeat():
+                self._controls.gear = _GEAR_KEYS[key]
+                self.update()
         elif key == Qt.Key.Key_V:
             if not event.isAutoRepeat():
-                self._end_orbit_drag()
+                self._end_pointer_drag()
                 self._overhead = not self._overhead
+                self.update()
+        elif key == Qt.Key.Key_F:
+            if not event.isAutoRepeat():
+                self._end_pointer_drag()
+                self._first_person = not self._in_cab()
+                self._overhead = False
                 self.update()
         elif key == Qt.Key.Key_C:
             if not event.isAutoRepeat():
-                self._end_orbit_drag()
+                self._end_pointer_drag()
                 self._overhead = False
+                self._first_person = False
                 self._orbit_yaw = 0.0
                 self._orbit_pitch = _CHASE_PITCH
                 self.update()
         elif key == Qt.Key.Key_R:
             if not event.isAutoRepeat():
-                self._pressed.clear()
-                self.simulation.reset()
-                self.update()
+                if self._shared_clock:
+                    self.reset_requested.emit()
+                else:
+                    self.simulation.reset()
+                    self._reset_controls()
         else:
             super().keyPressEvent(event)
             return
@@ -325,56 +513,110 @@ class MountainWindow(QWidget):
             if not event.isAutoRepeat():
                 self._pressed.discard(event.key())
             event.accept()
+        elif event.key() == Qt.Key.Key_Shift:
+            if not event.isAutoRepeat() and self._shift_held.isValid():
+                if not self._shift_hold_triggered:
+                    # Release can arrive before the timer callback when painting takes longer than a frame.
+                    held_long = self._shift_held.elapsed() >= _SHIFT_HOLD_MS
+                    change = -_THROTTLE_STEP_PCT if held_long else _THROTTLE_STEP_PCT
+                    self._adjust_throttle_limit(change)
+                self._cancel_shift()
+            event.accept()
         else:
             super().keyReleaseEvent(event)
 
-    def focusOutEvent(self, event: QFocusEvent) -> None:
+    def _clear_active_input(self) -> None:
         self._pressed.clear()
-        self._end_orbit_drag()
+        self._cancel_shift()
+        self._end_pointer_drag()
+        self._controls.steering = self._controls.throttle = 0.0
+
+    def _reset_controls(self) -> None:
+        self._clear_active_input()
+        self._controls = _DriverControls()
+        self.update()
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:
+        self._clear_active_input()
         super().focusOutEvent(event)
 
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if self._shared_clock and isinstance(self.simulation, MountainTrafficSimulation):
+            self._clear_active_input()
+            self.simulation.halt(self._local_truck)
+        super().closeEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and not self._overhead:
-            self._orbit_drag_position = event.position()
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-        else:
+        if event.button() != Qt.MouseButton.LeftButton or self._overhead:
             super().mousePressEvent(event)
+            return
+        if self._in_cab():
+            bounds = wheel_bounds(self.width(), self.height())
+            delta = event.position() - bounds.center()
+            if not self._manual_cab() or hypot(delta.x(), delta.y()) > bounds.width() / 2 + 5:
+                super().mousePressEvent(event)
+                return
+            self._wheel_drag_x = event.position().x()
+            self._wheel_drag_origin = self._controls.steering
+            self._pressed.difference_update(_STEER_KEYS)
+        else:
+            self._orbit_drag_position = event.position()
+        self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._orbit_drag_position is None:
+        if self._wheel_drag_x is not None:
+            delta_x = self._wheel_drag_x - event.position().x()
+            span = max(100.0, wheel_bounds(self.width(), self.height()).width() * 1.10)
+            self._controls.set_steering(self._wheel_drag_origin + delta_x / span)
+        elif self._orbit_drag_position is not None:
+            delta = event.position() - self._orbit_drag_position
+            self._orbit_drag_position = event.position()
+            self._orbit_yaw = remainder(self._orbit_yaw - delta.x() * _ORBIT_RAD_PER_PIXEL, tau)
+            pitch = self._orbit_pitch - delta.y() * _ORBIT_RAD_PER_PIXEL
+            self._orbit_pitch = max(_MIN_ORBIT_PITCH, min(_MAX_ORBIT_PITCH, pitch))
+        else:
             super().mouseMoveEvent(event)
             return
-        delta = event.position() - self._orbit_drag_position
-        self._orbit_drag_position = event.position()
-        self._orbit_yaw = remainder(self._orbit_yaw - delta.x() * _ORBIT_RAD_PER_PIXEL, tau)
-        pitch = self._orbit_pitch - delta.y() * _ORBIT_RAD_PER_PIXEL
-        self._orbit_pitch = max(_MIN_ORBIT_PITCH, min(_MAX_ORBIT_PITCH, pitch))
         self.update()
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._orbit_drag_position is not None:
-            self._end_orbit_drag()
+        if event.button() == Qt.MouseButton.LeftButton and (
+            self._wheel_drag_x is not None or self._orbit_drag_position is not None
+        ):
+            self._end_pointer_drag()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
 
-    def _end_orbit_drag(self) -> None:
-        if self._orbit_drag_position is not None:
+    def _end_pointer_drag(self) -> None:
+        if self._orbit_drag_position is not None or self._wheel_drag_x is not None:
             self._orbit_drag_position = None
+            self._wheel_drag_x = None
             self.unsetCursor()
+            self.update()
+
+    def _cab_camera(self, truck: TruckState) -> _Camera:
+        eye, target = driver_view(truck)
+        camera = _Camera(eye, target, self.width(), self.height())
+        camera.focal_length *= 0.94
+        return camera
 
     def _camera(self) -> _Camera:
-        truck = self.simulation.truck
         if self._overhead:
             x, y, z = self._scene_center
             span = max(self._scene_span, 30.0)
             return _Camera((x + 0.12 * span, y - 0.33 * span, z + 0.78 * span),
                            self._scene_center, self.width(), self.height())
 
-        road = self.simulation.road
-        heading = road.at(truck.s_m).heading_rad
+        sim = self.simulation
+        road = sim.road
+        truck = self._viewed_truck()
+        if self._in_cab():
+            return self._cab_camera(truck)
+        direction = -1 if isinstance(sim, MountainTrafficSimulation) and self._followed == "B" else 1
+        heading = road.at(truck.s_m).heading_rad + (pi if direction < 0 else 0)
         pivot = (truck.x_m, truck.y_m, truck.z_m + 1.4)
         yaw = heading + _CHASE_YAW + self._orbit_yaw
         reach = _CHASE_DISTANCE_M * cos(self._orbit_pitch)
@@ -383,10 +625,10 @@ class MountainWindow(QWidget):
         if self._orbit_yaw:
             eye = _eye_above_ledge(road, pivot, eye)
 
-        if truck.s_m + 8.0 >= road.length_m:
+        if not 0.0 < truck.s_m + direction * 8.0 < road.length_m:
             forward = (truck.x_m + 13.0 * cos(heading), truck.y_m + 13.0 * sin(heading), truck.z_m + 1.0)
         else:
-            forward = _road_vertex(road.at(truck.s_m + 13.0), -0.45, 1.0)
+            forward = _road_vertex(road.at(truck.s_m + direction * 13.0), -0.45 * direction, 1.0)
         # Keep the approaching road in view from behind, and center the truck during inspection.
         look_ahead = max(0.0, cos(self._orbit_yaw)) ** 2 * min(1.0, reach / (_CHASE_DISTANCE_M * cos(_CHASE_PITCH)))
         target = tuple(center + (ahead - center) * look_ahead for center, ahead in zip(pivot, forward))
@@ -395,16 +637,45 @@ class MountainWindow(QWidget):
     def paintEvent(self, event: QPaintEvent) -> None:
         with QPainter(self) as painter:
             self._draw_backdrop(painter)
-            station = self.simulation.truck.s_m
-            faces = [face for s_m, section in self._sections
-                     if self._overhead or self._orbit_yaw or s_m >= station - 22.0 for face in section]
-            faces.extend(_truck_faces(self.simulation.truck, small=False, loaded=self.simulation.loaded))
-            if self.simulation.oncoming is not None:
-                faces.extend(_truck_faces(self.simulation.oncoming, small=True, loaded=False))
+            sim = self.simulation
+            in_cab = self._in_cab()
+            own_exterior: list[_Face] = []
+            if isinstance(sim, MountainTrafficSimulation):
+                faces = [face for _, section in self._sections for face in section]
+                for truck_id, color in _TRAFFIC_COLORS.items():
+                    vehicle = sim.vehicle(truck_id)
+                    truck_faces = _truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color)
+                    if in_cab and truck_id == self._followed:
+                        own_exterior = truck_faces
+                    else:
+                        faces.extend(truck_faces)
+            else:
+                faces = [face for s_m, section in self._sections
+                         if in_cab or self._overhead or self._orbit_yaw or s_m >= sim.truck.s_m - 22.0
+                         for face in section]
+                truck_faces = _truck_faces(sim.truck, small=False, loaded=sim.loaded)
+                if in_cab:
+                    own_exterior = truck_faces
+                else:
+                    faces.extend(truck_faces)
+                if sim.oncoming is not None:
+                    faces.extend(_truck_faces(sim.oncoming, small=True, loaded=False))
             self._camera().draw(painter, faces)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            self._draw_hud(painter)
+            if in_cab:
+                controls = self._controls
+                truck = self._viewed_truck()
+                gear = "R" if truck.reversing else controls.gear.value
+                draw_cab(
+                    painter, self.width(), self.height(), controls.steering, draggable=self._manual_cab(),
+                    throttle=controls.throttle, throttle_limit=controls.throttle_limit_pct / 100, gear=gear,
+                )
+                draw_mirrors(painter, self.width(), self.height(), sim.road, truck, faces + own_exterior, _Camera)
+            if isinstance(sim, MountainTrafficSimulation):
+                self._draw_traffic_hud(painter, sim)
+            else:
+                self._draw_hud(painter, sim)
 
     def _draw_backdrop(self, painter: QPainter) -> None:
         if self._overhead:
@@ -443,8 +714,74 @@ class MountainWindow(QWidget):
         painter.setPen(QColor(color))
         painter.drawText(QPointF(x, y), text)
 
-    def _draw_hud(self, painter: QPainter) -> None:
-        sim, width, height = self.simulation, self.width(), self.height()
+    def _draw_traffic_hud(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
+        width, height = self.width(), self.height()
+        muted, amber = "#a7bab5", "#f5c87f"
+        for truck_id, color in _TRAFFIC_COLORS.items():
+            vehicle = sim.vehicle(truck_id)
+            truck = vehicle.truck
+            left = 22 if truck_id == "A" else width - 253
+            self._panel(painter, QRectF(left, 22, 231, 126))
+            self._text(painter, left + 16, 49, f"{truck_id}  大货车", 17, color, bold=True)
+            if truck_id == self._local_truck:
+                driver = "本窗" if self._shared_clock else "本机"
+            elif sim.ai_truck == truck_id:
+                driver = "AI"
+            else:
+                driver = "另一窗" if self._shared_clock else "未接入"
+            load = "重载" if vehicle.loaded else "空载"
+            self._text(painter, left + 143, 48, f"{driver} · {load}", 12, muted)
+            self._text(painter, left + 16, 91, f"{truck.speed_mps * 3.6:04.1f}", 29, bold=True)
+            self._text(painter, left + 83, 91, "km/h", 11, muted)
+            self._text(painter, left + 129, 90, f"里程  {truck.s_m:.1f} m", 12, muted)
+            if vehicle.collision:
+                status = _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
+            elif vehicle.finished:
+                status = "抵达终点"
+            else:
+                status = _movement_status(truck)
+                if truck.speed_mps == 0 and truck_id == self._local_truck:
+                    status += " · W 起步" if self._controls.throttle_limit_pct else " · Shift 升档"
+            self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision or truck.reversing else muted)
+            self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
+
+        left = width / 2 - 100
+        self._panel(painter, QRectF(left, 22, 200, 126))
+        if self._overhead:
+            camera = "全局俯视"
+            detail = f"会车湾  {sim.road.bay_start_m:g}–{sim.road.bay_end_m:g} m"
+        elif self._in_cab():
+            camera = f"驾驶室  {self._followed}"
+            detail = self._cab_hint()
+        else:
+            camera = f"跟车视角  {self._followed}"
+            detail = "左键拖动环视"
+        self._text(painter, left + 16, 48, camera, 15, bold=True)
+        gap = abs(sim.vehicle("B").truck.s_m - sim.vehicle("A").truck.s_m)
+        self._text(painter, left + 16, 74, f"沿路相距  {gap:.1f} m", 12, muted)
+        if sim.passing_phase is None:
+            clearance = "—" if sim.closest_clearance_m is None else f"{sim.closest_clearance_m:.2f} m"
+            self._text(painter, left + 16, 97, f"最近会车净距  {clearance}", 12, amber)
+        else:
+            phase, a_instruction, b_instruction = _BAY_GUIDANCE[sim.passing_phase]
+            self._text(painter, left + 16, 97, f"会车 1 · {phase}", 13, amber, bold=True)
+            detail = a_instruction if self._local_truck == "A" else b_instruction
+        self._text(painter, left + 16, 125, detail, 11, muted)
+
+        self._panel(painter, QRectF(22, height - 80, width - 44, 58))
+        self._text(painter, 39, height - 63, f"{self._local_truck}   {self._pedal_hint()}", 12,
+                   _TRAFFIC_COLORS[self._local_truck], bold=True)
+        self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
+
+        self._draw_view_keys(painter, ("Tab  切换视角", "F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
+
+    def _draw_view_keys(self, painter: QPainter, labels: tuple[str, ...]) -> None:
+        for index, label in enumerate(labels):
+            x = 39 + index * (self.width() - 75) / len(labels)
+            self._text(painter, x, self.height() - 31, label, 12, "#f5c87f")
+
+    def _draw_hud(self, painter: QPainter, sim: MountainSimulation) -> None:
+        width, height = self.width(), self.height()
         truck = sim.truck
         muted, amber = "#a7bab5", "#f5c87f"
         self._panel(painter, QRectF(22, 22, 304, 117))
@@ -452,11 +789,18 @@ class MountainWindow(QWidget):
         self._text(painter, 232, 49, "重载大货车" if sim.loaded else "空载大货车", 12, amber)
         self._text(painter, 39, 106, f"{truck.speed_mps * 3.6:04.1f}", 37, bold=True)
         self._text(painter, 129, 105, "km/h", 13, muted)
+        self._text(painter, 39, 126, _movement_status(truck), 12, amber if truck.reversing else muted)
         self._text(painter, 184, 81, f"里程  {truck.s_m:.1f} / {sim.road.length_m:g} m", 12)
         self._text(painter, 184, 105, f"高程  {truck.z_m:.1f} m", 12, muted)
 
         self._panel(painter, QRectF(width - 246, 22, 224, 142))
-        self._text(painter, width - 229, 49, "全局俯视" if self._overhead else "第三人称", 16, bold=True)
+        if self._overhead:
+            camera, camera_hint = "全局俯视", "C  返回正后方"
+        elif self._in_cab():
+            camera, camera_hint = "驾驶室", self._cab_hint()
+        else:
+            camera, camera_hint = "第三人称", "左键拖动环视     C  镜头回正"
+        self._text(painter, width - 229, 49, camera, 16, bold=True)
         if sim.oncoming is None:
             traffic = "对向小货车  未启用"
         else:
@@ -468,20 +812,81 @@ class MountainWindow(QWidget):
         self._text(painter, width - 229, 99, f"最近会车净距  {clearance}", 13, amber)
         self._text(painter, width - 229, 120,
                    f"会车湾  {sim.road.bay_start_m:g}–{sim.road.bay_end_m:g} m", 11, muted)
-        camera_hint = "C  返回正后方" if self._overhead else "左键拖动环视     C  回正"
         self._text(painter, width - 229, 146, camera_hint, 12)
 
-        self._panel(painter, QRectF(22, height - 63, width - 44, 41))
-        for index, (keys, label) in enumerate((
-            ("W / ↑", "油门"), ("S / ↓", "制动"), ("A D / ← →", "转向"), ("V", "切换视角"), ("R", "重置"),
-        )):
-            x = 39 + index * (width - 75) / 5
-            self._text(painter, x, height - 37, keys, 13, amber, bold=True)
-            self._text(painter, x + (84 if index == 2 else 48 if index < 2 else 18), height - 37, label, 13, muted)
+        self._panel(painter, QRectF(22, height - 80, width - 44, 58))
+        self._text(painter, 39, height - 63, self._pedal_hint(), 12, "#f0f1e8", bold=True)
+        self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
+        self._draw_view_keys(painter, ("F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
 
         if sim.collision or sim.finished:
             message = _COLLISIONS.get(sim.collision, "车辆发生碰撞") if sim.collision else "抵达终点"
-            left, top = 22, height - 159
+            left, top = 22, height - 176
             self._panel(painter, QRectF(left, top, 228, 84), "#f3382b25" if sim.collision else "#f3233932")
             self._text(painter, left + 23, top + 33, message, 20, amber, bold=True)
             self._text(painter, left + 23, top + 60, "按 R 重新开始", 13)
+
+
+class _TwoTruckWindows(QObject):
+    def __init__(self, simulation: MountainTrafficSimulation, *, animate: bool):
+        super().__init__()
+        self.simulation = simulation
+        self.windows = (
+            MountainWindow(simulation, animate=False, local_truck="A"),
+            MountainWindow(simulation, animate=False, local_truck="B"),
+        )
+        for window in self.windows:
+            window.reset_requested.connect(self.reset)
+        self._arrange()
+        # Show A last so the driver who must approach the bay starts with focus.
+        for window in reversed(self.windows):
+            window.show()
+        self.windows[0].setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self.advance_frame)
+        if animate:
+            self._timer.start()
+
+    def _arrange(self) -> None:
+        a, b = self.windows
+        screen = a.screen().availableGeometry()
+        height = min(a.height(), max(a.minimumHeight(), screen.height() - 80))
+        gap = 22
+        side_by_side = (screen.width() - gap - 24) // 2
+        if side_by_side >= a.minimumWidth():
+            width = min(a.width(), side_by_side)
+            left = screen.left() + (screen.width() - 2 * width - gap) // 2
+            top = screen.top() + (screen.height() - height) // 2
+            a.move(left, top)
+            b.move(left + width + gap, top)
+        else:
+            width = min(a.width(), max(a.minimumWidth(), screen.width() - 68))
+            # Keep both titles reachable when the desktop cannot fit two views side by side.
+            a.move(screen.left() + 52, screen.top() + 44)
+            b.move(screen.left() + 10, screen.top() + 8)
+        for window in self.windows:
+            window.resize(width, height)
+
+    def advance_frame(self) -> None:
+        a, b = self.windows
+        if not (a.isVisible() or b.isVisible()):
+            self._timer.stop()
+            return
+        stopped = MountainDriveInput(0, 1, 0)
+        a_controls = a._driver_input("A", self.simulation.vehicle("A").truck) if a.isVisible() else stopped
+        b_controls = b._driver_input("B", self.simulation.vehicle("B").truck) if b.isVisible() else stopped
+        self.simulation.step(a_controls, b_controls, _FRAME_MS / 1000)
+        for window in self.windows:
+            window.update()
+
+    def reset(self) -> None:
+        self.simulation.reset()
+        for window in self.windows:
+            window._reset_controls()
+
+
+def show_two_truck_windows(simulation: MountainTrafficSimulation, *, animate: bool = True) -> _TwoTruckWindows:
+    """Open two independently focused seats and return the owner of their shared clock."""
+    if simulation.ai_truck is not None:
+        raise ValueError("two driving windows require both trucks to be manual")
+    return _TwoTruckWindows(simulation, animate=animate)

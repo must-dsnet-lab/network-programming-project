@@ -69,7 +69,11 @@
 
 ### 期末三维盘山小样
 
-通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`F` 进入带后视镜的驾驶室，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+
+加 `--dual` 可在同一条路上体验两辆大货车。默认玩家开 A 车、AI 开 B 车，指定 `--ai A` 可改为玩家开 B 车。`Tab` 切换观察车辆，`--bay-practice` 从会车湾附近开始练习。加 `--two-windows` 可打开分别绑定 A、B 车的两个本机驾驶窗口，切换窗口焦点开展一次固定湾会车。 [双车入口与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型) · [同机双窗口会车验收](docs/final-mountain-transport-scenario.md#同机双窗口会车验收)
+
+默认使用 D 挡，油门上限为 0%。按 `Shift` 不满 0.5 秒即松开可升一档，先升到 20% 再按 `W` 前进或停稳后按 `S` 倒车。按住 `Shift` 0.5 秒降一档，之后每 0.3 秒再降一档，直到松手或降到 0%。长按后松手保持当前上限。所有视角均显示当前上限。用 `空格` 制动。用 `↑+←` / `↑+→` 转向，松开左右键后继续按住 `↑` 可保持舵角，松开 `↑` 后缓慢回中。`X` 立即回中。 [精细操控与可选挡位](docs/final-mountain-transport-scenario.md#本机驾驶室与虚拟方向盘)
 
 ### 开发清单（交付归档）
 

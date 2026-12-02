@@ -166,4 +166,4 @@ def prototype_road(*, narrow: bool = False) -> MountainRoad:
         width_m = STRAIGHT_WIDTH_M + (bend_width_m - STRAIGHT_WIDTH_M) * widening
         points.append(RoadPoint(s_m, x_m, y_m, z_m, heading_rad, width_m))
 
-    return MountainRoad(tuple(points), bay_start_m=76.0, bay_end_m=94.0)
+    return MountainRoad(tuple(points), bay_start_m=76.0, bay_end_m=94.0, _bay_extra_width_m=2.80)

@@ -1,0 +1,274 @@
+"""Two independently driven large trucks on one local simulation clock."""
+
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from math import atan2, ceil, cos, hypot, isfinite, sin
+from typing import Literal
+
+from rover.core.driving import DriveInput
+from rover.core.mountain_road import MountainRoad, RoadProjection, prototype_road
+from rover.core.mountain_simulation import (
+    LARGE_TRUCK,
+    LARGE_TURN_RADIUS_M,
+    MAX_STEP_S,
+    PLAYER_LATERAL_M,
+    PLAYER_START_M,
+    TruckState,
+    _at_road_point,
+    _drive_truck,
+    _footprint,
+    _road_contact,
+    _vehicle_clearance,
+)
+
+
+type TruckId = Literal["A", "B"]
+
+AI_LOOKAHEAD_M = 6.0
+AI_CRUISE_MPS = 2.4
+AI_STOP_MARGIN_M = 2.0
+AI_BRAKING_DECEL_MPS2 = 2.5
+AI_PASS_SPEED_MPS = 1.15
+AI_PASS_CLEARANCE_M = 0.50
+AI_PASS_SAMPLE_M = 0.50
+AI_PASS_INTERSAMPLE_MARGIN_M = 0.30
+
+
+class BayPassingPhase(StrEnum):
+    WAITING = "waiting"
+    READY_TO_PASS = "ready_to_pass"
+    PASSING = "passing"
+    READY_TO_MERGE = "ready_to_merge"
+    COMPLETE = "complete"
+    ABORTED = "aborted"
+
+
+@dataclass(frozen=True)
+class TrafficVehicle:
+    truck: TruckState
+    loaded: bool
+    collision: str | None = None
+    finished: bool = False
+
+    @property
+    def stopped_by_scene(self) -> bool:
+        return self.collision is not None or self.finished
+
+
+class MountainTrafficSimulation:
+    """Use one pre-step snapshot to advance A uphill and B downhill."""
+
+    def __init__(
+        self, road: MountainRoad | None = None, *, ai_truck: TruckId | None = None, bay_practice: bool = False,
+    ) -> None:
+        if ai_truck not in (None, "A", "B"):
+            raise ValueError("ai_truck must be A, B, or None")
+        self.road = prototype_road() if road is None else road
+        self.ai_truck = ai_truck
+        self.bay_practice = bay_practice
+        self.reset()
+
+    def reset(self) -> None:
+        start_m = min(PLAYER_START_M, self.road.length_m / 4)
+        a_station_m, b_station_m = start_m, self.road.length_m - start_m
+        if self.bay_practice:
+            a_station_m = max(a_station_m, self.road.bay_start_m - 7.0)
+            b_station_m = min(b_station_m, self.road.bay_end_m + 20.0)
+        self._vehicles = {
+            "A": TrafficVehicle(
+                _at_road_point(self.road.at(a_station_m), PLAYER_LATERAL_M, LARGE_TRUCK),
+                loaded=True,
+            ),
+            "B": TrafficVehicle(
+                _at_road_point(
+                    self.road.at(b_station_m), -PLAYER_LATERAL_M,
+                    LARGE_TRUCK, reverse=True,
+                ),
+                loaded=False,
+            ),
+        }
+        self.elapsed_s = 0.0
+        self.closest_clearance_m: float | None = None
+        self.passing_phase: BayPassingPhase | None = (
+            BayPassingPhase.WAITING if self.bay_practice else None
+        )
+        self._checked_parked_truck: TruckState | None = None
+        self._parked_min_station_m: float | None = None
+
+    def vehicle(self, vehicle_id: TruckId) -> TrafficVehicle:
+        return self._vehicles[vehicle_id]
+
+    def halt(self, vehicle_id: TruckId) -> None:
+        """Stop this truck at its current pose without removing its footprint."""
+        vehicle = self.vehicle(vehicle_id)
+        if vehicle.truck.speed_mps != 0.0:
+            self._vehicles[vehicle_id] = replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0))
+
+    def _check_parked_truck(self, other: TruckState) -> float | None:
+        """Return the uphill truck's lowest station when the inner path is clear."""
+        if not self.road.bay_start_m <= other.s_m <= self.road.bay_end_m:
+            return None
+        footprint = _footprint(other)
+        stations = [self.road.project(x_m, y_m).point.s_m for x_m, y_m in footprint]
+        lower_m, upper_m = min(stations), max(stations)
+        if lower_m < self.road.bay_start_m or upper_m > self.road.bay_end_m:
+            return None
+        if _road_contact(self.road, footprint) is not None:
+            return None
+
+        # Sample B's oriented footprint along the through lane. The extra
+        # margin covers half a sample interval and the turn at the approach.
+        reach_m = LARGE_TRUCK.length_m / 2 + AI_PASS_CLEARANCE_M
+        start_m = lower_m - reach_m
+        span_m = upper_m - lower_m + 2 * reach_m
+        sample_count = ceil(span_m / AI_PASS_SAMPLE_M)
+        for index in range(sample_count + 1):
+            station_m = start_m + index * span_m / sample_count
+            b = _at_road_point(self.road.at(station_m), -PLAYER_LATERAL_M, LARGE_TRUCK, reverse=True)
+            if _vehicle_clearance(_footprint(b), footprint) < AI_PASS_CLEARANCE_M + AI_PASS_INTERSAMPLE_MARGIN_M:
+                return None
+        return lower_m
+
+    def _parked_min_station(self, truck: TruckState) -> float | None:
+        if truck != self._checked_parked_truck:
+            self._parked_min_station_m = self._check_parked_truck(truck)
+            self._checked_parked_truck = truck
+        return self._parked_min_station_m
+
+    def _project_corners(self, truck: TruckState) -> tuple[RoadProjection, ...]:
+        return tuple(self.road.project(x_m, y_m) for x_m, y_m in _footprint(truck))
+
+    def _update_passing_phase(self, a: TrafficVehicle, b: TrafficVehicle, previous_a_station_m: float) -> None:
+        phase = self.passing_phase
+        if phase is None or phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
+            return
+        if a.collision is not None or b.collision is not None:
+            self.passing_phase = BayPassingPhase.ABORTED
+            return
+
+        a_sheltered = a.truck.speed_mps == 0.0 and self._parked_min_station(a.truck) is not None
+        if not a_sheltered and phase is not BayPassingPhase.READY_TO_MERGE:
+            self.passing_phase = BayPassingPhase.WAITING
+            return
+
+        b_stations = [projection.point.s_m for projection in self._project_corners(b.truck)]
+        if max(b_stations) < self.road.bay_start_m:
+            # A truck already beyond the bay has not completed this encounter
+            # unless it entered the passage while A was safely parked.
+            if phase not in (BayPassingPhase.PASSING, BayPassingPhase.READY_TO_MERGE):
+                self.passing_phase = BayPassingPhase.WAITING
+                return
+            self.passing_phase = BayPassingPhase.READY_TO_MERGE
+            if a.truck.s_m > previous_a_station_m and all(
+                abs(corner.lateral_m) <= corner.point.width_m / 2
+                for corner in self._project_corners(a.truck)
+            ):
+                self.passing_phase = BayPassingPhase.COMPLETE
+        elif not a_sheltered:
+            self.passing_phase = BayPassingPhase.WAITING
+        elif min(b_stations) <= self.road.bay_end_m:
+            self.passing_phase = BayPassingPhase.PASSING
+        else:
+            self.passing_phase = BayPassingPhase.READY_TO_PASS
+
+    def _downhill_pass_speed(self, truck: TruckState, other: TruckState, *, other_moving: bool) -> float | None:
+        if other_moving or other.speed_mps > 0.0 or abs(truck.s_m - other.s_m) > 26.0:
+            return None
+        lowest_m = self._parked_min_station(other)
+        tail_m = truck.s_m + truck.dimensions.length_m / 2
+        if lowest_m is None or tail_m + AI_PASS_CLEARANCE_M < lowest_m:
+            return None
+        clearance = _vehicle_clearance(_footprint(truck), _footprint(other))
+        braking_room_m = truck.speed_mps ** 2 / (2 * AI_BRAKING_DECEL_MPS2)
+        if clearance <= AI_PASS_CLEARANCE_M + braking_room_m:
+            return 0.0
+        return AI_PASS_SPEED_MPS
+
+    def _ai_controls(
+        self, truck: TruckState, other: TruckState, *, uphill: bool, other_moving: bool = False,
+    ) -> DriveInput:
+        direction = 1.0 if uphill else -1.0
+        lateral_m = PLAYER_LATERAL_M * direction
+        target = self.road.at(truck.s_m + direction * AI_LOOKAHEAD_M)
+        x_m, y_m = target.offset_xy(lateral_m)
+        dx, dy = x_m - truck.x_m, y_m - truck.y_m
+        distance = hypot(dx, dy)
+        aim = atan2(dy, dx) - truck.heading_rad
+        curvature = 2 * sin(aim) / distance if distance > 1e-6 else 0.0
+        steering = max(-1.0, min(1.0, curvature * LARGE_TURN_RADIUS_M))
+
+        pass_speed = None if uphill else self._downhill_pass_speed(truck, other, other_moving=other_moving)
+        if pass_speed == 0.0:
+            return DriveInput(0.0, 1.0, steering)
+        separation_m = direction * (other.s_m - truck.s_m)
+        half_lengths_m = (truck.dimensions.length_m + other.dimensions.length_m) / 2
+        if pass_speed is None and not uphill and self.bay_practice and truck.s_m > self.road.bay_end_m:
+            hold_m = self.road.bay_end_m + truck.dimensions.length_m / 2 + AI_STOP_MARGIN_M
+            braking_room_m = truck.speed_mps ** 2 / (2 * AI_BRAKING_DECEL_MPS2)
+            if truck.s_m <= hold_m + braking_room_m:
+                return DriveInput(0.0, 1.0, steering)
+        blocking = separation_m > 0.0 or (not uphill and separation_m > -half_lengths_m - AI_PASS_CLEARANCE_M)
+        if pass_speed is None and blocking:
+            road_heading = self.road.at(other.s_m).heading_rad
+            travel_sign = -1.0 if other.reversing else 1.0
+            opposing_speed = max(0.0, -direction * other.speed_mps * cos(other.heading_rad - road_heading) * travel_sign)
+            braking_time = truck.speed_mps / AI_BRAKING_DECEL_MPS2
+            closing_room_m = braking_time * (truck.speed_mps / 2 + opposing_speed)
+            if separation_m <= half_lengths_m + AI_STOP_MARGIN_M + closing_room_m:
+                return DriveInput(0.0, 1.0, steering)
+
+        target_speed_mps = AI_CRUISE_MPS if pass_speed is None else pass_speed
+        throttle = float(truck.speed_mps < target_speed_mps)
+        brake = max(0.0, min(1.0, (truck.speed_mps - target_speed_mps - 0.05) * 3))
+        return DriveInput(throttle, brake, steering)
+
+    def _move_vehicle(
+        self, vehicle: TrafficVehicle, controls: DriveInput, dt_s: float, *, uphill: bool,
+    ) -> TrafficVehicle:
+        if vehicle.stopped_by_scene:
+            return vehicle
+        truck = _drive_truck(self.road, vehicle.truck, controls, dt_s, loaded=vehicle.loaded)
+        if truck == vehicle.truck:
+            return vehicle
+        collision = _road_contact(self.road, _footprint(truck))
+        if collision is not None:
+            return replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0), collision=collision)
+        end_distance_m = self.road.length_m - truck.s_m if uphill else truck.s_m
+        if not truck.reversing and end_distance_m <= truck.dimensions.length_m / 2 + 0.5:
+            return replace(vehicle, truck=replace(truck, speed_mps=0.0), finished=True)
+        return replace(vehicle, truck=truck)
+
+    def _advance(self, a_controls: DriveInput, b_controls: DriveInput, dt_s: float) -> None:
+        a = self.vehicle("A")
+        b = self.vehicle("B")
+        if self.ai_truck == "A" and not a.stopped_by_scene:
+            a_controls = self._ai_controls(a.truck, b.truck, uphill=True)
+        elif self.ai_truck == "B" and not b.stopped_by_scene:
+            driving_a = not a.stopped_by_scene and a_controls.throttle > 0.0 and a_controls.brake == 0.0
+            b_controls = self._ai_controls(b.truck, a.truck, uphill=False, other_moving=driving_a)
+
+        next_a = self._move_vehicle(a, a_controls, dt_s, uphill=True)
+        next_b = self._move_vehicle(b, b_controls, dt_s, uphill=False)
+        # The candidate states already hold the previous pose of any truck
+        # that hit a road edge, so its held footprint still blocks the other.
+        clearance = _vehicle_clearance(_footprint(next_a.truck), _footprint(next_b.truck))
+        if self.closest_clearance_m is None or clearance < self.closest_clearance_m:
+            self.closest_clearance_m = clearance
+        if clearance == 0.0:
+            next_a = replace(a, truck=replace(a.truck, speed_mps=0.0), collision=next_a.collision or "oncoming")
+            next_b = replace(b, truck=replace(b.truck, speed_mps=0.0), collision=next_b.collision or "oncoming")
+
+        self._vehicles = {"A": next_a, "B": next_b}
+        self._update_passing_phase(next_a, next_b, a.truck.s_m)
+        self.elapsed_s += dt_s
+
+    def step(self, a_controls: DriveInput, b_controls: DriveInput, dt_s: float) -> None:
+        if not isfinite(dt_s) or dt_s < 0.0:
+            raise ValueError("dt_s must be finite and non-negative")
+        if dt_s == 0.0:
+            return
+        count = ceil(dt_s / MAX_STEP_S)
+        for _ in range(count):
+            if self.vehicle("A").stopped_by_scene and self.vehicle("B").stopped_by_scene:
+                break
+            self._advance(a_controls, b_controls, dt_s / count)

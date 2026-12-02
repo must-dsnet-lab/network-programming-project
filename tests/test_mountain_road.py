@@ -105,7 +105,7 @@ class TestMountainRoad(unittest.TestCase):
             self.assertAlmostEqual(self.road.at(station_m).z_m, self.road.at(start).z_m)
             outer, inner = self.road.bounds(station_m)
             self.assertAlmostEqual(inner, 2.45)
-            self.assertLessEqual(outer, -3.55)
+            self.assertAlmostEqual(outer, -5.25)
 
         self.assertAlmostEqual(self.road.bounds(0.0)[0], -2.45)
         self.assertAlmostEqual(self.road.bounds(self.road.length_m)[0], -2.45)
