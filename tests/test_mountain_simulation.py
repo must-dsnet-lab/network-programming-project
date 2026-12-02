@@ -5,7 +5,7 @@ from dataclasses import replace
 from examples.demo_mountain_prototype import run_reference_drive
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import prototype_road
-from rover.core.mountain_simulation import MountainSimulation, _footprint
+from rover.core.mountain_simulation import MountainDriveInput, MountainSimulation, _footprint
 
 
 class TestMountainSimulation(unittest.TestCase):
@@ -75,6 +75,92 @@ class TestMountainSimulation(unittest.TestCase):
             oncoming = simulation.oncoming
             self.assertIsNone(simulation._road_contact(_footprint(oncoming)), f"s={oncoming.s_m:.2f} m")
         self.assertAlmostEqual(simulation.oncoming.s_m, 3.0)
+
+    def test_reverse_request_waits_until_stopped_and_brake_wins(self):
+        simulation = MountainSimulation(small_truck=False)
+        self.move(simulation, 1.0, DriveInput(1, 0, 0))
+        forward = simulation.truck
+        simulation.step(MountainDriveInput(1, 0, 0, reverse=True), 0.02)
+        self.assertFalse(simulation.truck.reversing)
+        self.assertGreater(simulation.truck.s_m, forward.s_m)
+        self.assertLess(simulation.truck.speed_mps, forward.speed_mps)
+
+        self.move(simulation, 1.0, MountainDriveInput(1, 1, 0, reverse=True))
+        stopped = simulation.truck
+        self.assertEqual(stopped.speed_mps, 0.0)
+        self.assertTrue(stopped.reversing)
+        simulation.step(MountainDriveInput(1, 1, 0, reverse=True), 0.02)
+        self.assertEqual(simulation.truck, stopped)
+
+        self.move(simulation, 1.0, MountainDriveInput(1, 0, 0, reverse=True))
+        backward = simulation.truck
+        self.assertTrue(backward.reversing)
+        self.assertGreater(backward.speed_mps, 0.0)
+        self.assertLess(backward.s_m, stopped.s_m)
+        simulation.step(DriveInput(1, 0, 0), 0.02)
+        self.assertTrue(simulation.truck.reversing)
+        self.assertLess(simulation.truck.s_m, backward.s_m)
+
+    def test_reverse_turn_uses_signed_travel_and_low_speed_cap(self):
+        simulation = MountainSimulation(small_truck=False, loaded=False)
+        simulation.truck = self.place(simulation, simulation.truck, 16.0, 0.0)
+        start = simulation.truck
+        self.move(simulation, 0.7, MountainDriveInput(1, 0, 1, reverse=True))
+        turned = simulation.truck
+        self.assertLess(turned.x_m, start.x_m)
+        self.assertGreater(turned.y_m, start.y_m)
+        self.assertLess(turned.heading_rad, start.heading_rad)
+        self.assertGreater(turned.speed_mps, 0.0)
+
+        simulation.truck = self.place(simulation, simulation.truck, 16.0, 0.0)
+        self.move(simulation, 2.0, MountainDriveInput(1, 0, 0, reverse=True))
+        self.assertAlmostEqual(simulation.truck.speed_mps, 1.25)
+
+    def test_reversing_downhill_gains_speed_and_retains_body_pitch(self):
+        speeds = {}
+        for reverse in (False, True):
+            simulation = MountainSimulation(small_truck=False)
+            simulation.truck = self.place(simulation, simulation.truck, 45.0, 0.0)
+            before = simulation.truck
+            self.move(simulation, 0.4, MountainDriveInput(1, 0, 0, reverse=reverse))
+            after = simulation.truck
+            speeds[reverse] = after.speed_mps
+            self.assertGreater(after.pitch_rad, 0.0)
+            if reverse:
+                self.assertLess(after.z_m, before.z_m)
+            else:
+                self.assertGreater(after.z_m, before.z_m)
+        self.assertGreater(speeds[True], speeds[False])
+
+    def test_reverse_stops_short_of_either_road_end_without_collision(self):
+        for upper in (False, True):
+            with self.subTest(upper=upper):
+                simulation = MountainSimulation(small_truck=False)
+                station = simulation.road.length_m - 7.0 if upper else 7.0
+                simulation.truck = self.place(
+                    simulation, simulation.truck, station, 0.0, math.pi if upper else 0.0,
+                )
+                self.move(simulation, 5.0, MountainDriveInput(1, 0, 0, reverse=True))
+                point = simulation.road.at(simulation.road.length_m if upper else 0.0)
+                inward = -1 if upper else 1
+                for x_m, y_m in _footprint(simulation.truck):
+                    distance = (x_m - point.x_m) * math.cos(point.heading_rad)
+                    distance += (y_m - point.y_m) * math.sin(point.heading_rad)
+                    self.assertGreaterEqual(distance * inward, -1e-6)
+                self.assertGreater(abs(simulation.truck.s_m - station), 1.0)
+                self.assertEqual(simulation.truck.speed_mps, 0.0)
+                self.assertFalse(simulation.finished)
+                self.assertIsNone(simulation.collision)
+
+    def test_reverse_into_rock_wall_latches_collision(self):
+        simulation = MountainSimulation(small_truck=False)
+        simulation.truck = self.place(simulation, simulation.truck, 10.0, 0.55)
+        self.move(simulation, 4.0, MountainDriveInput(1, 0, 1, reverse=True))
+        self.assertEqual(simulation.collision, "rock_wall")
+        self.assertEqual(simulation.truck.speed_mps, 0.0)
+        stopped = simulation.truck
+        simulation.step(DriveInput(1, 0, 0), 0.1)
+        self.assertEqual(simulation.truck, stopped)
 
     def test_rejects_invalid_time_step(self):
         simulation = MountainSimulation()

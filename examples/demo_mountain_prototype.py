@@ -2,7 +2,7 @@
 
 import argparse
 import sys
-from math import atan2, hypot, sin
+from math import atan2, cos, hypot, pi, sin
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import prototype_road
@@ -11,8 +11,17 @@ from rover.core.mountain_simulation import (
     MAX_STEP_S,
     PLAYER_LATERAL_M,
     MountainSimulation,
+    TruckState,
 )
 from rover.core.mountain_traffic import MountainTrafficSimulation
+
+
+def _steer_toward(truck: TruckState, x_m: float, y_m: float) -> float:
+    dx, dy = x_m - truck.x_m, y_m - truck.y_m
+    distance = hypot(dx, dy)
+    aim = atan2(dy, dx) - truck.heading_rad
+    curvature = 2 * sin(aim) / distance if distance > 1e-6 else 0.0
+    return max(-1.0, min(1.0, curvature * LARGE_TURN_RADIUS_M))
 
 
 def run_reference_drive(simulation: MountainSimulation) -> float:
@@ -21,12 +30,7 @@ def run_reference_drive(simulation: MountainSimulation) -> float:
     for _ in range(round(120.0 / MAX_STEP_S)):
         truck = simulation.truck
         target = simulation.road.at(truck.s_m + 6.0)
-        x_m, y_m = target.offset_xy(PLAYER_LATERAL_M)
-        dx, dy = x_m - truck.x_m, y_m - truck.y_m
-        distance = hypot(dx, dy)
-        aim = atan2(dy, dx) - truck.heading_rad
-        curvature = 2 * sin(aim) / distance if distance > 1e-6 else 0.0
-        steering = max(-1.0, min(1.0, curvature * LARGE_TURN_RADIUS_M))
+        steering = _steer_toward(truck, *target.offset_xy(PLAYER_LATERAL_M))
         throttle = 1.0 if truck.speed_mps < 2.7 else 0.0
         brake = max(0.0, min(1.0, (truck.speed_mps - 2.75) * 3))
         simulation.step(DriveInput(throttle, brake, steering), MAX_STEP_S)
@@ -91,6 +95,55 @@ def _show_dual_check(simulation: MountainTrafficSimulation) -> int:
     return 0 if passed else 1
 
 
+def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
+    """Drive A into the bay in the same scene used for keyboard practice."""
+    road = simulation.road
+    hold = DriveInput(0, 1, 0)
+    park_station_m = road.bay_end_m - 7.0
+    entry_m = road.bay_start_m - 3.0
+    parked_lateral_m = -2.80
+    for _ in range(round(12.0 / MAX_STEP_S)):
+        simulation.step(hold, hold, MAX_STEP_S)
+    waiting = simulation.vehicle("B").truck
+    waited = waiting.speed_mps == 0 and waiting.s_m >= road.bay_end_m
+
+    for _ in range(round(30.0 / MAX_STEP_S)):
+        a = simulation.vehicle("A")
+        if a.collision or a.truck.s_m >= park_station_m:
+            break
+        target = road.at(a.truck.s_m + 5.0)
+        fraction = max(0.0, min(1.0, (target.s_m - entry_m) / (park_station_m - 1.0 - entry_m)))
+        blend = 0.5 * (1.0 - cos(pi * fraction))
+        lateral_m = PLAYER_LATERAL_M + (parked_lateral_m - PLAYER_LATERAL_M) * blend
+        steering = _steer_toward(a.truck, *target.offset_xy(lateral_m))
+        throttle = float(a.truck.speed_mps < 1.35)
+        brake = max(0.0, min(1.0, (a.truck.speed_mps - 1.40) * 3.0))
+        simulation.step(DriveInput(throttle, brake, steering), hold, MAX_STEP_S)
+
+    for _ in range(round(40.0 / MAX_STEP_S)):
+        a, b = simulation.vehicle("A"), simulation.vehicle("B")
+        if a.collision or b.collision or b.truck.s_m + b.truck.dimensions.length_m / 2 < road.bay_start_m:
+            break
+        simulation.step(hold, hold, MAX_STEP_S)
+
+    a, b = simulation.vehicle("A"), simulation.vehicle("B")
+    clearance = simulation.closest_clearance_m
+    passed = (
+        waited and a.truck.speed_mps == 0 and a.truck.s_m >= park_station_m
+        and b.truck.s_m + b.truck.dimensions.length_m / 2 < road.bay_start_m
+        and a.collision is None and b.collision is None and clearance is not None and clearance > 0
+    )
+    print(f"Bay practice: {'passed' if passed else 'failed'}")
+    print(f"Truck B waited near s={waiting.s_m:.2f} m at {waiting.speed_mps:.2f} m/s")
+    print(f"Truck A parked at s={a.truck.s_m:.2f} m, lateral={a.truck.lateral_m:.2f} m")
+    print(f"Truck B after passing: s={b.truck.s_m:.2f} m")
+    if clearance is not None:
+        print(f"Minimum vehicle clearance: {clearance:.3f} m")
+    if a.collision or b.collision:
+        print(f"Collision: A={a.collision}, B={b.collision}")
+    return 0 if passed else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local short mountain-road driving prototype.")
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
@@ -99,17 +152,26 @@ def main() -> int:
     parser.add_argument("--narrow", action="store_true", help="restore the original narrow bend")
     parser.add_argument("--dual", action="store_true", help="drive two large trucks on the same road")
     parser.add_argument("--ai", choices=("A", "B"), help="assign one truck to AI in dual mode")
+    parser.add_argument(
+        "--bay-practice", action="store_true",
+        help="start near the passing bay with a human driving A and AI driving B",
+    )
     args = parser.parse_args()
-    if args.ai and not args.dual:
+    dual = args.dual or args.bay_practice
+    if args.bay_practice and args.ai == "A":
+        parser.error("--bay-practice assigns B to AI")
+    if args.ai and not dual:
         parser.error("--ai requires --dual")
-    if args.dual and (args.solo or args.empty):
+    if dual and (args.solo or args.empty):
         parser.error("--solo and --empty apply only to the single-truck mode")
 
     road = prototype_road(narrow=args.narrow)
-    if args.dual:
-        simulation = MountainTrafficSimulation(road, ai_truck=args.ai)
+    if dual:
+        simulation = MountainTrafficSimulation(
+            road, ai_truck="B" if args.bay_practice else args.ai, bay_practice=args.bay_practice,
+        )
         if args.check:
-            return _show_dual_check(simulation)
+            return _show_bay_check(simulation) if args.bay_practice else _show_dual_check(simulation)
     else:
         simulation = MountainSimulation(road, small_truck=not args.solo, loaded=not args.empty)
         if args.check:

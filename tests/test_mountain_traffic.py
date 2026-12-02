@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError, replace
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
+from rover.core.mountain_simulation import _at_road_point
 from rover.core.mountain_traffic import MountainTrafficSimulation
 
 
@@ -20,6 +21,14 @@ def straight_road(length_m=40):
 
 
 class TestMountainTraffic(unittest.TestCase):
+    def place_on_road(self, simulation, vehicle_id, station_m, lateral_m, *, speed_mps=0.0, heading_offset_rad=0.0):
+        vehicle = simulation.vehicle(vehicle_id)
+        truck = _at_road_point(
+            simulation.road.at(station_m), lateral_m, vehicle.truck.dimensions, reverse=vehicle_id == "B",
+        )
+        truck = replace(truck, speed_mps=speed_mps, heading_rad=truck.heading_rad + heading_offset_rad)
+        simulation._vehicles[vehicle_id] = replace(vehicle, truck=truck)
+
     def place_on_straight(self, simulation, vehicle_id, station_m, lateral_m, *, speed_mps=0.0, heading_rad=0.0):
         vehicle = simulation.vehicle(vehicle_id)
         truck = replace(
@@ -139,3 +148,67 @@ class TestMountainTraffic(unittest.TestCase):
         simulation.step(DRIVE, DRIVE, 0.0)
         self.assertEqual(simulation.elapsed_s, 0.0)
         self.assertIsNone(simulation.closest_clearance_m)
+
+    def test_downhill_ai_passes_parked_a_only_at_the_designated_bay(self):
+        simulation = MountainTrafficSimulation(ai_truck="B")
+        self.place_on_road(simulation, "A", 85.0, -2.7, heading_offset_rad=math.radians(2.0))
+        self.place_on_road(simulation, "B", 97.0, 0.95)
+        parked_a = simulation.vehicle("A")
+        speed_after_passing = 0.0
+        passing_speeds = []
+        for _ in range(250):
+            simulation.step(IDLE, IDLE, 0.1)
+            b = simulation.vehicle("B")
+            if 76.0 <= b.truck.s_m <= 94.0:
+                passing_speeds.append(b.truck.speed_mps)
+            if b.truck.s_m < 75.0:
+                speed_after_passing = b.truck.speed_mps
+                if speed_after_passing > 1.6:
+                    break
+        self.assertEqual(simulation.vehicle("A"), parked_a)
+        self.assertIsNone(b.collision)
+        self.assertLess(b.truck.s_m, 75.0)
+        self.assertGreater(speed_after_passing, 1.6)
+        self.assertLess(max(passing_speeds), 1.45)
+        self.assertGreaterEqual(simulation.closest_clearance_m, 0.50)
+
+    def test_downhill_ai_holds_for_a_blocking_or_moving_at_the_bay(self):
+        for station_m, lateral_m, speed_mps, heading_offset_deg in (
+            (85.0, -1.8, 0.0, 0.0), (85.0, -2.65, 0.0, 5.0),
+            (85.0, -3.0, 0.5, 0.0), (79.0, -2.2, 0.0, 0.0),
+        ):
+            with self.subTest(station=station_m, lateral=lateral_m, speed=speed_mps, angle=heading_offset_deg):
+                simulation = MountainTrafficSimulation(ai_truck="B")
+                self.place_on_road(
+                    simulation, "A", station_m, lateral_m,
+                    speed_mps=speed_mps, heading_offset_rad=math.radians(heading_offset_deg),
+                )
+                self.place_on_road(simulation, "B", station_m + 11.0, 0.95)
+                b = simulation.vehicle("B")
+                simulation.step(IDLE, IDLE, 0.2)
+                self.assertEqual(simulation.vehicle("B"), b)
+
+    def test_downhill_ai_brakes_if_a_moves_before_its_tail_clears(self):
+        simulation = MountainTrafficSimulation(ai_truck="B")
+        self.place_on_road(simulation, "A", 85.0, -3.0)
+        self.place_on_road(simulation, "B", 82.0, 0.95, speed_mps=1.15)
+        simulation.step(DRIVE, IDLE, 0.4)
+        self.assertGreater(simulation.vehicle("A").truck.speed_mps, 0.0)
+        self.assertEqual(simulation.vehicle("B").truck.speed_mps, 0.0)
+        self.assertIsNone(simulation.vehicle("A").collision)
+        self.assertIsNone(simulation.vehicle("B").collision)
+
+    def test_bay_practice_reset_preserves_short_approach(self):
+        simulation = MountainTrafficSimulation(ai_truck="B", bay_practice=True)
+        a, b = simulation.vehicle("A"), simulation.vehicle("B")
+        self.assertEqual(a.truck.s_m, simulation.road.bay_start_m - 7)
+        self.assertEqual(b.truck.s_m, simulation.road.bay_end_m + 20)
+        simulation.step(IDLE, IDLE, 12.0)
+        held_b = simulation.vehicle("B")
+        self.assertEqual(simulation.vehicle("A"), a)
+        self.assertLess(held_b.truck.s_m, b.truck.s_m)
+        self.assertGreater(held_b.truck.s_m - b.truck.dimensions.length_m / 2, simulation.road.bay_end_m)
+        self.assertEqual(held_b.truck.speed_mps, 0.0)
+        simulation.reset()
+        self.assertEqual(simulation.vehicle("A"), a)
+        self.assertEqual(simulation.vehicle("B"), b)

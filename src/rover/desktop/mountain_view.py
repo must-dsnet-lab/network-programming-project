@@ -7,9 +7,8 @@ from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
 from PySide6.QtWidgets import QWidget
 
-from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import MountainSimulation, TruckState
+from rover.core.mountain_simulation import MountainDriveInput, MountainSimulation, TruckState
 from rover.core.mountain_traffic import MountainTrafficSimulation, TruckId
 
 
@@ -18,8 +17,12 @@ type Point3 = tuple[float, float, float]
 _FRAME_MS = 16
 _WASD = ({Qt.Key.Key_W}, {Qt.Key.Key_S}, {Qt.Key.Key_A}, {Qt.Key.Key_D})
 _ARROWS = ({Qt.Key.Key_Up}, {Qt.Key.Key_Down}, {Qt.Key.Key_Left}, {Qt.Key.Key_Right})
-_SINGLE_TRUCK_KEYS = tuple(letters | arrows for letters, arrows in zip(_WASD, _ARROWS))
-_DRIVE_KEYS = set.union(*_SINGLE_TRUCK_KEYS)
+_SPACE_BRAKE = {Qt.Key.Key_Space}
+_ENTER_BRAKE = {Qt.Key.Key_Return, Qt.Key.Key_Enter}
+_A_KEYS = (*_WASD, _SPACE_BRAKE)
+_B_KEYS = (*_ARROWS, _ENTER_BRAKE)
+_SINGLE_TRUCK_KEYS = tuple(letters | arrows for letters, arrows in zip(_WASD, _ARROWS)) + (_SPACE_BRAKE,)
+_DRIVE_KEYS = set.union(*_A_KEYS, *_B_KEYS)
 _TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
 _CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
@@ -27,6 +30,12 @@ _CHASE_YAW = atan2(1.45, 15.5)
 _CHASE_PITCH = atan2(5.4, hypot(15.5, 1.45))
 _MIN_ORBIT_PITCH, _MAX_ORBIT_PITCH = radians(12), radians(75)
 _ORBIT_RAD_PER_PIXEL = 0.006
+
+
+def _movement_status(truck: TruckState) -> str:
+    if truck.speed_mps == 0:
+        return "已停稳"
+    return "倒车中" if truck.reversing else "行驶中"
 
 
 def _dot(first: Point3, second: Point3) -> float:
@@ -292,24 +301,24 @@ class MountainWindow(QWidget):
         sim = self.simulation
         dt_s = _FRAME_MS / 1000
         if isinstance(sim, MountainTrafficSimulation):
-            idle = DriveInput(0, 0, 0)
+            idle = MountainDriveInput(0, 0, 0)
             if sim.ai_truck == "A":
                 a, b = idle, self._driver_input(sim.vehicle("B").truck, _SINGLE_TRUCK_KEYS)
             elif sim.ai_truck == "B":
                 a, b = self._driver_input(sim.vehicle("A").truck, _SINGLE_TRUCK_KEYS), idle
             else:
-                a = self._driver_input(sim.vehicle("A").truck, _WASD)
-                b = self._driver_input(sim.vehicle("B").truck, _ARROWS)
+                a = self._driver_input(sim.vehicle("A").truck, _A_KEYS)
+                b = self._driver_input(sim.vehicle("B").truck, _B_KEYS)
             sim.step(a, b, dt_s)
         else:
             sim.step(self._driver_input(sim.truck, _SINGLE_TRUCK_KEYS), dt_s)
         self.update()
 
-    def _driver_input(self, truck: TruckState, bindings: tuple[set[Qt.Key], ...]) -> DriveInput:
-        throttle, brake, left, right = (int(bool(self._pressed & keys)) for keys in bindings)
+    def _driver_input(self, truck: TruckState, bindings: tuple[set[Qt.Key], ...]) -> MountainDriveInput:
+        forward, reverse, left, right, brake = (bool(self._pressed & keys) for keys in bindings)
         # Digital keys should allow small heading corrections at road speed.
-        steering = (left - right) * (2.2 / max(2.2, truck.speed_mps))
-        return DriveInput(throttle, brake, steering)
+        steering = (int(left) - int(right)) * (2.2 / max(2.2, truck.speed_mps))
+        return MountainDriveInput(int(forward != reverse), int(brake), steering, reverse=reverse and not forward)
 
     def event(self, event: QEvent) -> bool:
         # QWidget reserves Tab for focus traversal before short-cut key handling.
@@ -505,13 +514,12 @@ class MountainWindow(QWidget):
                 status = _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
             elif vehicle.finished:
                 status = "抵达终点"
-            elif truck.speed_mps > 0:
-                status = "行驶中"
-            elif driver == "玩家":
-                status = "按住 W 起步" if truck_id == "A" else "按住 ↑ 起步"
             else:
-                status = "停车"
-            self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision else muted)
+                status = _movement_status(truck)
+                if truck.speed_mps == 0 and driver == "玩家":
+                    pedal = "W/↑" if sim.ai_truck else ("W" if truck_id == "A" else "↑")
+                    status += f" · {pedal} 起步"
+            self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision or truck.reversing else muted)
             self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
 
         left = width / 2 - 100
@@ -528,11 +536,13 @@ class MountainWindow(QWidget):
 
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
         if sim.ai_truck is None:
-            self._text(painter, 39, height - 58, "A   W 油门   S 刹车   A/D 转向", 13, _TRAFFIC_COLORS["A"], bold=True)
-            self._text(painter, width / 2, height - 58, "B   ↑ 油门   ↓ 刹车   ←/→ 转向", 13, _TRAFFIC_COLORS["B"], bold=True)
+            self._text(painter, 39, height - 58, "A   W 前进   S 倒车   A/D 转向   空格 制动",
+                       13, _TRAFFIC_COLORS["A"], bold=True)
+            self._text(painter, width / 2, height - 58, "B   ↑ 前进   ↓ 倒车   ←/→ 转向   Enter 制动",
+                       13, _TRAFFIC_COLORS["B"], bold=True)
         else:
             player = "B" if sim.ai_truck == "A" else "A"
-            keys = f"{player}   W/↑ 油门   S/↓ 刹车   A/D 或 ←/→ 转向"
+            keys = f"{player}   W/↑ 前进   S/↓ 倒车   A/D 或 ←/→ 转向   空格 制动"
             self._text(painter, 39, height - 58, keys, 13, _TRAFFIC_COLORS[player], bold=True)
 
         view_controls = ("Tab  切换跟车", "V  切换俯视", "C  回正", "R  重开")
@@ -549,6 +559,7 @@ class MountainWindow(QWidget):
         self._text(painter, 232, 49, "重载大货车" if sim.loaded else "空载大货车", 12, amber)
         self._text(painter, 39, 106, f"{truck.speed_mps * 3.6:04.1f}", 37, bold=True)
         self._text(painter, 129, 105, "km/h", 13, muted)
+        self._text(painter, 39, 126, _movement_status(truck), 12, amber if truck.reversing else muted)
         self._text(painter, 184, 81, f"里程  {truck.s_m:.1f} / {sim.road.length_m:g} m", 12)
         self._text(painter, 184, 105, f"高程  {truck.z_m:.1f} m", 12, muted)
 
@@ -569,12 +580,14 @@ class MountainWindow(QWidget):
         self._text(painter, width - 229, 146, camera_hint, 12)
 
         self._panel(painter, QRectF(22, height - 63, width - 44, 41))
-        for index, (keys, label) in enumerate((
-            ("W / ↑", "油门"), ("S / ↓", "制动"), ("A D / ← →", "转向"), ("V", "切换视角"), ("R", "重置"),
-        )):
-            x = 39 + index * (width - 75) / 5
+        controls = (
+            ("W / ↑", "前进", 48), ("S / ↓", "倒车", 48), ("空格", "制动", 38),
+            ("A/D  ←/→", "转向", 72), ("V", "切换视角", 18), ("R", "重置", 18),
+        )
+        for index, (keys, label, label_offset) in enumerate(controls):
+            x = 39 + index * (width - 75) / len(controls)
             self._text(painter, x, height - 37, keys, 13, amber, bold=True)
-            self._text(painter, x + (84 if index == 2 else 48 if index < 2 else 18), height - 37, label, 13, muted)
+            self._text(painter, x + label_offset, height - 37, label, 13, muted)
 
         if sim.collision or sim.finished:
             message = _COLLISIONS.get(sim.collision, "车辆发生碰撞") if sim.collision else "抵达终点"

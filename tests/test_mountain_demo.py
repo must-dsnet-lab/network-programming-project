@@ -23,3 +23,10 @@ class TestMountainDemo(unittest.TestCase):
             main()
         self.assertEqual(exc.exception.code, 2)
         self.assertIn("--ai requires --dual", error.getvalue())
+
+    def test_bay_practice_check_uses_the_playable_scene(self):
+        output = StringIO()
+        argv = ["demo_mountain_prototype", "--bay-practice", "--check"]
+        with patch("sys.argv", argv), redirect_stdout(output), redirect_stderr(StringIO()):
+            self.assertEqual(main(), 0)
+        self.assertIn("Bay practice: passed", output.getvalue())

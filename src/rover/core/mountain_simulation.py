@@ -16,12 +16,25 @@ ONCOMING_PRACTICE_WIDTH_SHARE = 0.42
 ONCOMING_WIDTH_LOOKAHEAD_M = 3.0
 ONCOMING_SPEED_MPS = 1.6
 DRIVE_SPEED_MPS = 5.0
+REVERSE_SPEED_MPS = 1.25
 EMPTY_ACCEL_MPS2 = 2.4
 COAST_DECEL_MPS2 = 0.24
 BRAKE_DECEL_MPS2 = 3.6
 
 type Point = tuple[float, float]
 type Footprint = tuple[Point, ...]
+
+
+@dataclass(frozen=True)
+class MountainDriveInput(DriveInput):
+    """Local mountain-road controls with a requested travel direction."""
+
+    reverse: bool = False
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if type(self.reverse) is not bool:
+            raise ValueError("reverse must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -50,6 +63,7 @@ class TruckState:
     lateral_m: float
     dimensions: TruckDimensions
     pitch_rad: float = 0.0
+    reversing: bool = False
 
 
 def _at_road_point(
@@ -115,31 +129,56 @@ def _road_grade(road: MountainRoad, station_m: float, heading_rad: float) -> flo
     return grade * cos(heading_rad - road.at(station_m).heading_rad)
 
 
+def _reverse_footprint_within_ends(road: MountainRoad, truck: TruckState) -> bool:
+    # Near each terminal apron, the projected station clamps at the endpoint.
+    # Check the actual corners against the end plane so a reversing truck
+    # cannot run off the road while reporting the same clamped station.
+    reach_m = hypot(truck.dimensions.length_m, truck.dimensions.width_m) / 2
+    for station_m, inward in ((0.0, 1.0), (road.length_m, -1.0)):
+        if abs(station_m - truck.s_m) > reach_m:
+            continue
+        endpoint = road.at(station_m)
+        forward_x, forward_y = cos(endpoint.heading_rad), sin(endpoint.heading_rad)
+        for x_m, y_m in _footprint(truck):
+            depth = (x_m - endpoint.x_m) * forward_x + (y_m - endpoint.y_m) * forward_y
+            if depth * inward < -1e-6:
+                return False
+    return True
+
+
 def _drive_truck(
     road: MountainRoad, truck: TruckState, controls: DriveInput, dt_s: float, *, loaded: bool,
 ) -> TruckState:
+    requested_reverse = isinstance(controls, MountainDriveInput) and controls.reverse
+    reversing = truck.reversing if truck.speed_mps > 0.0 else requested_reverse
     if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or controls.brake > 0.0):
-        return truck
-    grade = _road_grade(road, truck.s_m, truck.heading_rad)
+        return truck if reversing == truck.reversing else replace(truck, reversing=reversing)
+
+    direction = -1.0 if reversing else 1.0
+    grade = _road_grade(road, truck.s_m, truck.heading_rad) * direction
     mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if loaded else 0.0)
-    motive_acceleration = (
-        controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg
-        if controls.brake == 0.0 else 0.0
-    )
+    # While changing direction, coast or apply the driver's brake until
+    # stationary. Opposite-direction input never accelerates the current gear.
+    drive_enabled = controls.brake == 0.0 and requested_reverse == reversing
+    motive_acceleration = controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg if drive_enabled else 0.0
     acceleration = motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2 - 9.81 * grade
-    speed = max(0.0, min(DRIVE_SPEED_MPS, truck.speed_mps + acceleration * dt_s))
-    distance = (truck.speed_mps + speed) * dt_s / 2
+    speed_limit = REVERSE_SPEED_MPS if reversing else DRIVE_SPEED_MPS
+    speed = max(0.0, min(speed_limit, truck.speed_mps + acceleration * dt_s))
+    distance = direction * (truck.speed_mps + speed) * dt_s / 2
     half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)
     heading = remainder(truck.heading_rad + 2 * half_turn, tau)
     chord = distance * sin(half_turn) / half_turn if half_turn else distance
     x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
     y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
     projection = road.project(x_m, y_m)
-    return replace(
+    next_truck = replace(
         truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
         speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
-        pitch_rad=atan(_road_grade(road, projection.point.s_m, heading)),
+        pitch_rad=atan(_road_grade(road, projection.point.s_m, heading)), reversing=reversing,
     )
+    if reversing and not _reverse_footprint_within_ends(road, next_truck):
+        return replace(truck, speed_mps=0.0, reversing=True)
+    return next_truck
 
 
 def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
@@ -238,7 +277,8 @@ class MountainSimulation:
             return
         self.truck = next_truck
         self.oncoming = next_oncoming
-        if self.truck.s_m >= self.road.length_m - LARGE_TRUCK.length_m / 2 - 0.5:
+        finish_station_m = self.road.length_m - LARGE_TRUCK.length_m / 2 - 0.5
+        if not self.truck.reversing and self.truck.s_m >= finish_station_m:
             self.finished = True
             self.truck = replace(self.truck, speed_mps=0.0)
 

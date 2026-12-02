@@ -35,11 +35,51 @@ class TestMountainView(unittest.TestCase):
         self.assertGreater(self.simulation.truck.s_m, start)
         self.assertGreater(self.simulation.truck.speed_mps, 0.0)
 
-        QTest.keyPress(self.window, Qt.Key.Key_Down)
+        QTest.keyPress(self.window, Qt.Key.Key_Space)
         for _ in range(60):
             self.window.advance_frame()
-        QTest.keyRelease(self.window, Qt.Key.Key_Down)
+        QTest.keyRelease(self.window, Qt.Key.Key_Space)
         self.assertEqual(self.simulation.truck.speed_mps, 0.0)
+
+    def test_stopped_truck_reverses_with_either_key(self):
+        start = self.simulation.truck.s_m
+        for key in (Qt.Key.Key_S, Qt.Key.Key_Down):
+            with self.subTest(key=key):
+                QTest.keyPress(self.window, key)
+                for _ in range(40):
+                    self.window.advance_frame()
+                QTest.keyRelease(self.window, key)
+                self.assertLess(self.simulation.truck.s_m, start)
+                self.assertTrue(self.simulation.truck.reversing)
+                self.assertGreater(self.simulation.truck.speed_mps, 0)
+                QTest.keyClick(self.window, Qt.Key.Key_R)
+
+    def test_direction_change_waits_for_the_truck_to_stop(self):
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        for _ in range(40):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        forward = self.simulation.truck
+        self.assertGreater(forward.speed_mps, 0)
+
+        QTest.keyPress(self.window, Qt.Key.Key_S)
+        for _ in range(10):
+            self.window.advance_frame()
+        self.assertGreater(self.simulation.truck.s_m, forward.s_m)
+        self.assertGreater(self.simulation.truck.speed_mps, 0)
+        self.assertFalse(self.simulation.truck.reversing)
+
+        QTest.keyPress(self.window, Qt.Key.Key_Space)
+        for _ in range(40):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_Space)
+        stopped = self.simulation.truck.s_m
+        self.assertEqual(self.simulation.truck.speed_mps, 0.0)
+        for _ in range(40):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_S)
+        self.assertLess(self.simulation.truck.s_m, stopped)
+        self.assertTrue(self.simulation.truck.reversing)
 
     def test_left_and_right_keys_turn_in_opposite_directions(self):
         before = self.simulation.truck.heading_rad
@@ -225,8 +265,33 @@ class TestMountainTrafficView(unittest.TestCase):
         driving = sim.vehicle("B").truck
         self.assertLess(driving.s_m, parked.s_m)
         self.assertGreater(remainder(driving.heading_rad - parked.heading_rad, tau), 0)
-        self._drive(window, Qt.Key.Key_Down)
+        self._drive(window, Qt.Key.Key_Space)
         self.assertEqual(sim.vehicle("B").truck.speed_mps, 0)
+
+    def test_dual_reverse_and_brakes_are_independent(self):
+        a_start = self.simulation.vehicle("A").truck.s_m
+        b_start = self.simulation.vehicle("B").truck.s_m
+        QTest.keyPress(self.window, Qt.Key.Key_S)
+        self._drive(self.window, Qt.Key.Key_Down)
+        a, b = self.simulation.vehicle("A").truck, self.simulation.vehicle("B").truck
+        self.assertLess(a.s_m, a_start)
+        self.assertGreater(b.s_m, b_start)
+        self.assertTrue(a.reversing)
+        self.assertTrue(b.reversing)
+
+        self._drive(self.window, Qt.Key.Key_Return)
+        b_stopped = self.simulation.vehicle("B").truck
+        self.assertEqual(b_stopped.speed_mps, 0.0)
+        self.assertGreater(self.simulation.vehicle("A").truck.speed_mps, 0.0)
+        QTest.keyRelease(self.window, Qt.Key.Key_S)
+
+        QTest.keyPress(self.window, Qt.Key.Key_Down)
+        self._drive(self.window, Qt.Key.Key_Space)
+        self.assertEqual(self.simulation.vehicle("A").truck.speed_mps, 0.0)
+        self.assertGreater(self.simulation.vehicle("B").truck.s_m, b_stopped.s_m)
+        self._drive(self.window, Qt.Key.Key_Enter)
+        QTest.keyRelease(self.window, Qt.Key.Key_Down)
+        self.assertEqual(self.simulation.vehicle("B").truck.speed_mps, 0.0)
 
     def test_tab_enters_chase_and_switches_the_followed_truck(self):
         self.window.show()
