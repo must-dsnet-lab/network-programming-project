@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError, replace
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import _at_road_point
-from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation, TransportAction
 
 
 IDLE = DriveInput(0.0, 0.0, 0.0)
@@ -288,3 +288,75 @@ class TestMountainTraffic(unittest.TestCase):
         self.assertEqual(simulation.passing_phase, BayPassingPhase.ABORTED)
         simulation.reset()
         self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+
+
+    def test_transport_starts_at_opposite_ends_and_parking_brakes_hold_each_truck(self):
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        a, b = simulation.vehicle("A"), simulation.vehicle("B")
+        self.assertEqual((a.truck.s_m, b.truck.s_m), (7.0, 127.0))
+        self.assertTrue(a.loaded)
+        self.assertFalse(b.loaded)
+        self.assertTrue(a.parking_brake and b.parking_brake)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+        simulation.step(DRIVE, DRIVE, 1.0)
+        self.assertEqual((simulation.vehicle("A"), simulation.vehicle("B")), (a, b))
+
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        simulation.step(DRIVE, DRIVE, 1.0)
+        self.assertGreater(simulation.vehicle("A").truck.s_m, a.truck.s_m)
+        self.assertEqual(simulation.vehicle("B"), b)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.MOVING)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.MOVING)
+        self.assertFalse(simulation.vehicle("A").parking_brake)
+
+    def test_destination_checks_whole_truck_against_station_edges(self):
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        self.assertEqual(simulation.destination_zone("B"), (0.0, 16.0))
+        self.assertEqual(simulation.destination_zone("A"), (118.0, 134.0))
+        for vehicle_id, partial_station_m in (("A", 119.0), ("B", 15.0), ("B", 1.0)):
+            with self.subTest(vehicle_id=vehicle_id, station_m=partial_station_m):
+                self.place_on_road(simulation, vehicle_id, partial_station_m, 0.0)
+                self.assertFalse(simulation.in_destination(vehicle_id))
+                self.assertEqual(simulation.service_cargo(vehicle_id), TransportAction.OUTSIDE_STATION)
+
+    def test_transport_finished_trucks_can_service_cargo_only_once_and_reset(self):
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        for vehicle_id, station_m in (("A", 128.0), ("B", 6.0)):
+            self.place_on_road(simulation, vehicle_id, station_m, 0.0)
+            simulation._vehicles[vehicle_id] = replace(simulation.vehicle(vehicle_id), finished=True)
+            self.assertTrue(simulation.in_destination(vehicle_id))
+
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.PARKING_BRAKE_REQUIRED)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.UNLOADED)
+        self.assertFalse(simulation.vehicle("A").loaded)
+        self.assertTrue(simulation.vehicle("A").cargo_serviced)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.ALREADY_SERVICED)
+        self.assertFalse(simulation.transport_complete)
+
+        self.assertEqual(simulation.service_cargo("B"), TransportAction.LOADED)
+        self.assertTrue(simulation.vehicle("B").loaded)
+        self.assertTrue(simulation.vehicle("B").cargo_serviced)
+        self.assertTrue(simulation.transport_complete)
+        simulation.reset()
+        self.assertFalse(simulation.transport_complete)
+        self.assertTrue(simulation.vehicle("A").loaded)
+        self.assertFalse(simulation.vehicle("B").loaded)
+        for vehicle_id in ("A", "B"):
+            self.assertTrue(simulation.vehicle(vehicle_id).parking_brake)
+            self.assertFalse(simulation.vehicle(vehicle_id).cargo_serviced)
+
+    def test_transport_actions_are_unavailable_after_collision_or_outside_the_mode(self):
+        legacy = MountainTrafficSimulation()
+        self.assertFalse(legacy.transport_complete)
+        self.assertFalse(legacy.vehicle("A").parking_brake)
+        self.assertEqual(legacy.toggle_parking_brake("A"), TransportAction.INACTIVE)
+        self.assertEqual(legacy.service_cargo("A"), TransportAction.INACTIVE)
+
+        simulation = MountainTrafficSimulation(transport_demo=True)
+        self.place_on_road(simulation, "A", 127.0, 0.0)
+        simulation._vehicles["A"] = replace(simulation.vehicle("A"), collision="rock_wall")
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.COLLISION)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.COLLISION)
+        self.assertFalse(simulation.transport_complete)

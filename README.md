@@ -73,6 +73,8 @@
 
 加 `--dual` 可在同一条路上体验两辆大货车。默认玩家开 A 车、AI 开 B 车，指定 `--ai A` 可改为玩家开 B 车。`Tab` 切换观察车辆，`--bay-practice` 从会车湾附近开始练习。加 `--two-windows` 可打开分别绑定 A、B 车的两个本机驾驶窗口，切换窗口焦点开展一次固定湾会车。 [双车入口与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型) · [同机双窗口会车验收](docs/final-mountain-transport-scenario.md#同机双窗口会车验收)
 
+加 `--transport-demo` 可从两端站点开始本机双车运输，完成固定湾会车、A 车到山顶卸货及 B 车到山脚装货。先完成本机运输流程，再做物理双机联调。 [短路线本机运输演示](docs/final-mountain-transport-scenario.md#短路线本机运输演示)
+
 默认使用 D 挡，油门上限为 0%。按 `Shift` 不满 0.5 秒即松开可升一档，先升到 20% 再按 `W` 前进或停稳后按 `S` 倒车。按住 `Shift` 0.5 秒降一档，之后每 0.3 秒再降一档，直到松手或降到 0%。长按后松手保持当前上限。所有视角均显示当前上限。用 `空格` 制动。用 `↑+←` / `↑+→` 转向，松开左右键后继续按住 `↑` 可保持舵角，松开 `↑` 后缓慢回中。`X` 立即回中。 [精细操控与可选挡位](docs/final-mountain-transport-scenario.md#本机驾驶室与虚拟方向盘)
 
 ### 开发清单（交付归档）

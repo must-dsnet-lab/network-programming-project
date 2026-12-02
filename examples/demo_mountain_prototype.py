@@ -5,7 +5,7 @@ import sys
 from math import atan2, cos, hypot, pi, sin
 
 from rover.core.driving import DriveInput
-from rover.core.mountain_road import prototype_road
+from rover.core.mountain_road import MountainRoad, prototype_road
 from rover.core.mountain_simulation import (
     LARGE_TURN_RADIUS_M,
     MAX_STEP_S,
@@ -95,6 +95,14 @@ def _show_dual_check(simulation: MountainTrafficSimulation) -> int:
     return 0 if passed else 1
 
 
+def _follow_lane(road: MountainRoad, truck: TruckState, direction: int, speed_mps: float) -> DriveInput:
+    target = road.at(truck.s_m + direction * 6.0)
+    steer = _steer_toward(truck, *target.offset_xy(PLAYER_LATERAL_M * direction))
+    throttle = float(truck.speed_mps < speed_mps)
+    brake = max(0.0, min(1.0, (truck.speed_mps - speed_mps - 0.05) * 3.0))
+    return DriveInput(throttle, brake, steer)
+
+
 def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
     """Replay the fixed-bay exercise with the same simulation as the windows."""
     road = simulation.road
@@ -110,6 +118,15 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
     park_station_m = road.bay_end_m - 7.0
     entry_m = road.bay_start_m - 3.0
     parked_lateral_m = -2.80
+    if simulation.transport_demo:
+        for truck_id in ("A", "B"):
+            simulation.toggle_parking_brake(truck_id)
+        for _ in range(round(80.0 / MAX_STEP_S)):
+            a = simulation.vehicle("A")
+            if a.collision or a.truck.s_m >= road.bay_start_m - 7.0:
+                break
+            advance(_follow_lane(road, a.truck, 1, 2.2))
+
     for _ in range(round(12.0 / MAX_STEP_S)):
         advance()
     waiting = simulation.vehicle("B").truck
@@ -128,7 +145,7 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
         brake = max(0.0, min(1.0, (a.truck.speed_mps - 1.40) * 3.0))
         advance(DriveInput(throttle, brake, steering))
 
-    for _ in range(round(40.0 / MAX_STEP_S)):
+    for _ in range(round(60.0 / MAX_STEP_S)):
         a, b = simulation.vehicle("A"), simulation.vehicle("B")
         if a.collision or b.collision:
             break
@@ -186,6 +203,35 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
     return 0 if passed else 1
 
 
+def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
+    if _show_bay_check(simulation):
+        print("Transport practice: failed at the passing bay")
+        return 1
+
+    hold = DriveInput(0, 1, 0)
+    for _ in range(round(100.0 / MAX_STEP_S)):
+        a, b = simulation.vehicle("A"), simulation.vehicle("B")
+        if a.collision or b.collision:
+            break
+        a_at_station = simulation.in_destination("A")
+        b_at_station = simulation.in_destination("B")
+        if a_at_station and b_at_station and a.truck.speed_mps == b.truck.speed_mps == 0.0:
+            break
+        a_controls = hold if a_at_station else _follow_lane(simulation.road, a.truck, 1, 2.2)
+        b_controls = hold if b_at_station else _follow_lane(simulation.road, b.truck, -1, 2.2)
+        simulation.step(a_controls, b_controls, MAX_STEP_S)
+
+    for truck_id in ("A", "B"):
+        parked = simulation.toggle_parking_brake(truck_id)
+        cargo = simulation.service_cargo(truck_id)
+        station_m = simulation.vehicle(truck_id).truck.s_m
+        print(f"Truck {truck_id} {cargo} at s={station_m:.2f} m (parking: {parked})")
+
+    complete = simulation.transport_complete
+    print(f"Transport practice: {'passed' if complete else 'failed'}")
+    return 0 if complete else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local short mountain-road driving prototype.")
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
@@ -204,11 +250,18 @@ def main() -> int:
         "--two-windows", action="store_true",
         help="open one driving window per truck in the same local passing-bay practice",
     )
+    parser.add_argument(
+        "--transport-demo", action="store_true",
+        help="run the local two-truck trip between the warehouse and the worksite",
+    )
     args = parser.parse_args()
+    if args.transport_demo and (args.bay_practice or args.two_windows):
+        parser.error("--transport-demo already opens two windows and starts at the stations")
+    two_windows = args.two_windows or args.transport_demo
     bay_practice = args.bay_practice or args.two_windows
-    dual = args.dual or bay_practice
-    if args.two_windows and args.ai is not None:
-        parser.error("--two-windows requires both trucks to be in manual mode")
+    dual = args.dual or bay_practice or args.transport_demo
+    if two_windows and args.ai is not None:
+        parser.error("two-window modes require both trucks to be in manual mode")
     if args.bay_practice and args.ai == "A":
         parser.error("--bay-practice assigns B to AI")
     if args.ai and not dual:
@@ -219,10 +272,14 @@ def main() -> int:
     road = prototype_road(narrow=args.narrow)
     if dual:
         ai_truck = args.ai
-        if not args.two_windows and (bay_practice or (ai_truck is None and not args.check)):
+        if not two_windows and (bay_practice or (ai_truck is None and not args.check)):
             ai_truck = "B"
-        simulation = MountainTrafficSimulation(road, ai_truck=ai_truck, bay_practice=bay_practice)
+        simulation = MountainTrafficSimulation(
+            road, ai_truck=ai_truck, bay_practice=bay_practice, transport_demo=args.transport_demo,
+        )
         if args.check:
+            if args.transport_demo:
+                return _show_transport_check(simulation)
             return _show_bay_check(simulation) if bay_practice else _show_dual_check(simulation)
     else:
         simulation = MountainSimulation(road, small_truck=not args.solo, loaded=not args.empty)
@@ -232,7 +289,7 @@ def main() -> int:
     from PySide6.QtWidgets import QApplication
 
     app = QApplication(sys.argv[:1])
-    if args.two_windows:
+    if two_windows:
         from rover.desktop.mountain_view import show_two_truck_windows
 
         window = show_two_truck_windows(simulation)

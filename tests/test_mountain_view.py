@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainSimulation
-from rover.core.mountain_traffic import MountainTrafficSimulation
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
 from rover.desktop.mountain_cab import wheel_bounds
 from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
 from tests.qt_fixture import dispose_widget
@@ -27,6 +27,86 @@ def start_wheel_drag(window, dx):
     QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=center)
     QTest.mouseMove(window, end)
     return end
+
+
+class TestMountainTransportView(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.simulation = MountainTrafficSimulation(transport_demo=True)
+        self.session = show_two_truck_windows(self.simulation, animate=False)
+        self.a, self.b = self.session.windows
+        for window in self.session.windows:
+            self.addCleanup(dispose_widget, window)
+        self.app.processEvents()
+
+    def advance(self, frames=1):
+        for _ in range(frames):
+            self.session.advance_frame()
+
+    def labels(self, window):
+        window.resize(760, 480)
+        with patch.object(window, "_text", wraps=window._text) as draw_text:
+            window.grab()
+        return [call.args[3] for call in draw_text.call_args_list]
+
+    def test_releasing_parking_brake_needs_fresh_propulsion_input(self):
+        parked = self.simulation.vehicle("A").truck
+        raise_throttle_limit(self.a)
+        QTest.keyPress(self.a, Qt.Key.Key_W)
+        self.advance(30)
+        self.assertEqual(self.simulation.vehicle("A").truck, parked)
+        QTest.keyClick(self.a, Qt.Key.Key_P)
+        self.assertFalse(self.simulation.vehicle("A").parking_brake)
+        self.advance(30)
+        self.assertEqual(self.simulation.vehicle("A").truck, parked)
+        QTest.keyRelease(self.a, Qt.Key.Key_W)
+        QTest.keyPress(self.a, Qt.Key.Key_W)
+        self.advance(45)
+        QTest.keyRelease(self.a, Qt.Key.Key_W)
+        self.assertGreater(self.simulation.vehicle("A").truck.s_m, parked.s_m)
+
+    def test_parking_and_service_keys_follow_local_truck_when_observing_peer(self):
+        QTest.keyClick(self.b, Qt.Key.Key_Tab)
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        self.assertTrue(self.simulation.vehicle("A").parking_brake)
+        self.assertFalse(self.simulation.vehicle("B").parking_brake)
+        QTest.keyClick(self.b, Qt.Key.Key_L)
+        self.assertFalse(self.simulation.vehicle("B").cargo_serviced)
+        self.assertIn("请驶入目的站", self.labels(self.b))
+
+        start, end = self.simulation.destination_zone("B")
+        point = self.simulation.road.at((start + end) / 2)
+        vehicle = self.simulation.vehicle("B")
+        x_m, y_m = point.offset_xy(vehicle.truck.lateral_m)
+        self.simulation._vehicles["B"] = replace(vehicle, truck=replace(
+            vehicle.truck, x_m=x_m, y_m=y_m, z_m=point.z_m, s_m=point.s_m,
+            heading_rad=point.heading_rad + tau / 2,
+        ))
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        QTest.keyClick(self.b, Qt.Key.Key_L)
+        self.assertTrue(self.simulation.vehicle("B").cargo_serviced)
+        self.assertFalse(self.simulation.vehicle("A").cargo_serviced)
+        self.assertIn("山脚仓库 · 已装货", self.labels(self.a))
+
+    def test_hud_shows_both_destinations_and_local_action_keys(self):
+        labels = self.labels(self.a)
+        self.assertIn("山顶工点 · 待卸货", labels)
+        self.assertIn("山脚仓库 · 待装货", labels)
+        self.assertTrue(any("P 驻车" in label and "L 装卸" in label for label in labels))
+
+    def test_transport_hud_preserves_bay_pass_advice_while_a_is_parked(self):
+        self.assertIn("保持驻车，等 A 车让行", self.labels(self.b))
+        self.simulation.passing_phase = BayPassingPhase.READY_TO_PASS
+        a_labels, b_labels = self.labels(self.a), self.labels(self.b)
+        self.assertIn("会车 1 · 可以通过", a_labels)
+        self.assertIn("保持停稳，等 B 车通过", a_labels)
+        self.assertNotIn("按 P 解除驻车", a_labels)
+        self.assertIn("按 P 解除驻车后通行", b_labels)
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        self.assertIn("沿主路低速通过", self.labels(self.b))
 
 
 class TestTwinMountainWindows(unittest.TestCase):

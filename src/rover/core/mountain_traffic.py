@@ -17,6 +17,7 @@ from rover.core.mountain_simulation import (
     _at_road_point,
     _drive_truck,
     _footprint,
+    _reverse_footprint_within_ends,
     _road_contact,
     _vehicle_clearance,
 )
@@ -32,6 +33,7 @@ AI_PASS_SPEED_MPS = 1.15
 AI_PASS_CLEARANCE_M = 0.50
 AI_PASS_SAMPLE_M = 0.50
 AI_PASS_INTERSAMPLE_MARGIN_M = 0.30
+DESTINATION_ZONE_M = 16.0
 
 
 class BayPassingPhase(StrEnum):
@@ -43,12 +45,27 @@ class BayPassingPhase(StrEnum):
     ABORTED = "aborted"
 
 
+class TransportAction(StrEnum):
+    PARKED = "parked"
+    RELEASED = "released"
+    MOVING = "moving"
+    COLLISION = "collision"
+    OUTSIDE_STATION = "outside_station"
+    PARKING_BRAKE_REQUIRED = "parking_brake_required"
+    ALREADY_SERVICED = "already_serviced"
+    LOADED = "loaded"
+    UNLOADED = "unloaded"
+    INACTIVE = "inactive"
+
+
 @dataclass(frozen=True)
 class TrafficVehicle:
     truck: TruckState
     loaded: bool
     collision: str | None = None
     finished: bool = False
+    parking_brake: bool = False
+    cargo_serviced: bool = False
 
     @property
     def stopped_by_scene(self) -> bool:
@@ -59,25 +76,28 @@ class MountainTrafficSimulation:
     """Use one pre-step snapshot to advance A uphill and B downhill."""
 
     def __init__(
-        self, road: MountainRoad | None = None, *, ai_truck: TruckId | None = None, bay_practice: bool = False,
+        self, road: MountainRoad | None = None, *,
+        ai_truck: TruckId | None = None, bay_practice: bool = False, transport_demo: bool = False,
     ) -> None:
         if ai_truck not in (None, "A", "B"):
             raise ValueError("ai_truck must be A, B, or None")
         self.road = prototype_road() if road is None else road
         self.ai_truck = ai_truck
         self.bay_practice = bay_practice
+        self.transport_demo = transport_demo
         self.reset()
 
     def reset(self) -> None:
         start_m = min(PLAYER_START_M, self.road.length_m / 4)
         a_station_m, b_station_m = start_m, self.road.length_m - start_m
-        if self.bay_practice:
+        if self.bay_practice and not self.transport_demo:
             a_station_m = max(a_station_m, self.road.bay_start_m - 7.0)
             b_station_m = min(b_station_m, self.road.bay_end_m + 20.0)
         self._vehicles = {
             "A": TrafficVehicle(
                 _at_road_point(self.road.at(a_station_m), PLAYER_LATERAL_M, LARGE_TRUCK),
                 loaded=True,
+                parking_brake=self.transport_demo,
             ),
             "B": TrafficVehicle(
                 _at_road_point(
@@ -85,18 +105,80 @@ class MountainTrafficSimulation:
                     LARGE_TRUCK, reverse=True,
                 ),
                 loaded=False,
+                parking_brake=self.transport_demo,
             ),
         }
         self.elapsed_s = 0.0
         self.closest_clearance_m: float | None = None
         self.passing_phase: BayPassingPhase | None = (
-            BayPassingPhase.WAITING if self.bay_practice else None
+            BayPassingPhase.WAITING if self.bay_practice or self.transport_demo else None
         )
         self._checked_parked_truck: TruckState | None = None
         self._parked_min_station_m: float | None = None
 
     def vehicle(self, vehicle_id: TruckId) -> TrafficVehicle:
         return self._vehicles[vehicle_id]
+
+    @property
+    def transport_complete(self) -> bool:
+        return (
+            self.transport_demo
+            and self.vehicle("A").cargo_serviced
+            and self.vehicle("B").cargo_serviced
+        )
+
+    def destination_zone(self, vehicle_id: TruckId) -> tuple[float, float]:
+        zone_length_m = min(DESTINATION_ZONE_M, self.road.length_m / 2)
+        if vehicle_id == "A":
+            return self.road.length_m - zone_length_m, self.road.length_m
+        return 0.0, zone_length_m
+
+    def in_destination(self, vehicle_id: TruckId) -> bool:
+        truck = self.vehicle(vehicle_id).truck
+        start_m, end_m = self.destination_zone(vehicle_id)
+        if not start_m <= truck.s_m <= end_m:
+            return False
+        # Projected stations clamp at the road ends. Also test the physical
+        # footprint against the apron end planes.
+        return _reverse_footprint_within_ends(self.road, truck) and all(
+            start_m <= corner.point.s_m <= end_m
+            and abs(corner.lateral_m) <= corner.point.width_m / 2
+            for corner in self._project_corners(truck)
+        )
+
+    def _transport_action_blocked(self, vehicle: TrafficVehicle) -> TransportAction | None:
+        if not self.transport_demo:
+            return TransportAction.INACTIVE
+        if vehicle.collision is not None:
+            return TransportAction.COLLISION
+        if vehicle.truck.speed_mps != 0.0:
+            return TransportAction.MOVING
+        return None
+
+    def toggle_parking_brake(self, vehicle_id: TruckId) -> TransportAction:
+        vehicle = self.vehicle(vehicle_id)
+        blocked = self._transport_action_blocked(vehicle)
+        if blocked is not None:
+            return blocked
+        engaged = not vehicle.parking_brake
+        self._vehicles[vehicle_id] = replace(vehicle, parking_brake=engaged)
+        return TransportAction.PARKED if engaged else TransportAction.RELEASED
+
+    def service_cargo(self, vehicle_id: TruckId) -> TransportAction:
+        vehicle = self.vehicle(vehicle_id)
+        blocked = self._transport_action_blocked(vehicle)
+        if blocked is not None:
+            return blocked
+        if vehicle.cargo_serviced:
+            return TransportAction.ALREADY_SERVICED
+        if not self.in_destination(vehicle_id):
+            return TransportAction.OUTSIDE_STATION
+        if not vehicle.parking_brake:
+            return TransportAction.PARKING_BRAKE_REQUIRED
+
+        loaded = vehicle_id == "B"
+        self._vehicles[vehicle_id] = replace(vehicle, loaded=loaded, cargo_serviced=True)
+        return TransportAction.LOADED if loaded else TransportAction.UNLOADED
 
     def halt(self, vehicle_id: TruckId) -> None:
         """Stop this truck at its current pose without removing its footprint."""
@@ -225,7 +307,7 @@ class MountainTrafficSimulation:
     def _move_vehicle(
         self, vehicle: TrafficVehicle, controls: DriveInput, dt_s: float, *, uphill: bool,
     ) -> TrafficVehicle:
-        if vehicle.stopped_by_scene:
+        if vehicle.stopped_by_scene or vehicle.parking_brake:
             return vehicle
         truck = _drive_truck(self.road, vehicle.truck, controls, dt_s, loaded=vehicle.loaded)
         if truck == vehicle.truck:
@@ -244,7 +326,10 @@ class MountainTrafficSimulation:
         if self.ai_truck == "A" and not a.stopped_by_scene:
             a_controls = self._ai_controls(a.truck, b.truck, uphill=True)
         elif self.ai_truck == "B" and not b.stopped_by_scene:
-            driving_a = not a.stopped_by_scene and a_controls.throttle > 0.0 and a_controls.brake == 0.0
+            driving_a = (
+                not (a.stopped_by_scene or a.parking_brake)
+                and a_controls.throttle > 0.0 and a_controls.brake == 0.0
+            )
             b_controls = self._ai_controls(b.truck, a.truck, uphill=False, other_moving=driving_a)
 
         next_a = self._move_vehicle(a, a_controls, dt_s, uphill=True)

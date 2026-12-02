@@ -58,6 +58,31 @@ class TestMountainDemo(unittest.TestCase):
         self.assertTrue(simulation.bay_practice)
         self.assertIsNone(simulation.ai_truck)
 
+    def test_transport_demo_launches_both_local_seats_from_the_stations(self):
+        with (
+            patch("sys.argv", ["demo_mountain_prototype", "--transport-demo"]),
+            patch("PySide6.QtWidgets.QApplication") as application,
+            patch("rover.desktop.mountain_view.show_two_truck_windows") as show_pair,
+            redirect_stderr(StringIO()),
+        ):
+            application.return_value.exec.return_value = 0
+            self.assertEqual(main(), 0)
+        simulation = show_pair.call_args.args[0]
+        self.assertIsNone(simulation.ai_truck)
+        self.assertTrue(simulation.transport_demo)
+        self.assertEqual(simulation.vehicle("A").truck.s_m, 7.0)
+        self.assertEqual(simulation.vehicle("B").truck.s_m, 127.0)
+
+    def test_transport_check_runs_passing_and_both_station_operations(self):
+        output = StringIO()
+        argv = ["demo_mountain_prototype", "--transport-demo", "--check"]
+        with patch("sys.argv", argv), redirect_stdout(output), redirect_stderr(StringIO()):
+            self.assertEqual(main(), 0)
+        self.assertIn("Passing phases: waiting -> ready_to_pass -> passing -> ready_to_merge -> complete", output.getvalue())
+        self.assertIn("Truck A unloaded", output.getvalue())
+        self.assertIn("Truck B loaded", output.getvalue())
+        self.assertIn("Transport practice: passed", output.getvalue())
+
     def test_ai_requires_dual_mode(self):
         error = StringIO()
         argv = ["demo_mountain_prototype", "--check", "--ai", "B"]
