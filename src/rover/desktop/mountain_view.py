@@ -292,8 +292,14 @@ class MountainWindow(QWidget):
         sim = self.simulation
         dt_s = _FRAME_MS / 1000
         if isinstance(sim, MountainTrafficSimulation):
-            a = self._driver_input(sim.vehicle("A").truck, _WASD) if sim.ai_truck != "A" else DriveInput(0, 0, 0)
-            b = self._driver_input(sim.vehicle("B").truck, _ARROWS) if sim.ai_truck != "B" else DriveInput(0, 0, 0)
+            idle = DriveInput(0, 0, 0)
+            if sim.ai_truck == "A":
+                a, b = idle, self._driver_input(sim.vehicle("B").truck, _SINGLE_TRUCK_KEYS)
+            elif sim.ai_truck == "B":
+                a, b = self._driver_input(sim.vehicle("A").truck, _SINGLE_TRUCK_KEYS), idle
+            else:
+                a = self._driver_input(sim.vehicle("A").truck, _WASD)
+                b = self._driver_input(sim.vehicle("B").truck, _ARROWS)
             sim.step(a, b, dt_s)
         else:
             sim.step(self._driver_input(sim.truck, _SINGLE_TRUCK_KEYS), dt_s)
@@ -499,8 +505,12 @@ class MountainWindow(QWidget):
                 status = _COLLISIONS.get(vehicle.collision, "车辆发生碰撞")
             elif vehicle.finished:
                 status = "抵达终点"
+            elif truck.speed_mps > 0:
+                status = "行驶中"
+            elif driver == "玩家":
+                status = "按住 W 起步" if truck_id == "A" else "按住 ↑ 起步"
             else:
-                status = "行驶中" if truck.speed_mps > 0 else "停车"
+                status = "停车"
             self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision else muted)
             self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
 
@@ -516,14 +526,19 @@ class MountainWindow(QWidget):
                   if self._overhead else "左键拖动环视")
         self._text(painter, left + 16, 125, detail, 11, muted)
 
-        controls = (
-            ("A  WASD", _TRAFFIC_COLORS["A"]), ("B  方向键", _TRAFFIC_COLORS["B"]),
-            ("Tab  切换跟车", amber), ("V  全局俯视", amber), ("C  回正", amber), ("R  重开", amber),
-        )
-        self._panel(painter, QRectF(22, height - 63, width - 44, 41))
-        for index, (label, color) in enumerate(controls):
-            x = 39 + index * (width - 75) / len(controls)
-            self._text(painter, x, height - 37, label, 13, color, bold=True)
+        self._panel(painter, QRectF(22, height - 80, width - 44, 58))
+        if sim.ai_truck is None:
+            self._text(painter, 39, height - 58, "A   W 油门   S 刹车   A/D 转向", 13, _TRAFFIC_COLORS["A"], bold=True)
+            self._text(painter, width / 2, height - 58, "B   ↑ 油门   ↓ 刹车   ←/→ 转向", 13, _TRAFFIC_COLORS["B"], bold=True)
+        else:
+            player = "B" if sim.ai_truck == "A" else "A"
+            keys = f"{player}   W/↑ 油门   S/↓ 刹车   A/D 或 ←/→ 转向"
+            self._text(painter, 39, height - 58, keys, 13, _TRAFFIC_COLORS[player], bold=True)
+
+        view_controls = ("Tab  切换跟车", "V  切换俯视", "C  回正", "R  重开")
+        for index, label in enumerate(view_controls):
+            x = 39 + index * (width - 75) / len(view_controls)
+            self._text(painter, x, height - 35, label, 12, amber)
 
     def _draw_hud(self, painter: QPainter, sim: MountainSimulation) -> None:
         width, height = self.width(), self.height()

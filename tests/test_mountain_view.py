@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import replace
-from math import hypot
+from math import hypot, remainder, tau
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QKeyEvent
@@ -193,20 +193,40 @@ class TestMountainTrafficView(unittest.TestCase):
         self.assertLess(self.simulation.vehicle("B").truck.s_m, b.s_m)
         self.assertLessEqual(self.simulation.vehicle("A").truck.speed_mps, a_after.speed_mps)
 
-    def test_manual_pedals_for_ai_change_neither_truck(self):
-        for ai_truck, key in (("A", Qt.Key.Key_W), ("B", Qt.Key.Key_Up)):
-            with self.subTest(ai_truck=ai_truck):
-                sim = MountainTrafficSimulation(ai_truck=ai_truck)
-                window = MountainWindow(sim, animate=False)
-                self.addCleanup(dispose_widget, window)
-                self._drive(window, key)
-                baseline = MountainTrafficSimulation(ai_truck=ai_truck)
-                idle = DriveInput(0, 0, 0)
-                for _ in range(40):
-                    baseline.step(idle, idle, 0.016)
-                self.assertAlmostEqual(sim.elapsed_s, baseline.elapsed_s)
-                for truck in ("A", "B"):
-                    self.assertEqual(sim.vehicle(truck), baseline.vehicle(truck))
+    def test_solo_player_can_use_wasd_or_arrows_without_controlling_the_ai(self):
+        for ai_truck, player in (("A", "B"), ("B", "A")):
+            for key in (Qt.Key.Key_W, Qt.Key.Key_Up):
+                with self.subTest(ai_truck=ai_truck, throttle=key):
+                    sim = MountainTrafficSimulation(ai_truck=ai_truck)
+                    window = MountainWindow(sim, animate=False)
+                    self.addCleanup(dispose_widget, window)
+                    start = sim.vehicle(player).truck
+                    self._drive(window, key)
+                    self.assertGreater(sim.vehicle(player).truck.speed_mps, 0)
+                    self.assertNotEqual(sim.vehicle(player).truck.s_m, start.s_m)
+
+                    baseline = MountainTrafficSimulation(ai_truck=ai_truck)
+                    idle = DriveInput(0, 0, 0)
+                    for _ in range(40):
+                        baseline.step(idle, idle, 0.016)
+                    self.assertEqual(sim.vehicle(ai_truck), baseline.vehicle(ai_truck))
+
+    def test_ai_a_leaves_b_arrow_steering_and_braking_available(self):
+        sim = MountainTrafficSimulation(ai_truck="A")
+        window = MountainWindow(sim, animate=False)
+        self.addCleanup(dispose_widget, window)
+        parked = sim.vehicle("B").truck
+        self._drive(window, Qt.Key.Key_Left)
+        self.assertEqual(sim.vehicle("B").truck, parked)
+
+        QTest.keyPress(window, Qt.Key.Key_Left)
+        self._drive(window, Qt.Key.Key_Up)
+        QTest.keyRelease(window, Qt.Key.Key_Left)
+        driving = sim.vehicle("B").truck
+        self.assertLess(driving.s_m, parked.s_m)
+        self.assertGreater(remainder(driving.heading_rad - parked.heading_rad, tau), 0)
+        self._drive(window, Qt.Key.Key_Down)
+        self.assertEqual(sim.vehicle("B").truck.speed_mps, 0)
 
     def test_tab_enters_chase_and_switches_the_followed_truck(self):
         self.window.show()
