@@ -131,3 +131,44 @@ class TestMountainRoad(unittest.TestCase):
             )),
             0.08,
         )
+
+    def test_turnaround_aprons_extend_both_ends_without_changing_the_hill(self):
+        road = prototype_road(narrow=True, turnaround_aprons=True)
+        extension = road.apron_extension_m
+        self.assertEqual((self.road.apron_extension_m, self.road.apron_taper_m), (0.0, 0.0))
+        self.assertEqual((extension, road.apron_taper_m), (68.0, 14.0))
+        self.assertEqual(road.length_m, self.road.length_m + 2 * extension)
+        self.assertEqual(road.bay_start_m, self.road.bay_start_m + extension)
+        self.assertEqual(road.bay_end_m, self.road.bay_end_m + extension)
+        for point in self.road.samples:
+            shifted = road.at(point.s_m + extension)
+            self.assertEqual((shifted.x_m, shifted.y_m, shifted.z_m), (point.x_m, point.y_m, point.z_m))
+            self.assertEqual(shifted.heading_rad, point.heading_rad)
+            self.assertEqual(road.bounds(shifted.s_m), self.road.bounds(point.s_m))
+        for previous, current in zip(road.samples, road.samples[1:]):
+            self.assertEqual(current.s_m - previous.s_m, 1.0)
+
+    def test_turnaround_pads_are_flat_and_taper_to_the_hill_at_both_ends(self):
+        road = prototype_road(turnaround_aprons=True)
+        for join_m, direction in ((road.apron_extension_m, -1),
+                                  (road.length_m - road.apron_extension_m, 1)):
+            with self.subTest(direction=direction):
+                join = road.at(join_m)
+                widths = [road.at(join_m + direction * depth).width_m
+                          for depth in range(1 + int(road.apron_extension_m))]
+                self.assertEqual(widths, sorted(widths))
+                self.assertEqual(widths[0], 4.90)
+                self.assertGreater(widths[7], widths[0])
+                self.assertLess(widths[7], widths[14])
+                self.assertEqual(widths[14:], [36.0] * 55)
+                for depth in (1.0, 14.0, 34.5, 68.0):
+                    point = road.at(join_m + direction * depth)
+                    self.assertEqual(point.z_m, join.z_m)
+                    self.assertEqual(point.heading_rad, join.heading_rad)
+                    self.assertAlmostEqual(point.x_m, join.x_m + direction * depth * math.cos(join.heading_rad))
+                    self.assertAlmostEqual(point.y_m, join.y_m + direction * depth * math.sin(join.heading_rad))
+                pad = road.at(join_m + direction * 34.5)
+                self.assertEqual(road.bounds(pad.s_m), (-18.0, 18.0))
+                projection = road.project(*pad.offset_xy(direction * 17.5))
+                self.assertAlmostEqual(projection.point.s_m, pad.s_m)
+                self.assertAlmostEqual(projection.lateral_m, direction * 17.5)

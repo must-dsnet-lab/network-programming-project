@@ -13,7 +13,7 @@ from rover.core.mountain_simulation import (
     MountainSimulation,
     TruckState,
 )
-from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation, TransportAction, TruckId
 
 
 def _steer_toward(truck: TruckState, x_m: float, y_m: float) -> float:
@@ -156,11 +156,14 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
             break
         downhill_controls = hold
         if simulation.ai_truck is None and phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
-            target = road.at(downhill.truck.s_m - 4.0)
-            steer = _steer_toward(downhill.truck, *target.offset_xy(-PLAYER_LATERAL_M))
-            throttle = float(downhill.truck.speed_mps < 1.15)
-            brake = max(0.0, min(1.0, (downhill.truck.speed_mps - 1.20) * 3.0))
-            downhill_controls = DriveInput(throttle, brake, steer)
+            if road.apron_extension_m and downhill.truck.s_m > road.bay_end_m + 15.0:
+                downhill_controls = _follow_lane(road, downhill.truck, -1, 2.35)
+            else:
+                target = road.at(downhill.truck.s_m - 4.0)
+                steer = _steer_toward(downhill.truck, *target.offset_xy(-PLAYER_LATERAL_M))
+                throttle = float(downhill.truck.speed_mps < 1.15)
+                brake = max(0.0, min(1.0, (downhill.truck.speed_mps - 1.20) * 3.0))
+                downhill_controls = DriveInput(throttle, brake, steer)
         advance(downhill_controls=downhill_controls)
 
     parked = simulation.vehicle(uphill_id).truck
@@ -241,18 +244,87 @@ def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
     return _show_return_check(simulation) if simulation.round_trip else 0
 
 
+def _apron_turn_path(simulation: MountainTrafficSimulation, truck_id: TruckId) -> list[tuple[float, float]]:
+    """A shallow lane change, a semicircle, and a straightened exit at either apron."""
+    truck = simulation.vehicle(truck_id).truck
+    lower, upper = simulation.destination_zone(truck_id)
+    direction, entrance = (1, lower) if truck_id == "A" else (-1, upper)
+    starting_depth = direction * (truck.s_m - entrance)
+    starting_lateral = direction * truck.lateral_m
+    radius_m = LARGE_TURN_RADIUS_M + 1.0
+    tangent_depth = 34.0
+    path = []
+
+    def add_point(depth_m: float, lateral_m: float) -> None:
+        point = simulation.road.at(entrance + direction * depth_m)
+        path.append(point.offset_xy(direction * lateral_m))
+
+    for index in range(1, 61):
+        fraction = index / 60
+        blend = (1.0 - cos(pi * fraction)) / 2
+        add_point(starting_depth + (tangent_depth - starting_depth) * fraction,
+                  starting_lateral + (-radius_m - starting_lateral) * blend)
+    for index in range(1, 81):
+        angle = pi * index / 80
+        add_point(tangent_depth + radius_m * sin(angle), -radius_m * cos(angle))
+    for index in range(1, 51):
+        fraction = index / 50
+        blend = (1.0 - cos(pi * fraction)) / 2
+        add_point(tangent_depth + (10.0 - tangent_depth) * fraction,
+                  radius_m + (-PLAYER_LATERAL_M - radius_m) * blend)
+    for index in range(1, 8):
+        add_point(10.0 - index * 0.5, -PLAYER_LATERAL_M)
+    return path
+
+
+def _drive_apron_turn(simulation: MountainTrafficSimulation, truck_id: TruckId) -> bool:
+    """Drive the same physics as the windows, then commission the return by parking."""
+    path = _apron_turn_path(simulation, truck_id)
+    hold = DriveInput(0, 1, 0)
+    if simulation.toggle_parking_brake(truck_id) is not TransportAction.RELEASED:
+        return False
+    index = 0
+    for _ in range(round(90.0 / MAX_STEP_S)):
+        vehicle = simulation.vehicle(truck_id)
+        truck = vehicle.truck
+        if vehicle.collision:
+            print(f"Truck {truck_id} touched {vehicle.collision} during its apron turn")
+            return False
+
+        while index < len(path) - 1 and hypot(path[index][0] - truck.x_m, path[index][1] - truck.y_m) < 3.2:
+            index += 1
+        target_x, target_y = path[index]
+        distance = hypot(target_x - truck.x_m, target_y - truck.y_m)
+        if index == len(path) - 1 and distance < 0.6:
+            controls = hold
+            if truck.speed_mps == 0.0:
+                parked = simulation.toggle_parking_brake(truck_id)
+                vehicle = simulation.vehicle(truck_id)
+                return parked is TransportAction.PARKED and vehicle.turned_for_return and vehicle.truck == truck
+        else:
+            limit = 1.2 if index == len(path) - 1 else 2.6
+            steering = _steer_toward(truck, target_x, target_y)
+            throttle = float(truck.speed_mps < limit)
+            brake = max(0.0, min(1.0, (truck.speed_mps - limit - 0.05) * 3.0))
+            controls = DriveInput(throttle, brake, steering)
+        if truck_id == "A":
+            simulation.step(controls, hold, MAX_STEP_S)
+        else:
+            simulation.step(hold, controls, MAX_STEP_S)
+    return False
+
+
 def _show_return_check(simulation: MountainTrafficSimulation) -> int:
     handoff = simulation.handoff("A")
     if simulation.driver("A") != "C":
         print(f"Round trip: handoff failed ({handoff})")
         return 1
     print("Handoff: A -> C (truck A parked)")
-    for truck_id in ("A", "B"):
-        outcome = simulation.prepare_return(truck_id)
-        if not simulation.vehicle(truck_id).turned_for_return:
-            print(f"Round trip: truck {truck_id} could not turn ({outcome})")
+    for truck_id, apron in (("A", "upper"), ("B", "lower")):
+        if not _drive_apron_turn(simulation, truck_id):
+            print(f"Round trip: truck {truck_id} failed the driving check on the {apron} apron")
             return 1
-        print(f"Truck {truck_id} turned at the station and remains parked")
+        print(f"Truck {truck_id} drove a U-turn on the {apron} apron and parked facing its return lane")
 
     if not simulation.returning or _show_bay_check(simulation):
         print("Round trip: failed at the second passing bay encounter")
@@ -314,7 +386,7 @@ def main() -> int:
     if dual and (args.solo or args.empty):
         parser.error("--solo and --empty apply only to the single-truck mode")
 
-    road = prototype_road(narrow=args.narrow)
+    road = prototype_road(narrow=args.narrow, turnaround_aprons=args.round_trip)
     if dual:
         ai_truck = args.ai
         if not two_windows and (bay_practice or (ai_truck is None and not args.check)):

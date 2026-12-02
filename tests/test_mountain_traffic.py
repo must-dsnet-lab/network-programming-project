@@ -3,8 +3,8 @@ import unittest
 from dataclasses import FrozenInstanceError, replace
 
 from rover.core.driving import DriveInput
-from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import _at_road_point
+from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
+from rover.core.mountain_simulation import MountainDriveInput, _at_road_point, _reverse_footprint_within_ends
 from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation, TransportAction
 
 
@@ -392,7 +392,7 @@ class TestMountainTraffic(unittest.TestCase):
         self.assertFalse(simulation.transport_complete)
 
     def test_local_handoff_requires_unloading_and_a_safe_parked_station(self):
-        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        simulation = MountainTrafficSimulation(prototype_road(), transport_demo=True, round_trip=True)
         self.assertEqual(simulation.handoff("B"), TransportAction.INACTIVE)
         self.assertEqual(simulation.handoff("A"), TransportAction.CARGO_REQUIRED)
         self.place_on_road(simulation, "A", 125.0, -0.95)
@@ -417,7 +417,7 @@ class TestMountainTraffic(unittest.TestCase):
         self.assertEqual((simulation.vehicle("A"), simulation.vehicle("B")), (parked_a, parked_b))
 
     def prepare_round_trip(self, *, b_faces_outbound=False):
-        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        simulation = MountainTrafficSimulation(prototype_road(), transport_demo=True, round_trip=True)
         self.place_on_road(simulation, "A", 125.0, -0.95)
         self.place_on_road(simulation, "B", 9.0, 0.95, reverse=not b_faces_outbound)
         self.assertEqual(simulation.service_cargo("A"), TransportAction.UNLOADED)
@@ -515,3 +515,58 @@ class TestMountainTraffic(unittest.TestCase):
         self.place_on_road(simulation, "A", 9.0, 0.95, reverse=True)
         self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
         self.assertFalse(simulation.round_trip_complete)
+
+    def test_wide_platform_parking_confirms_an_outbound_truck_without_moving_it(self):
+        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        s_m = simulation.road.length_m - 27.0
+        self.place_on_road(simulation, "A", s_m, -0.95)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.UNLOADED)
+        self.assertEqual(simulation.handoff("A"), TransportAction.HANDED_OFF)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+
+        self.place_on_road(simulation, "A", s_m, 3.0, reverse=True)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertFalse(simulation.vehicle("A").turned_for_return)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+
+        self.place_on_road(simulation, "A", s_m, 1.4, heading_offset_rad=0.08, reverse=True)
+        pose = simulation.vehicle("A").truck
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertTrue(simulation.vehicle("A").turned_for_return)
+        self.assertEqual(simulation.vehicle("A").truck, pose)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.WAITING_FOR_RETURN)
+
+    def test_end_of_wide_platform_stops_forward_motion_without_locking_out_reverse(self):
+        for vehicle_id, reverse_heading in (("A", False), ("B", True)):
+            with self.subTest(vehicle_id=vehicle_id):
+                simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+                direction = 1 if vehicle_id == "A" else -1
+                end_station = simulation.road.length_m if vehicle_id == "A" else 0.0
+                start = end_station - 4.85 * direction
+                self.place_on_road(simulation, vehicle_id, start, 0.0, reverse=reverse_heading)
+                self.assertEqual(simulation.toggle_parking_brake(vehicle_id), TransportAction.RELEASED)
+                approach = (DRIVE, BRAKE) if vehicle_id == "A" else (BRAKE, DRIVE)
+                simulation.step(*approach, 1.4)
+                vehicle = simulation.vehicle(vehicle_id)
+                self.assertTrue(_reverse_footprint_within_ends(simulation.road, vehicle.truck))
+                self.assertFalse(vehicle.stopped_by_scene)
+                self.assertEqual(vehicle.truck.speed_mps, 0.0)
+                retreat = MountainDriveInput(1.0, 0.0, 0.0, reverse=True)
+                controls = (retreat, BRAKE) if vehicle_id == "A" else (BRAKE, retreat)
+                simulation.step(*controls, 1.0)
+                self.assertGreater(direction * (vehicle.truck.s_m - simulation.vehicle(vehicle_id).truck.s_m), 0.0)
+
+    def test_unconfirmed_outbound_truck_can_prepare_at_the_apron_exit(self):
+        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        self.place_on_road(simulation, "B", 28.0, 0.95)
+        self.assertEqual(simulation.service_cargo("B"), TransportAction.LOADED)
+        self.assertEqual(simulation.toggle_parking_brake("B"), TransportAction.RELEASED)
+        exit_m = simulation.road.apron_extension_m
+        self.place_on_road(simulation, "B", exit_m - 4.85, -0.95, reverse=False)
+        simulation.step(BRAKE, DRIVE, 1.4)
+        truck = simulation.vehicle("B").truck
+        self.assertEqual(truck.speed_mps, 0.0)
+        self.assertLess(truck.s_m + truck.dimensions.length_m / 2, exit_m + 1e-6)
+        self.assertEqual(simulation.toggle_parking_brake("B"), TransportAction.PARKED)
+        self.assertTrue(simulation.vehicle("B").turned_for_return)
+        self.assertEqual(simulation.vehicle("B").truck, truck)

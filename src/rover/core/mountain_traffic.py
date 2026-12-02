@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan, atan2, ceil, cos, hypot, isfinite, sin
+from math import atan, atan2, ceil, cos, hypot, isfinite, radians, sin
 from typing import Literal
 
 from rover.core.driving import DriveInput
@@ -36,6 +36,9 @@ AI_PASS_CLEARANCE_M = 0.50
 AI_PASS_SAMPLE_M = 0.50
 AI_PASS_INTERSAMPLE_MARGIN_M = 0.30
 DESTINATION_ZONE_M = 16.0
+APRON_SPAWN_CLEARANCE_M = 10.0
+RETURN_LANE_TOLERANCE_M = 1.0
+RETURN_HEADING_MIN_COS = cos(radians(15.0))
 
 
 class BayPassingPhase(StrEnum):
@@ -101,7 +104,7 @@ class MountainTrafficSimulation:
             raise ValueError("ai_truck must be A, B, or None")
         if round_trip and (not transport_demo or ai_truck is not None):
             raise ValueError("round_trip requires a manual transport demo")
-        self.road = prototype_road() if road is None else road
+        self.road = prototype_road(turnaround_aprons=round_trip) if road is None else road
         self.ai_truck = ai_truck
         self.bay_practice = bay_practice
         self.transport_demo = transport_demo
@@ -110,6 +113,8 @@ class MountainTrafficSimulation:
 
     def reset(self) -> None:
         start_m = min(PLAYER_START_M, self.road.length_m / 4)
+        if self._has_turnaround_aprons:
+            start_m = self.road.apron_extension_m - self.road.apron_taper_m - APRON_SPAWN_CLEARANCE_M
         a_station_m, b_station_m = start_m, self.road.length_m - start_m
         if self.bay_practice and not self.transport_demo:
             a_station_m = max(a_station_m, self.road.bay_start_m - 7.0)
@@ -161,11 +166,26 @@ class MountainTrafficSimulation:
     def round_trip_complete(self) -> bool:
         return self._round_trip_complete
 
+    @property
+    def _has_turnaround_aprons(self) -> bool:
+        return self.round_trip and self.road.apron_extension_m > 0.0
+
     def destination_zone(self, vehicle_id: TruckId) -> tuple[float, float]:
-        zone_length_m = min(DESTINATION_ZONE_M, self.road.length_m / 2)
-        if self.is_uphill(vehicle_id):
-            return self.road.length_m - zone_length_m, self.road.length_m
-        return 0.0, zone_length_m
+        zone_length_m = (self.road.apron_extension_m - self.road.apron_taper_m
+                         if self._has_turnaround_aprons else min(DESTINATION_ZONE_M, self.road.length_m / 2))
+        return self._terminal_zone(self.is_uphill(vehicle_id), zone_length_m)
+
+    def _terminal_zone(self, uphill: bool, depth_m: float) -> tuple[float, float]:
+        if uphill:
+            return self.road.length_m - depth_m, self.road.length_m
+        return 0.0, depth_m
+
+    def _return_preparation_zone(self, vehicle_id: TruckId) -> tuple[float, float]:
+        # A manually turned truck may park and confirm at the station exit as
+        # well as in the wider cargo area.
+        if self._has_turnaround_aprons:
+            return self._terminal_zone(self.is_uphill(vehicle_id), self.road.apron_extension_m)
+        return self.destination_zone(vehicle_id)
 
     def _footprint_in_destination(
         self, truck: TruckState, corners: tuple[RoadProjection, ...], start_m: float, end_m: float,
@@ -180,7 +200,9 @@ class MountainTrafficSimulation:
 
     def in_destination(self, vehicle_id: TruckId) -> bool:
         truck = self.vehicle(vehicle_id).truck
-        start_m, end_m = self.destination_zone(vehicle_id)
+        return self._truck_in_zone(truck, *self.destination_zone(vehicle_id))
+
+    def _truck_in_zone(self, truck: TruckState, start_m: float, end_m: float) -> bool:
         if not start_m <= truck.s_m <= end_m:
             return False
         return self._footprint_in_destination(truck, self._project_corners(truck), start_m, end_m)
@@ -215,8 +237,11 @@ class MountainTrafficSimulation:
             return TransportAction.WAITING_FOR_RETURN
         engaged = not vehicle.parking_brake
         self._vehicles[vehicle_id] = replace(vehicle, parking_brake=engaged)
-        if engaged and vehicle_id == "A":
-            self._mark_round_trip_complete()
+        if engaged:
+            if self._has_turnaround_aprons and not self.returning and self._aligned_for_return(vehicle_id, vehicle.truck):
+                self.prepare_return(vehicle_id)
+            if vehicle_id == "A":
+                self._mark_round_trip_complete()
         return TransportAction.PARKED if engaged else TransportAction.RELEASED
 
     def service_cargo(self, vehicle_id: TruckId) -> TransportAction:
@@ -235,14 +260,14 @@ class MountainTrafficSimulation:
         self._vehicles[vehicle_id] = replace(vehicle, loaded=loaded, cargo_serviced=True)
         return TransportAction.LOADED if loaded else TransportAction.UNLOADED
 
-    def _return_action_blocked(self, vehicle_id: TruckId) -> TransportAction | None:
+    def _return_action_blocked(self, vehicle_id: TruckId, zone: tuple[float, float]) -> TransportAction | None:
         vehicle = self.vehicle(vehicle_id)
         blocked = self._transport_action_blocked(vehicle)
         if blocked is not None:
             return blocked
         if not vehicle.cargo_serviced:
             return TransportAction.CARGO_REQUIRED
-        if not self.in_destination(vehicle_id):
+        if not self._truck_in_zone(vehicle.truck, *zone):
             return TransportAction.OUTSIDE_STATION
         if not vehicle.parking_brake:
             return TransportAction.PARKING_BRAKE_REQUIRED
@@ -253,11 +278,23 @@ class MountainTrafficSimulation:
             return TransportAction.INACTIVE
         if self._handed_off_to_c:
             return TransportAction.ALREADY_HANDED_OFF
-        blocked = self._return_action_blocked(vehicle_id)
+        blocked = self._return_action_blocked(vehicle_id, self.destination_zone(vehicle_id))
         if blocked is not None:
             return blocked
         self._handed_off_to_c = True
         return TransportAction.HANDED_OFF
+
+    def _outbound_lane_m(self, vehicle_id: TruckId) -> float:
+        return -PLAYER_LATERAL_M if self.is_uphill(vehicle_id) else PLAYER_LATERAL_M
+
+    def _aligned_for_return(self, vehicle_id: TruckId, truck: TruckState) -> bool:
+        road_heading = self.road.at(truck.s_m).heading_rad
+        forward_alignment = cos(truck.heading_rad - road_heading)
+        outbound_alignment = -forward_alignment if self.is_uphill(vehicle_id) else forward_alignment
+        return (
+            outbound_alignment >= RETURN_HEADING_MIN_COS
+            and abs(truck.lateral_m - self._outbound_lane_m(vehicle_id)) <= RETURN_LANE_TOLERANCE_M
+        )
 
     def prepare_return(self, vehicle_id: TruckId) -> TransportAction:
         if not self.round_trip:
@@ -265,23 +302,26 @@ class MountainTrafficSimulation:
         vehicle = self.vehicle(vehicle_id)
         if vehicle.turned_for_return:
             return TransportAction.ALREADY_TURNED_AROUND
-        blocked = self._return_action_blocked(vehicle_id)
+        zone = self._return_preparation_zone(vehicle_id)
+        blocked = self._return_action_blocked(vehicle_id, zone)
         if blocked is not None:
             return blocked
         if vehicle_id == "A" and not self._handed_off_to_c:
             return TransportAction.HANDOFF_REQUIRED
 
-        # The short prototype's apron is too narrow for a full turn sweep.
-        # Stage the parked truck on its outbound lane at the same route station.
-        downhill = self.is_uphill(vehicle_id)
-        point = self.road.at(vehicle.truck.s_m)
-        lateral_m = -PLAYER_LATERAL_M if downhill else PLAYER_LATERAL_M
-        turned = _at_road_point(point, lateral_m, vehicle.truck.dimensions, reverse=downhill)
-        turned = replace(turned, pitch_rad=atan(_road_grade(self.road, turned.s_m, turned.heading_rad)))
+        turned = vehicle.truck
+        if not self._has_turnaround_aprons or not self._aligned_for_return(vehicle_id, turned):
+            # The optional assist stages the parked vehicle at the same route
+            # station. A manually aligned truck retains its exact pose.
+            point = self.road.at(turned.s_m)
+            turned = _at_road_point(
+                point, self._outbound_lane_m(vehicle_id), turned.dimensions, reverse=self.is_uphill(vehicle_id),
+            )
+            turned = replace(turned, pitch_rad=atan(_road_grade(self.road, turned.s_m, turned.heading_rad)))
         footprint = _footprint(turned)
         other = self.vehicle("B" if vehicle_id == "A" else "A")
         if (
-            not self._footprint_in_destination(turned, self._project_corners(turned), *self.destination_zone(vehicle_id))
+            not self._truck_in_zone(turned, *zone)
             or _road_contact(self.road, footprint) is not None
             or _vehicle_clearance(footprint, _footprint(other.truck)) == 0.0
         ):
@@ -444,6 +484,13 @@ class MountainTrafficSimulation:
         collision = _road_contact(self.road, _footprint(truck))
         if collision is not None:
             return replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0), collision=collision)
+        if self._has_turnaround_aprons:
+            if not _reverse_footprint_within_ends(self.road, truck) or (
+                vehicle.cargo_serviced and not self.returning
+                and not self._truck_in_zone(truck, *self._terminal_zone(uphill, self.road.apron_extension_m))
+            ):
+                return replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0))
+            return replace(vehicle, truck=truck)
         end_distance_m = self.road.length_m - truck.s_m if uphill else truck.s_m
         if not truck.reversing and end_distance_m <= truck.dimensions.length_m / 2 + 0.5:
             return replace(vehicle, truck=replace(truck, speed_mps=0.0), finished=True)

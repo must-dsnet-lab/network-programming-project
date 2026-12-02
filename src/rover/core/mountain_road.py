@@ -5,13 +5,16 @@ lateral points left when facing uphill, toward the rock wall.
 """
 
 import math
-from bisect import bisect_right
-from dataclasses import dataclass, field
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, field, replace
 
 
 STRAIGHT_WIDTH_M = 4.90
 NARROW_BEND_WIDTH_M = 5.18
 PRACTICE_BEND_WIDTH_M = 6.20
+_APRON_EXTENSION_M = 68
+_APRON_TAPER_M = 14.0
+_APRON_WIDTH_M = 36.0
 
 
 @dataclass(frozen=True)
@@ -43,10 +46,22 @@ class MountainRoad:
     bay_end_m: float
     _bay_taper_m: float = 4.0
     _bay_extra_width_m: float = 2.0
+    apron_extension_m: float = 0.0
+    apron_taper_m: float = 0.0
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
+    _projection_segments: tuple[tuple[RoadPoint, RoadPoint], ...] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_stations_m", tuple(point.s_m for point in self.samples))
+        stations = tuple(point.s_m for point in self.samples)
+        object.__setattr__(self, "_stations_m", stations)
+        projection_samples = self.samples
+        if self.apron_extension_m:
+            # Both apron extensions are straight. The sampled widening is
+            # still used by at(), but projection only needs each segment once.
+            lower = bisect_left(stations, self.apron_extension_m)
+            upper = bisect_right(stations, self.length_m - self.apron_extension_m)
+            projection_samples = (self.samples[0], *self.samples[lower:upper], self.samples[-1])
+        object.__setattr__(self, "_projection_segments", tuple(zip(projection_samples, projection_samples[1:])))
 
     @property
     def length_m(self) -> float:
@@ -77,7 +92,7 @@ class MountainRoad:
         """Find the nearest centerline segment in plan view."""
         best_station_m = 0.0
         best_distance_squared = math.inf
-        for start, end in zip(self.samples, self.samples[1:]):
+        for start, end in self._projection_segments:
             dx = end.x_m - start.x_m
             dy = end.y_m - start.y_m
             fraction = ((x_m - start.x_m) * dx + (y_m - start.y_m) * dy) / (dx * dx + dy * dy)
@@ -136,14 +151,27 @@ def _heading(s_m: float) -> float:
     return _integrated_profile(s_m, _BEND) / 42.0
 
 
-def prototype_road(*, narrow: bool = False) -> MountainRoad:
+def _apron_point(join: RoadPoint, depth_m: int) -> RoadPoint:
+    widening = _ramp(abs(depth_m), 0.0, _APRON_TAPER_M)
+    return RoadPoint(
+        join.s_m + depth_m,
+        join.x_m + depth_m * math.cos(join.heading_rad),
+        join.y_m + depth_m * math.sin(join.heading_rad),
+        join.z_m,
+        join.heading_rad,
+        join.width_m + (_APRON_WIDTH_M - join.width_m) * widening,
+    )
+
+
+def prototype_road(*, narrow: bool = False, turnaround_aprons: bool = False) -> MountainRoad:
     """Build the 134 m road with one left bend and a level outer passing bay.
 
     The first 8 m are flat. The grade rises smoothly to 7% at 20 m and
     returns smoothly to level at 72 m. The bay occupies 76–94 m at full
     width, with tapers to 72 m and 98 m. A short descent follows from
     98–120 m, leading to the upper apron. The narrow option restores the
-    original bend width for comparison.
+    original bend width for comparison. Round trips can add flat turnaround
+    aprons before and after the hill while retaining its plan and profile.
     """
     points = [RoadPoint(0.0, 0.0, 0.0, 0.0, 0.0, STRAIGHT_WIDTH_M)]
     bend_width_m = NARROW_BEND_WIDTH_M if narrow else PRACTICE_BEND_WIDTH_M
@@ -166,4 +194,14 @@ def prototype_road(*, narrow: bool = False) -> MountainRoad:
         width_m = STRAIGHT_WIDTH_M + (bend_width_m - STRAIGHT_WIDTH_M) * widening
         points.append(RoadPoint(s_m, x_m, y_m, z_m, heading_rad, width_m))
 
-    return MountainRoad(tuple(points), bay_start_m=76.0, bay_end_m=94.0, _bay_extra_width_m=2.80)
+    extension = _APRON_EXTENSION_M if turnaround_aprons else 0
+    if extension:
+        hill = [replace(point, s_m=point.s_m + extension) for point in points]
+        lower = [_apron_point(hill[0], depth) for depth in range(-extension, 0)]
+        upper = [_apron_point(hill[-1], depth) for depth in range(1, extension + 1)]
+        points = lower + hill + upper
+    return MountainRoad(
+        tuple(points), bay_start_m=76.0 + extension, bay_end_m=94.0 + extension,
+        _bay_extra_width_m=2.80, apron_extension_m=float(extension),
+        apron_taper_m=_APRON_TAPER_M if extension else 0.0,
+    )

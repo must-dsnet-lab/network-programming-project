@@ -91,6 +91,8 @@ class TestMountainDemo(unittest.TestCase):
         result = output.getvalue()
         self.assertEqual(result.count("Bay practice: passed"), 2)
         self.assertIn("Handoff: A -> C", result)
+        self.assertIn("Truck A drove a U-turn on the upper apron", result)
+        self.assertIn("Truck B drove a U-turn on the lower apron", result)
         self.assertIn("Truck B parked at s=", result)
         self.assertIn("Driver C returned to warehouse", result)
         self.assertIn("Truck B reached worksite loaded", result)

@@ -9,10 +9,11 @@ from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.driving import DriveInput
+from rover.core.mountain_road import prototype_road
 from rover.core.mountain_simulation import MountainSimulation
 from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
 from rover.desktop.mountain_cab import wheel_bounds
-from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
+from rover.desktop.mountain_view import MountainWindow, _road_scene, show_two_truck_windows
 from tests.qt_fixture import dispose_widget
 
 
@@ -37,7 +38,7 @@ class _TransportWindowTest(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.simulation = MountainTrafficSimulation(transport_demo=True, round_trip=self.round_trip)
+        self.simulation = MountainTrafficSimulation(prototype_road(), transport_demo=True, round_trip=self.round_trip)
         self.session = show_two_truck_windows(self.simulation, animate=False)
         self.a, self.b = self.session.windows
         for window in self.session.windows:
@@ -181,6 +182,36 @@ class TestMountainTransportView(_TransportWindowTest):
 
 class TestMountainRoundTripView(_TransportWindowTest):
     round_trip = True
+
+    def test_wide_station_ends_have_full_width_visible_barriers(self):
+        road = prototype_road(turnaround_aprons=True)
+        sections, _ = _road_scene(road)
+        for station in (0.0, road.length_m):
+            with self.subTest(station=station):
+                point = road.at(station)
+                barriers = [face for s_m, faces in sections if s_m == station for face in faces if
+                            all(0.5 <= z - point.z_m <= 1.0 for _, _, z in face.vertices)]
+                self.assertTrue(any(
+                    hypot(x - vx, y - vy) >= point.width_m - 0.3
+                    for face in barriers for x, y, _ in face.vertices for vx, vy, _ in face.vertices
+                ))
+
+    def test_follow_camera_turns_with_the_truck_on_a_wide_station(self):
+        simulation = MountainTrafficSimulation(prototype_road(turnaround_aprons=True),
+                                               transport_demo=True, round_trip=True)
+        window = MountainWindow(simulation, local_truck="A", animate=False)
+        self.addCleanup(dispose_widget, window)
+        vehicle = simulation.vehicle("A")
+        road = simulation.road
+        taper = road.at(road.apron_extension_m - road.apron_taper_m / 2)
+        for truck in (vehicle.truck, replace(vehicle.truck, s_m=taper.s_m, x_m=taper.x_m, y_m=taper.y_m)):
+            with self.subTest(station=truck.s_m):
+                simulation._vehicles["A"] = replace(vehicle, truck=truck)
+                eye_before = window._camera().eye
+                crosswise = replace(truck, heading_rad=truck.heading_rad + tau / 4)
+                simulation._vehicles["A"] = replace(vehicle, truck=crosswise)
+                eye_after = window._camera().eye
+                self.assertGreater(hypot(eye_before[0] - eye_after[0], eye_before[1] - eye_after[1]), 10.0)
 
     def service_both(self):
         self.simulation.passing_phase = BayPassingPhase.COMPLETE

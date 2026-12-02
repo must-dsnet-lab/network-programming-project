@@ -8,7 +8,7 @@ from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QKeyEvent, QL
 from PySide6.QtWidgets import QWidget
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import MountainDriveInput, MountainGear, MountainSimulation, TruckState
+from rover.core.mountain_simulation import PLAYER_LATERAL_M, MountainDriveInput, MountainGear, MountainSimulation, TruckState
 from rover.core.mountain_traffic import (
     BayPassingPhase, DestinationStatus, MountainTrafficSimulation, TrafficVehicle, TransportAction, TruckId,
 )
@@ -213,6 +213,44 @@ def _valley_slope(point: RoadPoint, edge_m: float) -> tuple[Point3, ...]:
     )
 
 
+def _apron_faces(road: MountainRoad) -> list[tuple[float, list[_Face]]]:
+    depth = road.apron_extension_m - road.apron_taper_m
+    sections = []
+    for end, inward in ((0.0, 1), (road.length_m, -1)):
+        edge = road.at(end)
+        left, right = edge.width_m / 2, -edge.width_m / 2
+        cap = tuple(_road_vertex(edge, side, height) for side, height in (
+            (right, 0.0), (left, 0.0), (left, 0.78), (right, 0.78),
+        ))
+        top = tuple(_road_vertex(edge, side, 0.78) for side in (right, left)) + tuple(
+            _road_vertex(road.at(end + inward * 0.28), side, 0.78) for side in (left, right)
+        )
+        sections.append((end, [_Face(cap, QColor("#878d85")), _Face(top, QColor("#c1c2af"))]))
+
+        def marking(vertices: tuple[tuple[float, float], ...], color: str) -> _Face:
+            polygon = tuple(_road_vertex(road.at(end + inward * distance), lateral, 0.027)
+                            for distance, lateral in vertices)
+            return _Face(polygon, QColor(color), -0.13)
+
+        work_near, work_far = depth - 3.0, depth - 17.0
+        work_lines = [marking(((work_near, y), (work_far, y), (work_far, y + 0.13), (work_near, y + 0.13)),
+                              "#e8c88e") for y in (-4.3, 4.17)]
+        work_lines.append(marking(((3.2, right + 0.5), (3.45, right + 0.5), (3.45, left - 0.5), (3.2, left - 0.5)),
+                                  "#e8c88e"))
+        # Two arrows mark the entry and exit of the open work area without imposing a parking slot.
+        for outbound in (False, True):
+            arrow_direction = 1 if outbound else -1
+            lane = PLAYER_LATERAL_M * inward * arrow_direction
+            center = depth - 7.0
+            stem, tip = center - arrow_direction * 1.7, center + arrow_direction * 1.7
+            shoulder = center + arrow_direction * 0.32
+            work_lines.append(marking(((stem, lane - 0.13), (shoulder, lane - 0.13),
+                                       (shoulder, lane - 0.53), (tip, lane), (shoulder, lane + 0.53),
+                                       (shoulder, lane + 0.13), (stem, lane + 0.13)), "#eeede0"))
+        sections.append((end + inward * (depth - 9.0), work_lines))
+    return sections
+
+
 def _road_scene(
     road: MountainRoad, station_zones: tuple[StationZone, ...] = (),
 ) -> tuple[list[tuple[float, list[_Face]]], tuple[Point3, ...]]:
@@ -243,7 +281,7 @@ def _road_scene(
             strip("#546666", (right, road_right), (next_right, next_road_right))
         strip("#eee3c7", (left - 0.15, left - 0.08), (next_left - 0.15, next_left - 0.08), 0.018, -0.07)
         strip("#eee3c7", (right + 0.08, right + 0.15), (next_right + 0.08, next_right + 0.15), 0.018, -0.07)
-        if index % 3 == 0:
+        if index % 3 == 0 and (not road.apron_extension_m or surface == "#444b50"):
             strip("#d4d3be", (-0.045, 0.045), (-0.045, 0.045), 0.018, -0.07)
             if right < road_right or next_right < next_road_right:
                 strip("#deb77d", (road_right - 0.04, road_right + 0.04),
@@ -281,6 +319,8 @@ def _road_scene(
         ))
         sections.append((station, [_Face(vertices, QColor("#e8c88e"), -0.12)]))
 
+    if road.apron_extension_m:
+        sections.extend(_apron_faces(road))
     return sections, tuple((point.x_m, point.y_m, point.z_m) for point in points)
 
 
@@ -703,7 +743,8 @@ class MountainWindow(QWidget):
         if isinstance(sim, MountainTrafficSimulation):
             downhill = (self._followed == "B") != sim.vehicle(self._followed).turned_for_return
             direction = -1 if downhill else 1
-        heading = road.at(truck.s_m).heading_rad + (pi if direction < 0 else 0)
+        on_apron = 0.0 < road.apron_extension_m and min(truck.s_m, road.length_m - truck.s_m) <= road.apron_extension_m
+        heading = truck.heading_rad if on_apron else road.at(truck.s_m).heading_rad + (pi if direction < 0 else 0)
         pivot = (truck.x_m, truck.y_m, truck.z_m + 1.4)
         yaw = heading + _CHASE_YAW + self._orbit_yaw
         reach = _CHASE_DISTANCE_M * cos(self._orbit_pitch)
@@ -712,7 +753,7 @@ class MountainWindow(QWidget):
         if self._orbit_yaw:
             eye = _eye_above_ledge(road, pivot, eye)
 
-        if not 0.0 < truck.s_m + direction * 8.0 < road.length_m:
+        if on_apron or not 0.0 < truck.s_m + direction * 8.0 < road.length_m:
             forward = (truck.x_m + 13.0 * cos(heading), truck.y_m + 13.0 * sin(heading), truck.z_m + 1.0)
         else:
             forward = _road_vertex(road.at(truck.s_m + direction * 13.0), -0.45 * direction, 1.0)
@@ -968,12 +1009,21 @@ class MountainWindow(QWidget):
             if vehicle.turned_for_return:
                 peer = "B" if truck_id == "A" else "A"
                 return f"保持驻车，等待 {peer} 车", "两车准备就绪后发车"
-            if destination.ready and vehicle.parking_brake:
-                if truck_id == "A" and sim.driver("A") == "A":
+            end_distance = sim.road.length_m - truck.s_m if sim.is_uphill(truck_id) else truck.s_m
+            on_apron = 0.0 < sim.road.apron_extension_m and end_distance <= sim.road.apron_extension_m
+            needs_handoff = truck_id == "A" and sim.driver("A") == "A"
+            if (destination.ready or on_apron) and vehicle.parking_brake:
+                if needs_handoff:
+                    if not destination.ready:
+                        return "返回作业区换班", "整车进站，停稳后按 P 驻车"
                     return "按 H 交给 C", "驻车期间换班"
                 if self._transport_feedback is TransportAction.ALIGN_WITH_ROAD:
                     return "调整站内停车位置", "按 P 解除驻车，调整后再驻车"
+                if sim.road.apron_extension_m:
+                    return "按 T 辅助掉头", "也可解除驻车，在站坪内自行掉头"
                 return "按 T 辅助掉头", "掉头后保持驻车"
+            if on_apron and not needs_handoff:
+                return "站坪内低速掉头", "对正出口车道，停稳后按 P 驻车"
         if truck.speed_mps > 0.0 and (destination.ready or self._transport_feedback is TransportAction.MOVING):
             return "按空格停稳", "停稳后按 P 驻车"
         if destination.ready:
