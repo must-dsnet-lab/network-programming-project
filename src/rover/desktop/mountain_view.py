@@ -37,11 +37,11 @@ _GEAR_KEYS = {
 _SHIFT_HOLD_MS = 500
 _THROTTLE_STEP_PCT = 20
 _KEYBOARD_STEER_PER_S = 0.8
-_STEER_RETURN_GAIN = 4.4
+_STEER_RETURN_GAIN = 2.8
 _MIN_STEER_RETURN_PER_S = 0.22
+_MAX_STEER_RETURN_PER_S = 1.1
 _PEDAL_PRESS_PER_S = 1.4
-_PEDAL_HINT = "W/S 前进/倒车   空格 制动   油门上限 Shift 点按升/长按 0.5 秒降"
-_STEERING_HINT = "↑+←/→ 转动   ←/→ 保持   松开回中   X 立即回中"
+_STEERING_HINT = "↑+←/→ 转动   按住 ↑ 保舵   松开 ↑ 回中   X 立即回中"
 _TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
 _COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
 _CHASE_DISTANCE_M = hypot(15.5, 1.45, 5.4)
@@ -55,7 +55,7 @@ _ORBIT_RAD_PER_PIXEL = 0.006
 class _DriverControls:
     steering: float = 0.0
     throttle: float = 0.0
-    throttle_limit_pct: int = 100
+    throttle_limit_pct: int = 0
     gear: MountainGear = MountainGear.AUTO
     reverse_requested: bool = False
 
@@ -358,10 +358,10 @@ class MountainWindow(QWidget):
         turn = _STEERING_CHORDS.get(frozenset(arrows), 0)
         if turn:
             controls.set_steering(controls.steering + turn * _KEYBOARD_STEER_PER_S * dt_s)
-        elif arrows.isdisjoint(_SIDE_ARROWS) and self._wheel_drag_x is None:
+        elif Qt.Key.Key_Up not in arrows and self._wheel_drag_x is None:
             angle = abs(controls.steering)
-            # Ease out near center, with a minimum rate so small offsets still reach zero.
-            rate = max(_MIN_STEER_RETURN_PER_S, angle * _STEER_RETURN_GAIN)
+            # Limit the release from full lock and ease out before reaching center.
+            rate = max(_MIN_STEER_RETURN_PER_S, min(_MAX_STEER_RETURN_PER_S, angle * _STEER_RETURN_GAIN))
             controls.steering = copysign(max(0.0, angle - rate * dt_s), controls.steering)
 
         reverse_requested = reverse and not forward
@@ -377,7 +377,7 @@ class MountainWindow(QWidget):
 
     def _adjust_throttle_limit(self, change_pct: int) -> None:
         controls = self._controls
-        controls.throttle_limit_pct = max(_THROTTLE_STEP_PCT, min(100, controls.throttle_limit_pct + change_pct))
+        controls.throttle_limit_pct = max(0, min(100, controls.throttle_limit_pct + change_pct))
         controls.throttle = min(controls.throttle, controls.throttle_limit_pct / 100)
         self.update()
 
@@ -396,6 +396,12 @@ class MountainWindow(QWidget):
 
     def _cab_hint(self) -> str:
         return "拖动方向盘 · 松手回中" if self._manual_cab() else "旁观 · 方向盘只读"
+
+    def _pedal_hint(self) -> str:
+        return (
+            f"W/S 前进/倒车   空格 制动   油门上限 {self._controls.throttle_limit_pct}%"
+            "   Shift 点按升/长按 0.5 秒降"
+        )
 
     def _viewed_truck(self) -> TruckState:
         sim = self.simulation
@@ -689,7 +695,7 @@ class MountainWindow(QWidget):
             else:
                 status = _movement_status(truck)
                 if truck.speed_mps == 0 and truck_id == self._local_truck:
-                    status += " · W 起步"
+                    status += " · W 起步" if self._controls.throttle_limit_pct else " · Shift 升档"
             self._text(painter, left + 16, 126, status, 13, amber if vehicle.collision or truck.reversing else muted)
             self._text(painter, left + 129, 126, f"高程  {truck.z_m:.1f} m", 12, muted)
 
@@ -712,7 +718,7 @@ class MountainWindow(QWidget):
         self._text(painter, left + 16, 125, detail, 11, muted)
 
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
-        self._text(painter, 39, height - 63, f"{self._local_truck}   {_PEDAL_HINT}", 12,
+        self._text(painter, 39, height - 63, f"{self._local_truck}   {self._pedal_hint()}", 12,
                    _TRAFFIC_COLORS[self._local_truck], bold=True)
         self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
 
@@ -758,7 +764,7 @@ class MountainWindow(QWidget):
         self._text(painter, width - 229, 146, camera_hint, 12)
 
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
-        self._text(painter, 39, height - 63, _PEDAL_HINT, 12, "#f0f1e8", bold=True)
+        self._text(painter, 39, height - 63, self._pedal_hint(), 12, "#f0f1e8", bold=True)
         self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
         self._draw_view_keys(painter, ("F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
 

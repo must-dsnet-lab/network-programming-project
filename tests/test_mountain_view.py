@@ -16,6 +16,11 @@ from rover.desktop.mountain_view import MountainWindow
 from tests.qt_fixture import dispose_widget
 
 
+def raise_throttle_limit(window, steps=5):
+    for _ in range(steps):
+        QTest.keyClick(window, Qt.Key.Key_Shift)
+
+
 def start_wheel_drag(window, dx):
     center = wheel_bounds(window.width(), window.height()).center().toPoint()
     end = center + QPoint(dx, 0)
@@ -36,7 +41,26 @@ class TestMountainView(unittest.TestCase):
         self.window.show()
         self.addCleanup(dispose_widget, self.window)
 
+    def test_startup_throttle_limit_requires_a_shift_tap_before_driving(self):
+        start = self.simulation.truck
+        for key in (Qt.Key.Key_W, Qt.Key.Key_S):
+            with self.subTest(key=key):
+                QTest.keyPress(self.window, key)
+                for _ in range(60):
+                    self.window.advance_frame()
+                QTest.keyRelease(self.window, key)
+                self.assertEqual(self.simulation.truck.s_m, start.s_m)
+                self.assertEqual(self.simulation.truck.speed_mps, 0.0)
+
+        raise_throttle_limit(self.window, steps=1)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        for _ in range(60):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        self.assertGreater(self.simulation.truck.s_m, start.s_m)
+
     def test_pedal_keys_drive_and_brake_the_simulation(self):
+        raise_throttle_limit(self.window)
         start = self.simulation.truck.s_m
         QTest.keyPress(self.window, Qt.Key.Key_W)
         for _ in range(60):
@@ -52,6 +76,7 @@ class TestMountainView(unittest.TestCase):
         self.assertEqual(self.simulation.truck.speed_mps, 0.0)
 
     def test_stopped_truck_reverses_with_s(self):
+        raise_throttle_limit(self.window)
         start = self.simulation.truck.s_m
         QTest.keyPress(self.window, Qt.Key.Key_S)
         for _ in range(40):
@@ -62,6 +87,7 @@ class TestMountainView(unittest.TestCase):
         self.assertGreater(self.simulation.truck.speed_mps, 0)
 
     def test_direction_change_waits_for_the_truck_to_stop(self):
+        raise_throttle_limit(self.window)
         QTest.keyPress(self.window, Qt.Key.Key_W)
         for _ in range(40):
             self.window.advance_frame()
@@ -92,6 +118,7 @@ class TestMountainView(unittest.TestCase):
         before = self.simulation.truck.heading_rad
         for key, direction in ((Qt.Key.Key_Left, 1), (Qt.Key.Key_Right, -1)):
             with self.subTest(key=key):
+                raise_throttle_limit(self.window)
                 QTest.keyPress(self.window, Qt.Key.Key_W)
                 QTest.keyPress(self.window, Qt.Key.Key_Up)
                 QTest.keyPress(self.window, key)
@@ -119,6 +146,7 @@ class TestMountainView(unittest.TestCase):
         self.assertLess(turn, 0.04)
 
     def test_reset_restores_start_and_clears_held_input(self):
+        raise_throttle_limit(self.window)
         start = self.simulation.truck
         QTest.keyPress(self.window, Qt.Key.Key_W)
         for _ in range(30):
@@ -127,6 +155,11 @@ class TestMountainView(unittest.TestCase):
         QTest.keyClick(self.window, Qt.Key.Key_R)
         repeat = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_W, Qt.KeyboardModifier.NoModifier, "", True)
         self.app.sendEvent(self.window, repeat)
+        for _ in range(30):
+            self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        self.assertEqual(self.simulation.truck, start)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
         for _ in range(30):
             self.window.advance_frame()
         QTest.keyRelease(self.window, Qt.Key.Key_W)
@@ -160,6 +193,7 @@ class TestMountainView(unittest.TestCase):
         return self.window.grab().toImage().copy(200, 160, 560, 320)
 
     def test_mouse_drag_orbits_without_changing_vehicle_or_throttle(self):
+        raise_throttle_limit(self.window)
         before = self._scene()
         truck = self.simulation.truck
         QTest.keyPress(self.window, Qt.Key.Key_W)
@@ -215,7 +249,7 @@ class TestMountainView(unittest.TestCase):
         self.simulation.loaded = False
         self.assertNotEqual(loaded, self._scene(), "cargo must be visible from uphill")
 
-    def test_side_arrow_holds_chord_angle_then_springs_back_on_release(self):
+    def test_up_arrow_holds_chord_angle_then_springs_back_on_release(self):
         with patch.object(self.simulation, "step") as step:
             QTest.keyPress(self.window, Qt.Key.Key_Left)
             self.window.advance_frame()
@@ -224,20 +258,52 @@ class TestMountainView(unittest.TestCase):
             for _ in range(50):
                 self.window.advance_frame()
             angle = step.call_args.args[0].steering
-            QTest.keyRelease(self.window, Qt.Key.Key_Up)
+            QTest.keyRelease(self.window, Qt.Key.Key_Left)
             for _ in range(25):
                 self.window.advance_frame()
                 self.assertEqual(step.call_args.args[0].steering, angle)
-            QTest.keyRelease(self.window, Qt.Key.Key_Left)
+            QTest.keyPress(self.window, Qt.Key.Key_Left)
+            QTest.keyRelease(self.window, Qt.Key.Key_Up)
             angles = [angle]
-            for _ in range(70):
+            for _ in range(110):
                 self.window.advance_frame()
                 angles.append(step.call_args.args[0].steering)
+            QTest.keyRelease(self.window, Qt.Key.Key_Left)
             self.assertGreater(angles[0], 0.5)
             self.assertGreater(angles[1], 0)
             self.assertGreater(angles[0] - angles[1], angles[16] - angles[17])
             self.assertEqual(angles[-1], 0)
             self.assertEqual(angles, sorted(angles, reverse=True))
+
+    def test_large_angle_recenters_with_a_speed_limit(self):
+        with patch.object(self.simulation, "step") as step:
+            QTest.keyPress(self.window, Qt.Key.Key_Up)
+            QTest.keyPress(self.window, Qt.Key.Key_Right)
+            for _ in range(80):
+                self.window.advance_frame()
+            QTest.keyRelease(self.window, Qt.Key.Key_Right)
+            QTest.keyRelease(self.window, Qt.Key.Key_Up)
+            self.assertEqual(step.call_args.args[0].steering, -1)
+            self.window.advance_frame()
+            # The first 16 ms should unwind at most 2% of a half-range.
+            self.assertGreaterEqual(abs(step.call_args.args[0].steering), 0.98)
+            for _ in range(30):
+                self.window.advance_frame()
+            self.assertGreater(abs(step.call_args.args[0].steering), 0.35)
+            for _ in range(70):
+                self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].steering, 0)
+
+    def test_chase_hud_shows_throttle_limit_after_shift_tap(self):
+        with patch.object(self.window, "_text", wraps=self.window._text) as draw:
+            for at_start, percent in ((True, 0), (False, 20)):
+                with self.subTest(percent=percent):
+                    if not at_start:
+                        raise_throttle_limit(self.window, steps=1)
+                    self.window.grab()
+                    labels = [call.args[3] for call in draw.call_args_list]
+                    self.assertTrue(any(f"油门上限 {percent}%" in label for label in labels), labels)
+                    draw.reset_mock()
 
     def test_unused_arrow_chords_do_not_drive_or_turn(self):
         left, right, up, down = (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down)
@@ -255,21 +321,23 @@ class TestMountainView(unittest.TestCase):
                         QTest.keyRelease(self.window, key)
 
     def test_control_shortcut_does_not_press_the_pedal(self):
+        raise_throttle_limit(self.window)
         with patch.object(self.simulation, "step") as step:
             QTest.keyPress(self.window, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
             self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].throttle, 0)
             QTest.keyRelease(self.window, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
 
-    def test_shift_hold_lowers_to_five_pedal_limits_and_tap_raises_one(self):
+    def test_shift_taps_raise_five_powered_levels_and_holds_lower_to_zero(self):
         with patch.object(self.simulation, "step") as step:
             QTest.keyPress(self.window, Qt.Key.Key_W)
-            QTest.keyClick(self.window, Qt.Key.Key_Shift)
-            for _ in range(60):
-                self.window.advance_frame()
-            self.assertEqual(step.call_args.args[0].throttle, 1.0)
+            for target in (0.2, 0.4, 0.6, 0.8, 1.0, 1.0):
+                raise_throttle_limit(self.window, steps=1)
+                for _ in range(15):
+                    self.window.advance_frame()
+                self.assertEqual(step.call_args.args[0].throttle, target)
 
-            for target in (0.8, 0.6, 0.4, 0.2, 0.2):
+            for target in (0.8, 0.6, 0.4, 0.2, 0.0, 0.0):
                 QTest.keyPress(self.window, Qt.Key.Key_Shift)
                 QTest.qWait(550)
                 self.window.advance_frame()
@@ -281,7 +349,7 @@ class TestMountainView(unittest.TestCase):
             QTest.keyClick(self.window, Qt.Key.Key_Shift)
             for _ in range(15):
                 self.window.advance_frame()
-            self.assertEqual(step.call_args.args[0].throttle, 0.4)
+            self.assertEqual(step.call_args.args[0].throttle, 0.2)
             QTest.keyPress(self.window, Qt.Key.Key_Space)
             self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].throttle, 0)
@@ -302,6 +370,7 @@ class TestMountainView(unittest.TestCase):
                 self.assertEqual(step.call_args.args[0].gear, gear)
 
     def test_shift_repeat_and_focus_loss_do_not_make_extra_changes(self):
+        raise_throttle_limit(self.window)
         repeat = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Shift, Qt.KeyboardModifier.NoModifier, "", True)
         with patch.object(self.simulation, "step") as step:
             QTest.keyPress(self.window, Qt.Key.Key_Shift)
@@ -332,7 +401,7 @@ class TestMountainView(unittest.TestCase):
             QTest.keyPress(self.window, Qt.Key.Key_W)
             for _ in range(60):
                 self.window.advance_frame()
-            self.assertEqual(step.call_args.args[0].throttle, 1.0)
+            self.assertEqual(step.call_args.args[0].throttle, 0.0)
         QTest.keyRelease(self.window, Qt.Key.Key_W)
 
     def test_cab_uses_truck_heading_and_hides_own_exterior(self):
@@ -367,6 +436,7 @@ class TestMountainView(unittest.TestCase):
         turns = []
         for dx in (-20, -52, 52):
             QTest.keyClick(self.window, Qt.Key.Key_R)
+            raise_throttle_limit(self.window)
             before = self.simulation.truck.heading_rad
             end = start_wheel_drag(self.window, dx)
             QTest.keyPress(self.window, Qt.Key.Key_W)
@@ -427,6 +497,7 @@ class TestMountainView(unittest.TestCase):
                 else:
                     QTest.keyClick(self.window, Qt.Key.Key_R)
                 before = self.simulation.truck
+                raise_throttle_limit(self.window)
                 QTest.keyPress(self.window, Qt.Key.Key_W)
                 for _ in range(26):
                     self.window.advance_frame()
@@ -457,6 +528,7 @@ class TestMountainTrafficView(unittest.TestCase):
         a = self.simulation.vehicle("A").truck
         b = self.simulation.vehicle("B").truck
         QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        raise_throttle_limit(self.window)
         self._drive(self.window, Qt.Key.Key_W)
         a_after = self.simulation.vehicle("A").truck
         self.assertGreater(a_after.s_m, a.s_m)
@@ -469,6 +541,7 @@ class TestMountainTrafficView(unittest.TestCase):
                 window = MountainWindow(sim, animate=False)
                 self.addCleanup(dispose_widget, window)
                 start = sim.vehicle(player).truck
+                raise_throttle_limit(window)
                 self._drive(window, Qt.Key.Key_W)
                 self.assertGreater(sim.vehicle(player).truck.speed_mps, 0)
                 self.assertNotEqual(sim.vehicle(player).truck.s_m, start.s_m)
@@ -489,6 +562,7 @@ class TestMountainTrafficView(unittest.TestCase):
 
         QTest.keyPress(window, Qt.Key.Key_Left)
         QTest.keyPress(window, Qt.Key.Key_Up)
+        raise_throttle_limit(window)
         self._drive(window, Qt.Key.Key_W)
         QTest.keyRelease(window, Qt.Key.Key_Up)
         QTest.keyRelease(window, Qt.Key.Key_Left)
@@ -501,9 +575,7 @@ class TestMountainTrafficView(unittest.TestCase):
     def test_throttle_center_and_gear_use_same_local_truck_across_views(self):
         QTest.keyClick(self.window, Qt.Key.Key_Tab)
         QTest.keyClick(self.window, Qt.Key.Key_2)
-        QTest.keyPress(self.window, Qt.Key.Key_Shift)
-        QTest.qWait(550)
-        QTest.keyRelease(self.window, Qt.Key.Key_Shift)
+        raise_throttle_limit(self.window, steps=4)
         QTest.keyPress(self.window, Qt.Key.Key_Up)
         QTest.keyPress(self.window, Qt.Key.Key_Right)
         QTest.keyPress(self.window, Qt.Key.Key_W)
@@ -559,6 +631,7 @@ class TestMountainTrafficView(unittest.TestCase):
         x, y, _ = window._camera().eye
         self.assertLess(hypot(x - a.x_m, y - a.y_m), a.dimensions.length_m / 2)
         end = start_wheel_drag(window, -60)
+        raise_throttle_limit(window)
         self._drive(window, Qt.Key.Key_W)
         QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=end)
         after = sim.vehicle("B").truck
@@ -573,6 +646,7 @@ class TestMountainTrafficView(unittest.TestCase):
         QTest.keyClick(window, Qt.Key.Key_F)
         before = sim.vehicle("B").truck
         end = start_wheel_drag(window, -40)
+        raise_throttle_limit(window)
         self._drive(window, Qt.Key.Key_W)
         QTest.mouseRelease(window, Qt.MouseButton.LeftButton, pos=end)
         after = sim.vehicle("B").truck
@@ -581,6 +655,7 @@ class TestMountainTrafficView(unittest.TestCase):
 
     def test_reset_returns_both_trucks_to_the_start(self):
         start = tuple(self.simulation.vehicle(name) for name in ("A", "B"))
+        raise_throttle_limit(self.window)
         self._drive(self.window, Qt.Key.Key_W)
         self.assertNotEqual(self.simulation.vehicle("A"), start[0])
         QTest.keyClick(self.window, Qt.Key.Key_R)
