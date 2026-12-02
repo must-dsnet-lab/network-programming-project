@@ -22,10 +22,14 @@ def straight_road(length_m=40):
 
 
 class TestMountainTraffic(unittest.TestCase):
-    def place_on_road(self, simulation, vehicle_id, station_m, lateral_m, *, speed_mps=0.0, heading_offset_rad=0.0):
+    def place_on_road(
+        self, simulation, vehicle_id, station_m, lateral_m, *,
+        speed_mps=0.0, heading_offset_rad=0.0, reverse=None,
+    ):
         vehicle = simulation.vehicle(vehicle_id)
         truck = _at_road_point(
-            simulation.road.at(station_m), lateral_m, vehicle.truck.dimensions, reverse=vehicle_id == "B",
+            simulation.road.at(station_m), lateral_m, vehicle.truck.dimensions,
+            reverse=(vehicle_id == "B" if reverse is None else reverse),
         )
         truck = replace(truck, speed_mps=speed_mps, heading_rad=truck.heading_rad + heading_offset_rad)
         simulation._vehicles[vehicle_id] = replace(vehicle, truck=truck)
@@ -386,3 +390,128 @@ class TestMountainTraffic(unittest.TestCase):
         self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.COLLISION)
         self.assertEqual(simulation.service_cargo("A"), TransportAction.COLLISION)
         self.assertFalse(simulation.transport_complete)
+
+    def test_local_handoff_requires_unloading_and_a_safe_parked_station(self):
+        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        self.assertEqual(simulation.handoff("B"), TransportAction.INACTIVE)
+        self.assertEqual(simulation.handoff("A"), TransportAction.CARGO_REQUIRED)
+        self.place_on_road(simulation, "A", 125.0, -0.95)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.UNLOADED)
+        self.assertEqual(simulation.prepare_return("A"), TransportAction.HANDOFF_REQUIRED)
+
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        self.place_on_road(simulation, "A", 125.0, -0.95, speed_mps=0.2)
+        self.assertEqual(simulation.handoff("A"), TransportAction.MOVING)
+        self.place_on_road(simulation, "A", 125.0, -0.95)
+        self.assertEqual(simulation.handoff("A"), TransportAction.PARKING_BRAKE_REQUIRED)
+        self.place_on_road(simulation, "A", 119.0, -0.95)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertEqual(simulation.handoff("A"), TransportAction.OUTSIDE_STATION)
+
+        self.place_on_road(simulation, "A", 125.0, -0.95)
+        parked_a = simulation.vehicle("A")
+        parked_b = simulation.vehicle("B")
+        self.assertEqual(simulation.handoff("A"), TransportAction.HANDED_OFF)
+        self.assertEqual(simulation.handoff("A"), TransportAction.ALREADY_HANDED_OFF)
+        self.assertEqual((simulation.driver("A"), simulation.driver("B")), ("C", "B"))
+        self.assertEqual((simulation.vehicle("A"), simulation.vehicle("B")), (parked_a, parked_b))
+
+    def prepare_round_trip(self, *, b_faces_outbound=False):
+        simulation = MountainTrafficSimulation(transport_demo=True, round_trip=True)
+        self.place_on_road(simulation, "A", 125.0, -0.95)
+        self.place_on_road(simulation, "B", 9.0, 0.95, reverse=not b_faces_outbound)
+        self.assertEqual(simulation.service_cargo("A"), TransportAction.UNLOADED)
+        self.assertEqual(simulation.service_cargo("B"), TransportAction.LOADED)
+        self.assertEqual(simulation.handoff("A"), TransportAction.HANDED_OFF)
+        return simulation
+
+    def test_prepared_trucks_hold_parking_and_start_a_fresh_leg_after_both_turn(self):
+        simulation = self.prepare_round_trip(b_faces_outbound=True)
+        simulation.passing_phase = BayPassingPhase.COMPLETE
+        simulation.closest_clearance_m = 0.80
+        first_a = simulation.vehicle("A")
+        self.assertEqual(simulation.prepare_return("A"), TransportAction.TURNED_AROUND)
+        turned_a = simulation.vehicle("A")
+        self.assertTrue(turned_a.turned_for_return)
+        self.assertEqual(turned_a.truck.s_m, first_a.truck.s_m)
+        self.assertAlmostEqual(turned_a.truck.lateral_m, 0.95)
+        self.assertAlmostEqual(math.cos(turned_a.truck.heading_rad - first_a.truck.heading_rad), -1.0)
+        self.assertFalse(simulation.returning)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.WAITING_FOR_RETURN)
+        simulation.step(DRIVE, DRIVE, 1.0)
+        self.assertEqual(simulation.vehicle("A"), turned_a)
+
+        before_b = simulation.vehicle("B").truck
+        self.assertEqual(simulation.prepare_return("B"), TransportAction.TURNED_AROUND)
+        self.assertEqual(simulation.vehicle("B").truck.heading_rad, before_b.heading_rad)
+        self.assertAlmostEqual(simulation.vehicle("B").truck.lateral_m, -0.95)
+        self.assertEqual(simulation.vehicle("B").truck.s_m, before_b.s_m)
+        self.assertTrue(simulation.returning and simulation.transport_complete)
+        self.assertFalse(simulation.round_trip_complete)
+        self.assertFalse(simulation.is_uphill("A"))
+        self.assertTrue(simulation.is_uphill("B"))
+        self.assertEqual(simulation.destination_zone("A"), (0.0, 16.0))
+        self.assertEqual(simulation.destination_zone("B"), (118.0, 134.0))
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+        self.assertIsNone(simulation.closest_clearance_m)
+        self.assertEqual(simulation.prepare_return("A"), TransportAction.ALREADY_TURNED_AROUND)
+        self.assertEqual(simulation.service_cargo("B"), TransportAction.ALREADY_SERVICED)
+        self.assertTrue(simulation.vehicle("A").parking_brake and simulation.vehicle("B").parking_brake)
+
+        self.assertEqual(simulation.toggle_parking_brake("B"), TransportAction.RELEASED)
+        simulation.step(IDLE, DRIVE, 0.4)
+        self.assertGreater(simulation.vehicle("B").truck.s_m, before_b.s_m)
+        self.assertEqual(simulation.vehicle("A"), turned_a)
+        simulation.reset()
+        self.assertFalse(simulation.returning or simulation.round_trip_complete or simulation.transport_complete)
+        self.assertTrue(simulation.is_uphill("A"))
+        self.assertEqual(simulation.driver("A"), "A")
+        self.assertFalse(simulation.vehicle("A").turned_for_return or simulation.vehicle("B").turned_for_return)
+
+    def test_return_encounter_swaps_roles_and_complete_is_latched_when_c_parks(self):
+        simulation = self.prepare_round_trip()
+        for vehicle_id in ("A", "B"):
+            self.assertEqual(simulation.prepare_return(vehicle_id), TransportAction.TURNED_AROUND)
+        self.place_on_road(simulation, "A", 102.0, 0.95, reverse=True)
+        self.place_on_road(simulation, "B", 85.0, -2.8, reverse=False)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_PASS)
+        self.place_on_road(simulation, "A", 98.0, 0.95, reverse=True)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.PASSING)
+        self.place_on_road(simulation, "A", 72.0, 0.95, reverse=True)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.PASSING)
+        self.place_on_road(simulation, "A", 70.0, 0.95, reverse=True)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_MERGE)
+
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        self.place_on_road(simulation, "A", 9.0, 0.95, reverse=True)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertFalse(simulation.round_trip_complete)
+        self.place_on_road(simulation, "B", 92.0, -0.95, reverse=False)
+        self.assertEqual(simulation.toggle_parking_brake("B"), TransportAction.RELEASED)
+        simulation.step(BRAKE, DRIVE, 0.4)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.COMPLETE)
+        self.assertTrue(simulation.round_trip_complete)
+        self.assertFalse(simulation.vehicle("A").loaded)
+        self.assertTrue(simulation.vehicle("B").loaded)
+        departure = simulation.vehicle("B").truck.s_m
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        simulation.step(IDLE, DRIVE, 0.4)
+        self.assertTrue(simulation.round_trip_complete)
+        self.assertGreater(simulation.vehicle("B").truck.s_m, departure)
+
+    def test_collision_after_return_bay_blocks_round_trip_completion(self):
+        simulation = self.prepare_round_trip()
+        for vehicle_id in ("A", "B"):
+            self.assertEqual(simulation.prepare_return(vehicle_id), TransportAction.TURNED_AROUND)
+        simulation.passing_phase = BayPassingPhase.COMPLETE
+        self.place_on_road(simulation, "B", 100.0, -0.95)
+        simulation._vehicles["B"] = replace(simulation.vehicle("B"), collision="guardrail")
+
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.RELEASED)
+        self.place_on_road(simulation, "A", 9.0, 0.95, reverse=True)
+        self.assertEqual(simulation.toggle_parking_brake("A"), TransportAction.PARKED)
+        self.assertFalse(simulation.round_trip_complete)

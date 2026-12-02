@@ -83,6 +83,27 @@ class TestMountainDemo(unittest.TestCase):
         self.assertIn("Truck B loaded", output.getvalue())
         self.assertIn("Transport practice: passed", output.getvalue())
 
+    def test_round_trip_check_replays_handoff_second_pass_and_return(self):
+        output = StringIO()
+        argv = ["demo_mountain_prototype", "--transport-demo", "--round-trip", "--check"]
+        with patch("sys.argv", argv), redirect_stdout(output):
+            self.assertEqual(main(), 0, output.getvalue())
+        result = output.getvalue()
+        self.assertEqual(result.count("Bay practice: passed"), 2)
+        self.assertIn("Handoff: A -> C", result)
+        self.assertIn("Truck B parked at s=", result)
+        self.assertIn("Driver C returned to warehouse", result)
+        self.assertIn("Truck B reached worksite loaded", result)
+        self.assertIn("Round trip: passed", result)
+
+    def test_round_trip_requires_transport_demo(self):
+        error = StringIO()
+        argv = ["demo_mountain_prototype", "--round-trip"]
+        with patch("sys.argv", argv), redirect_stderr(error), self.assertRaises(SystemExit) as exc:
+            main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--round-trip requires --transport-demo", error.getvalue())
+
     def test_ai_requires_dual_mode(self):
         error = StringIO()
         argv = ["demo_mountain_prototype", "--check", "--ai", "B"]

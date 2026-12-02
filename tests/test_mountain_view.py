@@ -29,13 +29,15 @@ def start_wheel_drag(window, dx):
     return end
 
 
-class TestMountainTransportView(unittest.TestCase):
+class _TransportWindowTest(unittest.TestCase):
+    round_trip = False
+
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.simulation = MountainTrafficSimulation(transport_demo=True)
+        self.simulation = MountainTrafficSimulation(transport_demo=True, round_trip=self.round_trip)
         self.session = show_two_truck_windows(self.simulation, animate=False)
         self.a, self.b = self.session.windows
         for window in self.session.windows:
@@ -56,12 +58,15 @@ class TestMountainTransportView(unittest.TestCase):
         vehicle = self.simulation.vehicle(truck_id)
         point = self.simulation.road.at(station)
         x_m, y_m = point.offset_xy(vehicle.truck.lateral_m)
+        downhill = (truck_id == "B") != vehicle.turned_for_return
         truck = replace(vehicle.truck, x_m=x_m, y_m=y_m, z_m=point.z_m, s_m=point.s_m,
-                        heading_rad=point.heading_rad + (tau / 2 if truck_id == "B" else 0))
+                        heading_rad=point.heading_rad + (tau / 2 if downhill else 0))
         self.simulation._vehicles[truck_id] = replace(
             vehicle, truck=truck, parking_brake=vehicle.parking_brake if parking_brake is None else parking_brake,
         )
 
+
+class TestMountainTransportView(_TransportWindowTest):
     def test_releasing_parking_brake_needs_fresh_propulsion_input(self):
         parked = self.simulation.vehicle("A").truck
         raise_throttle_limit(self.a)
@@ -172,6 +177,100 @@ class TestMountainTransportView(unittest.TestCase):
                                 heading_rad=vehicle.truck.heading_rad + heading_offset)
                 self.simulation._vehicles["A"] = replace(vehicle, truck=truck)
                 self.assertIn(expected, self.labels(self.a))
+
+
+class TestMountainRoundTripView(_TransportWindowTest):
+    round_trip = True
+
+    def service_both(self):
+        self.simulation.passing_phase = BayPassingPhase.COMPLETE
+        self.place("A", 126)
+        self.place("B", 8)
+        QTest.keyClick(self.a, Qt.Key.Key_L)
+        QTest.keyClick(self.b, Qt.Key.Key_L)
+
+    def test_handoff_and_turnaround_keys_preserve_parking_until_both_are_ready(self):
+        self.service_both()
+        self.assertIn("按 H 交给 C", self.labels(self.a))
+        self.assertIn("按 T 辅助掉头", self.labels(self.b))
+
+        before = self.b._camera().forward
+        QTest.keyClick(self.b, Qt.Key.Key_T)
+        self.assertIn("保持驻车，等待 A 车", self.labels(self.b))
+        self.assertLess(sum(a * b for a, b in zip(before, self.b._camera().forward)), 0.0)
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        self.assertTrue(self.simulation.vehicle("B").parking_brake)
+
+        raise_throttle_limit(self.a)
+        QTest.keyPress(self.a, Qt.Key.Key_W)
+        QTest.keyClick(self.a, Qt.Key.Key_H)
+        self.assertIn("C 接班", self.a.windowTitle())
+        self.assertIn("油门上限 0%", self.a._pedal_hint())
+        self.assertIn("按 T 辅助掉头", self.labels(self.a))
+        QTest.keyClick(self.a, Qt.Key.Key_T)
+        QTest.keyRelease(self.a, Qt.Key.Key_W)
+        labels = self.labels(self.a)
+        self.assertIn("会车 2 · 等待让行", labels)
+        self.assertFalse(any("L 装卸" in label for label in labels))
+        self.assertTrue(self.simulation.vehicle("A").parking_brake)
+
+        before = self.simulation.vehicle("B").truck
+        raise_throttle_limit(self.b)
+        QTest.keyPress(self.b, Qt.Key.Key_W)
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        self.advance(20)
+        self.assertFalse(self.simulation.vehicle("B").parking_brake)
+        self.assertEqual(self.simulation.vehicle("B").truck, before)
+        QTest.keyRelease(self.b, Qt.Key.Key_W)
+
+        QTest.keyClick(self.b, Qt.Key.Key_R)
+        self.assertNotIn("C 接班", self.a.windowTitle())
+        self.assertIn("首程进度", self.labels(self.a))
+
+    def test_return_guidance_switches_bay_roles_and_displays_independent_arrivals(self):
+        self.service_both()
+        QTest.keyClick(self.a, Qt.Key.Key_H)
+        QTest.keyClick(self.a, Qt.Key.Key_T)
+        QTest.keyClick(self.b, Qt.Key.Key_T)
+        self.simulation.passing_phase = BayPassingPhase.READY_TO_PASS
+        self.assertIn("保持停稳，等 C 车通过", self.labels(self.b))
+        self.assertIn("按 P 解除驻车后通行", self.labels(self.a))
+
+        self.simulation.passing_phase = BayPassingPhase.COMPLETE
+        self.place("A", 8, parking_brake=False)
+        self.place("B", 110, parking_brake=False)
+        self.assertIn("山脚仓库 · 整车已入站", self.labels(self.a))
+        self.assertIn("按 P 驻车", self.labels(self.a))
+        QTest.keyClick(self.a, Qt.Key.Key_P)
+        self.assertIn("整轮完成", self.labels(self.a))
+        b_labels = self.labels(self.b)
+        self.assertIn("✓ C 已回场", b_labels)
+        self.assertIn("○ B 载货上山", b_labels)
+        self.assertIn("按 W 继续进站", b_labels)
+
+        self.place("B", 126, parking_brake=False)
+        QTest.keyClick(self.b, Qt.Key.Key_P)
+        self.assertIn("✓ B 到站待卸", self.labels(self.a))
+        self.assertIn("整轮完成", self.labels(self.b))
+
+        QTest.keyClick(self.a, Qt.Key.Key_P)
+        self.assertFalse(self.simulation.vehicle("A").parking_brake)
+        self.assertIn("C 已完成山脚回场", self.labels(self.a))
+
+    def test_c_return_reports_a_b_collision_that_prevents_completion(self):
+        self.service_both()
+        QTest.keyClick(self.a, Qt.Key.Key_H)
+        QTest.keyClick(self.a, Qt.Key.Key_T)
+        QTest.keyClick(self.b, Qt.Key.Key_T)
+        self.simulation.passing_phase = BayPassingPhase.COMPLETE
+        self.place("A", 8, parking_brake=False)
+        self.simulation._vehicles["B"] = replace(self.simulation.vehicle("B"), collision="guardrail")
+
+        QTest.keyClick(self.a, Qt.Key.Key_P)
+        labels = self.labels(self.a)
+        self.assertIn("C 已回场", labels)
+        self.assertIn("B 车发生碰撞，按 R 重开", labels)
+        self.assertNotIn("整轮完成", labels)
 
 
 class TestTwinMountainWindows(unittest.TestCase):

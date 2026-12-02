@@ -107,10 +107,12 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
     """Replay the fixed-bay exercise with the same simulation as the windows."""
     road = simulation.road
     hold = DriveInput(0, 1, 0)
+    uphill_id, downhill_id = ("B", "A") if simulation.returning else ("A", "B")
     phases = [simulation.passing_phase]
 
-    def advance(a_controls: DriveInput = hold, b_controls: DriveInput = hold) -> None:
-        simulation.step(a_controls, b_controls, MAX_STEP_S)
+    def advance(uphill_controls: DriveInput = hold, downhill_controls: DriveInput = hold) -> None:
+        controls = (downhill_controls, uphill_controls) if simulation.returning else (uphill_controls, downhill_controls)
+        simulation.step(*controls, MAX_STEP_S)
         phase = simulation.passing_phase
         if phase != phases[-1]:
             phases.append(phase)
@@ -122,63 +124,64 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
         for truck_id in ("A", "B"):
             simulation.toggle_parking_brake(truck_id)
         for _ in range(round(80.0 / MAX_STEP_S)):
-            a = simulation.vehicle("A")
-            if a.collision or a.truck.s_m >= road.bay_start_m - 7.0:
+            uphill = simulation.vehicle(uphill_id)
+            if uphill.collision or uphill.truck.s_m >= road.bay_start_m - 7.0:
                 break
-            advance(_follow_lane(road, a.truck, 1, 2.2))
+            advance(_follow_lane(road, uphill.truck, 1, 2.2))
 
     for _ in range(round(12.0 / MAX_STEP_S)):
         advance()
-    waiting = simulation.vehicle("B").truck
+    waiting = simulation.vehicle(downhill_id).truck
     waited = waiting.speed_mps == 0 and waiting.s_m >= road.bay_end_m
 
     for _ in range(round(30.0 / MAX_STEP_S)):
-        a = simulation.vehicle("A")
-        if a.collision or a.truck.s_m >= park_station_m:
+        uphill = simulation.vehicle(uphill_id)
+        if uphill.collision or uphill.truck.s_m >= park_station_m:
             break
-        target = road.at(a.truck.s_m + 5.0)
+        target = road.at(uphill.truck.s_m + 5.0)
         fraction = max(0.0, min(1.0, (target.s_m - entry_m) / (park_station_m - 1.0 - entry_m)))
         blend = 0.5 * (1.0 - cos(pi * fraction))
         lateral_m = PLAYER_LATERAL_M + (parked_lateral_m - PLAYER_LATERAL_M) * blend
-        steering = _steer_toward(a.truck, *target.offset_xy(lateral_m))
-        throttle = float(a.truck.speed_mps < 1.35)
-        brake = max(0.0, min(1.0, (a.truck.speed_mps - 1.40) * 3.0))
+        steering = _steer_toward(uphill.truck, *target.offset_xy(lateral_m))
+        throttle = float(uphill.truck.speed_mps < 1.35)
+        brake = max(0.0, min(1.0, (uphill.truck.speed_mps - 1.40) * 3.0))
         advance(DriveInput(throttle, brake, steering))
 
     for _ in range(round(60.0 / MAX_STEP_S)):
-        a, b = simulation.vehicle("A"), simulation.vehicle("B")
-        if a.collision or b.collision:
+        uphill, downhill = simulation.vehicle(uphill_id), simulation.vehicle(downhill_id)
+        if uphill.collision or downhill.collision:
             break
         phase = simulation.passing_phase
         if phase is BayPassingPhase.READY_TO_MERGE:
             break
-        b_controls = hold
+        downhill_controls = hold
         if simulation.ai_truck is None and phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
-            target = road.at(b.truck.s_m - 4.0)
-            steer = _steer_toward(b.truck, *target.offset_xy(-PLAYER_LATERAL_M))
-            throttle = float(b.truck.speed_mps < 1.15)
-            brake = max(0.0, min(1.0, (b.truck.speed_mps - 1.20) * 3.0))
-            b_controls = DriveInput(throttle, brake, steer)
-        advance(b_controls=b_controls)
+            target = road.at(downhill.truck.s_m - 4.0)
+            steer = _steer_toward(downhill.truck, *target.offset_xy(-PLAYER_LATERAL_M))
+            throttle = float(downhill.truck.speed_mps < 1.15)
+            brake = max(0.0, min(1.0, (downhill.truck.speed_mps - 1.20) * 3.0))
+            downhill_controls = DriveInput(throttle, brake, steer)
+        advance(downhill_controls=downhill_controls)
 
-    parked_a, passing_b = simulation.vehicle("A").truck, simulation.vehicle("B").truck
+    parked = simulation.vehicle(uphill_id).truck
+    passed_truck = simulation.vehicle(downhill_id).truck
     if simulation.passing_phase is BayPassingPhase.READY_TO_MERGE:
         for _ in range(round(20.0 / MAX_STEP_S)):
-            a = simulation.vehicle("A").truck
-            target = road.at(a.s_m + 4.0)
-            fraction = max(0.0, min(1.0, (target.s_m - parked_a.s_m) / 11.0))
+            uphill_truck = simulation.vehicle(uphill_id).truck
+            target = road.at(uphill_truck.s_m + 4.0)
+            fraction = max(0.0, min(1.0, (target.s_m - parked.s_m) / 11.0))
             blend = 0.5 * (1.0 - cos(pi * fraction))
-            lateral_m = parked_a.lateral_m + (PLAYER_LATERAL_M - parked_a.lateral_m) * blend
-            steering = _steer_toward(a, *target.offset_xy(lateral_m))
-            throttle = float(a.speed_mps < 1.20)
-            brake = max(0.0, min(1.0, (a.speed_mps - 1.25) * 3.0))
+            lateral_m = parked.lateral_m + (PLAYER_LATERAL_M - parked.lateral_m) * blend
+            steering = _steer_toward(uphill_truck, *target.offset_xy(lateral_m))
+            throttle = float(uphill_truck.speed_mps < 1.20)
+            brake = max(0.0, min(1.0, (uphill_truck.speed_mps - 1.25) * 3.0))
             advance(DriveInput(throttle, brake, steering))
             if simulation.passing_phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
                 break
 
     clearance = simulation.closest_clearance_m
     passed = (
-        waited and parked_a.speed_mps == 0 and parked_a.s_m >= park_station_m
+        waited and parked.speed_mps == 0 and parked.s_m >= park_station_m
         and phases == [
             BayPassingPhase.WAITING,
             BayPassingPhase.READY_TO_PASS,
@@ -189,12 +192,12 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
         and clearance is not None and clearance > 0
     )
     print(f"Bay practice: {'passed' if passed else 'failed'}")
-    print(f"Truck B waited near s={waiting.s_m:.2f} m at {waiting.speed_mps:.2f} m/s")
-    print(f"Truck A parked at s={parked_a.s_m:.2f} m, lateral={parked_a.lateral_m:.2f} m")
-    print(f"Truck B after passing: s={passing_b.s_m:.2f} m")
+    print(f"Truck {downhill_id} waited near s={waiting.s_m:.2f} m at {waiting.speed_mps:.2f} m/s")
+    print(f"Truck {uphill_id} parked at s={parked.s_m:.2f} m, lateral={parked.lateral_m:.2f} m")
+    print(f"Truck {downhill_id} after passing: s={passed_truck.s_m:.2f} m")
     print("Passing phases: " + " -> ".join(str(phase) for phase in phases))
     if simulation.passing_phase is BayPassingPhase.COMPLETE:
-        print(f'Truck A merged at s={simulation.vehicle("A").truck.s_m:.2f} m')
+        print(f"Truck {uphill_id} merged at s={simulation.vehicle(uphill_id).truck.s_m:.2f} m")
     if clearance is not None:
         print(f"Minimum vehicle clearance: {clearance:.3f} m")
     a, b = simulation.vehicle("A"), simulation.vehicle("B")
@@ -203,12 +206,9 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
     return 0 if passed else 1
 
 
-def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
-    if _show_bay_check(simulation):
-        print("Transport practice: failed at the passing bay")
-        return 1
-
+def _drive_to_stations(simulation: MountainTrafficSimulation) -> None:
     hold = DriveInput(0, 1, 0)
+    a_direction = -1 if simulation.returning else 1
     for _ in range(round(100.0 / MAX_STEP_S)):
         a, b = simulation.vehicle("A"), simulation.vehicle("B")
         if a.collision or b.collision:
@@ -217,10 +217,17 @@ def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
         b_at_station = simulation.in_destination("B")
         if a_at_station and b_at_station and a.truck.speed_mps == b.truck.speed_mps == 0.0:
             break
-        a_controls = hold if a_at_station else _follow_lane(simulation.road, a.truck, 1, 2.2)
-        b_controls = hold if b_at_station else _follow_lane(simulation.road, b.truck, -1, 2.2)
+        a_controls = hold if a_at_station else _follow_lane(simulation.road, a.truck, a_direction, 2.2)
+        b_controls = hold if b_at_station else _follow_lane(simulation.road, b.truck, -a_direction, 2.2)
         simulation.step(a_controls, b_controls, MAX_STEP_S)
 
+
+def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
+    if _show_bay_check(simulation):
+        print("Transport practice: failed at the passing bay")
+        return 1
+
+    _drive_to_stations(simulation)
     for truck_id in ("A", "B"):
         parked = simulation.toggle_parking_brake(truck_id)
         cargo = simulation.service_cargo(truck_id)
@@ -229,6 +236,39 @@ def _show_transport_check(simulation: MountainTrafficSimulation) -> int:
 
     complete = simulation.transport_complete
     print(f"Transport practice: {'passed' if complete else 'failed'}")
+    if not complete:
+        return 1
+    return _show_return_check(simulation) if simulation.round_trip else 0
+
+
+def _show_return_check(simulation: MountainTrafficSimulation) -> int:
+    handoff = simulation.handoff("A")
+    if simulation.driver("A") != "C":
+        print(f"Round trip: handoff failed ({handoff})")
+        return 1
+    print("Handoff: A -> C (truck A parked)")
+    for truck_id in ("A", "B"):
+        outcome = simulation.prepare_return(truck_id)
+        if not simulation.vehicle(truck_id).turned_for_return:
+            print(f"Round trip: truck {truck_id} could not turn ({outcome})")
+            return 1
+        print(f"Truck {truck_id} turned at the station and remains parked")
+
+    if not simulation.returning or _show_bay_check(simulation):
+        print("Round trip: failed at the second passing bay encounter")
+        return 1
+    _drive_to_stations(simulation)
+    for truck_id in ("A", "B"):
+        simulation.toggle_parking_brake(truck_id)
+
+    a, b = simulation.vehicle("A"), simulation.vehicle("B")
+    if simulation.round_trip_complete:
+        print(f"Driver C returned to warehouse at s={a.truck.s_m:.2f} m and parked empty")
+    worksite_reached = simulation.in_destination("B") and b.parking_brake and b.loaded and not b.collision
+    if worksite_reached:
+        print(f"Truck B reached worksite loaded at s={b.truck.s_m:.2f} m and parked")
+    complete = simulation.round_trip_complete and worksite_reached
+    print(f"Round trip: {'passed' if complete else 'failed'}")
     return 0 if complete else 1
 
 
@@ -254,7 +294,12 @@ def main() -> int:
         "--transport-demo", action="store_true",
         help="run the local two-truck trip between the warehouse and the worksite",
     )
+    parser.add_argument(
+        "--round-trip", action="store_true", help="add a station handoff and return leg to --transport-demo",
+    )
     args = parser.parse_args()
+    if args.round_trip and not args.transport_demo:
+        parser.error("--round-trip requires --transport-demo")
     if args.transport_demo and (args.bay_practice or args.two_windows):
         parser.error("--transport-demo already opens two windows and starts at the stations")
     two_windows = args.two_windows or args.transport_demo
@@ -276,6 +321,7 @@ def main() -> int:
             ai_truck = "B"
         simulation = MountainTrafficSimulation(
             road, ai_truck=ai_truck, bay_practice=bay_practice, transport_demo=args.transport_demo,
+            round_trip=args.round_trip,
         )
         if args.check:
             if args.transport_demo:

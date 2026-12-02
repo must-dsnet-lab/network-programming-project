@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan2, ceil, cos, hypot, isfinite, sin
+from math import atan, atan2, ceil, cos, hypot, isfinite, sin
 from typing import Literal
 
 from rover.core.driving import DriveInput
@@ -19,11 +19,13 @@ from rover.core.mountain_simulation import (
     _footprint,
     _reverse_footprint_within_ends,
     _road_contact,
+    _road_grade,
     _vehicle_clearance,
 )
 
 
 type TruckId = Literal["A", "B"]
+type DriverId = Literal["A", "B", "C"]
 
 AI_LOOKAHEAD_M = 6.0
 AI_CRUISE_MPS = 2.4
@@ -55,6 +57,14 @@ class TransportAction(StrEnum):
     ALREADY_SERVICED = "already_serviced"
     LOADED = "loaded"
     UNLOADED = "unloaded"
+    HANDED_OFF = "handed_off"
+    TURNED_AROUND = "turned_around"
+    CARGO_REQUIRED = "cargo_required"
+    HANDOFF_REQUIRED = "handoff_required"
+    ALREADY_HANDED_OFF = "already_handed_off"
+    ALREADY_TURNED_AROUND = "already_turned_around"
+    WAITING_FOR_RETURN = "waiting_for_return"
+    ALIGN_WITH_ROAD = "align_with_road"
     INACTIVE = "inactive"
 
 
@@ -72,6 +82,7 @@ class TrafficVehicle:
     finished: bool = False
     parking_brake: bool = False
     cargo_serviced: bool = False
+    turned_for_return: bool = False
 
     @property
     def stopped_by_scene(self) -> bool:
@@ -79,18 +90,22 @@ class TrafficVehicle:
 
 
 class MountainTrafficSimulation:
-    """Use one pre-step snapshot to advance A uphill and B downhill."""
+    """Advance both trucks from one snapshot on the shared road."""
 
     def __init__(
         self, road: MountainRoad | None = None, *,
-        ai_truck: TruckId | None = None, bay_practice: bool = False, transport_demo: bool = False,
+        ai_truck: TruckId | None = None, bay_practice: bool = False,
+        transport_demo: bool = False, round_trip: bool = False,
     ) -> None:
         if ai_truck not in (None, "A", "B"):
             raise ValueError("ai_truck must be A, B, or None")
+        if round_trip and (not transport_demo or ai_truck is not None):
+            raise ValueError("round_trip requires a manual transport demo")
         self.road = prototype_road() if road is None else road
         self.ai_truck = ai_truck
         self.bay_practice = bay_practice
         self.transport_demo = transport_demo
+        self.round_trip = round_trip
         self.reset()
 
     def reset(self) -> None:
@@ -115,6 +130,9 @@ class MountainTrafficSimulation:
             ),
         }
         self.elapsed_s = 0.0
+        self.returning = False
+        self._handed_off_to_c = False
+        self._round_trip_complete = False
         self.closest_clearance_m: float | None = None
         self.passing_phase: BayPassingPhase | None = (
             BayPassingPhase.WAITING if self.bay_practice or self.transport_demo else None
@@ -125,6 +143,12 @@ class MountainTrafficSimulation:
     def vehicle(self, vehicle_id: TruckId) -> TrafficVehicle:
         return self._vehicles[vehicle_id]
 
+    def driver(self, vehicle_id: TruckId) -> DriverId:
+        return "C" if vehicle_id == "A" and self._handed_off_to_c else vehicle_id
+
+    def is_uphill(self, vehicle_id: TruckId) -> bool:
+        return (vehicle_id == "A") != self.returning
+
     @property
     def transport_complete(self) -> bool:
         return (
@@ -133,9 +157,13 @@ class MountainTrafficSimulation:
             and self.vehicle("B").cargo_serviced
         )
 
+    @property
+    def round_trip_complete(self) -> bool:
+        return self._round_trip_complete
+
     def destination_zone(self, vehicle_id: TruckId) -> tuple[float, float]:
         zone_length_m = min(DESTINATION_ZONE_M, self.road.length_m / 2)
-        if vehicle_id == "A":
+        if self.is_uphill(vehicle_id):
             return self.road.length_m - zone_length_m, self.road.length_m
         return 0.0, zone_length_m
 
@@ -162,7 +190,7 @@ class MountainTrafficSimulation:
         truck = self.vehicle(vehicle_id).truck
         start_m, end_m = self.destination_zone(vehicle_id)
         corners = self._project_corners(truck)
-        if vehicle_id == "A":
+        if self.is_uphill(vehicle_id):
             remaining_m = start_m - min(corner.point.s_m for corner in corners)
         else:
             remaining_m = max(corner.point.s_m for corner in corners) - end_m
@@ -183,8 +211,12 @@ class MountainTrafficSimulation:
         blocked = self._transport_action_blocked(vehicle)
         if blocked is not None:
             return blocked
+        if vehicle.turned_for_return and not self.returning:
+            return TransportAction.WAITING_FOR_RETURN
         engaged = not vehicle.parking_brake
         self._vehicles[vehicle_id] = replace(vehicle, parking_brake=engaged)
+        if engaged and vehicle_id == "A":
+            self._mark_round_trip_complete()
         return TransportAction.PARKED if engaged else TransportAction.RELEASED
 
     def service_cargo(self, vehicle_id: TruckId) -> TransportAction:
@@ -202,6 +234,77 @@ class MountainTrafficSimulation:
         loaded = vehicle_id == "B"
         self._vehicles[vehicle_id] = replace(vehicle, loaded=loaded, cargo_serviced=True)
         return TransportAction.LOADED if loaded else TransportAction.UNLOADED
+
+    def _return_action_blocked(self, vehicle_id: TruckId) -> TransportAction | None:
+        vehicle = self.vehicle(vehicle_id)
+        blocked = self._transport_action_blocked(vehicle)
+        if blocked is not None:
+            return blocked
+        if not vehicle.cargo_serviced:
+            return TransportAction.CARGO_REQUIRED
+        if not self.in_destination(vehicle_id):
+            return TransportAction.OUTSIDE_STATION
+        if not vehicle.parking_brake:
+            return TransportAction.PARKING_BRAKE_REQUIRED
+        return None
+
+    def handoff(self, vehicle_id: TruckId) -> TransportAction:
+        if not self.round_trip or vehicle_id != "A":
+            return TransportAction.INACTIVE
+        if self._handed_off_to_c:
+            return TransportAction.ALREADY_HANDED_OFF
+        blocked = self._return_action_blocked(vehicle_id)
+        if blocked is not None:
+            return blocked
+        self._handed_off_to_c = True
+        return TransportAction.HANDED_OFF
+
+    def prepare_return(self, vehicle_id: TruckId) -> TransportAction:
+        if not self.round_trip:
+            return TransportAction.INACTIVE
+        vehicle = self.vehicle(vehicle_id)
+        if vehicle.turned_for_return:
+            return TransportAction.ALREADY_TURNED_AROUND
+        blocked = self._return_action_blocked(vehicle_id)
+        if blocked is not None:
+            return blocked
+        if vehicle_id == "A" and not self._handed_off_to_c:
+            return TransportAction.HANDOFF_REQUIRED
+
+        # The short prototype's apron is too narrow for a full turn sweep.
+        # Stage the parked truck on its outbound lane at the same route station.
+        downhill = self.is_uphill(vehicle_id)
+        point = self.road.at(vehicle.truck.s_m)
+        lateral_m = -PLAYER_LATERAL_M if downhill else PLAYER_LATERAL_M
+        turned = _at_road_point(point, lateral_m, vehicle.truck.dimensions, reverse=downhill)
+        turned = replace(turned, pitch_rad=atan(_road_grade(self.road, turned.s_m, turned.heading_rad)))
+        footprint = _footprint(turned)
+        other = self.vehicle("B" if vehicle_id == "A" else "A")
+        if (
+            not self._footprint_in_destination(turned, self._project_corners(turned), *self.destination_zone(vehicle_id))
+            or _road_contact(self.road, footprint) is not None
+            or _vehicle_clearance(footprint, _footprint(other.truck)) == 0.0
+        ):
+            return TransportAction.ALIGN_WITH_ROAD
+
+        self._vehicles[vehicle_id] = replace(vehicle, truck=turned, finished=False, turned_for_return=True)
+        if other.turned_for_return:
+            self.returning = True
+            self.closest_clearance_m = None
+            self.passing_phase = BayPassingPhase.WAITING
+            self._checked_parked_truck = None
+            self._parked_min_station_m = None
+        return TransportAction.TURNED_AROUND
+
+    def _mark_round_trip_complete(self) -> None:
+        a = self.vehicle("A")
+        if (
+            self.returning and self.passing_phase is BayPassingPhase.COMPLETE
+            and not self._round_trip_complete and a.parking_brake
+            and self.vehicle("B").collision is None
+            and a.collision is None and a.truck.speed_mps == 0.0 and self.in_destination("A")
+        ):
+            self._round_trip_complete = True
 
     def halt(self, vehicle_id: TruckId) -> None:
         """Stop this truck at its current pose without removing its footprint."""
@@ -221,7 +324,7 @@ class MountainTrafficSimulation:
         if _road_contact(self.road, footprint) is not None:
             return None
 
-        # Sample B's oriented footprint along the through lane. The extra
+        # Sample the downhill truck's footprint along the through lane. The extra
         # margin covers half a sample interval and the turn at the approach.
         reach_m = LARGE_TRUCK.length_m / 2 + AI_PASS_CLEARANCE_M
         start_m = lower_m - reach_m
@@ -229,8 +332,8 @@ class MountainTrafficSimulation:
         sample_count = ceil(span_m / AI_PASS_SAMPLE_M)
         for index in range(sample_count + 1):
             station_m = start_m + index * span_m / sample_count
-            b = _at_road_point(self.road.at(station_m), -PLAYER_LATERAL_M, LARGE_TRUCK, reverse=True)
-            if _vehicle_clearance(_footprint(b), footprint) < AI_PASS_CLEARANCE_M + AI_PASS_INTERSAMPLE_MARGIN_M:
+            downhill = _at_road_point(self.road.at(station_m), -PLAYER_LATERAL_M, LARGE_TRUCK, reverse=True)
+            if _vehicle_clearance(_footprint(downhill), footprint) < AI_PASS_CLEARANCE_M + AI_PASS_INTERSAMPLE_MARGIN_M:
                 return None
         return lower_m
 
@@ -243,35 +346,38 @@ class MountainTrafficSimulation:
     def _project_corners(self, truck: TruckState) -> tuple[RoadProjection, ...]:
         return tuple(self.road.project(x_m, y_m) for x_m, y_m in _footprint(truck))
 
-    def _update_passing_phase(self, a: TrafficVehicle, b: TrafficVehicle, previous_a_station_m: float) -> None:
+    def _update_passing_phase(
+        self, uphill: TrafficVehicle, downhill: TrafficVehicle, previous_uphill_station_m: float,
+    ) -> None:
         phase = self.passing_phase
         if phase is None or phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
             return
-        if a.collision is not None or b.collision is not None:
+        if uphill.collision is not None or downhill.collision is not None:
             self.passing_phase = BayPassingPhase.ABORTED
             return
 
-        a_sheltered = a.truck.speed_mps == 0.0 and self._parked_min_station(a.truck) is not None
-        if not a_sheltered and phase is not BayPassingPhase.READY_TO_MERGE:
+        sheltered = uphill.truck.speed_mps == 0.0 and self._parked_min_station(uphill.truck) is not None
+        if not sheltered and phase is not BayPassingPhase.READY_TO_MERGE:
             self.passing_phase = BayPassingPhase.WAITING
             return
 
-        b_stations = [projection.point.s_m for projection in self._project_corners(b.truck)]
-        if max(b_stations) < self.road.bay_start_m:
+        downhill_stations = [projection.point.s_m for projection in self._project_corners(downhill.truck)]
+        if max(downhill_stations) < self.road.bay_start_m:
             # A truck already beyond the bay has not completed this encounter
-            # unless it entered the passage while A was safely parked.
+            # unless it entered the passage while the uphill truck was safely stopped.
             if phase not in (BayPassingPhase.PASSING, BayPassingPhase.READY_TO_MERGE):
                 self.passing_phase = BayPassingPhase.WAITING
                 return
             self.passing_phase = BayPassingPhase.READY_TO_MERGE
-            if a.truck.s_m > previous_a_station_m and all(
+            if uphill.truck.s_m > previous_uphill_station_m and all(
                 abs(corner.lateral_m) <= corner.point.width_m / 2
-                for corner in self._project_corners(a.truck)
+                for corner in self._project_corners(uphill.truck)
             ):
                 self.passing_phase = BayPassingPhase.COMPLETE
-        elif not a_sheltered:
+                self._mark_round_trip_complete()
+        elif not sheltered:
             self.passing_phase = BayPassingPhase.WAITING
-        elif min(b_stations) <= self.road.bay_end_m:
+        elif min(downhill_stations) <= self.road.bay_end_m:
             self.passing_phase = BayPassingPhase.PASSING
         else:
             self.passing_phase = BayPassingPhase.READY_TO_PASS
@@ -355,8 +461,9 @@ class MountainTrafficSimulation:
             )
             b_controls = self._ai_controls(b.truck, a.truck, uphill=False, other_moving=driving_a)
 
-        next_a = self._move_vehicle(a, a_controls, dt_s, uphill=True)
-        next_b = self._move_vehicle(b, b_controls, dt_s, uphill=False)
+        a_uphill = self.is_uphill("A")
+        next_a = self._move_vehicle(a, a_controls, dt_s, uphill=a_uphill)
+        next_b = self._move_vehicle(b, b_controls, dt_s, uphill=not a_uphill)
         # The candidate states already hold the previous pose of any truck
         # that hit a road edge, so its held footprint still blocks the other.
         clearance = _vehicle_clearance(_footprint(next_a.truck), _footprint(next_b.truck))
@@ -367,7 +474,10 @@ class MountainTrafficSimulation:
             next_b = replace(b, truck=replace(b.truck, speed_mps=0.0), collision=next_b.collision or "oncoming")
 
         self._vehicles = {"A": next_a, "B": next_b}
-        self._update_passing_phase(next_a, next_b, a.truck.s_m)
+        if a_uphill:
+            self._update_passing_phase(next_a, next_b, a.truck.s_m)
+        else:
+            self._update_passing_phase(next_b, next_a, b.truck.s_m)
         self.elapsed_s += dt_s
 
     def step(self, a_controls: DriveInput, b_controls: DriveInput, dt_s: float) -> None:
