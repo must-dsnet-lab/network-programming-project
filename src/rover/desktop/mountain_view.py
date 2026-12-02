@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from math import atan2, copysign, cos, hypot, pi, radians, remainder, sin, tan, tau
+from time import monotonic_ns
 
 from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
@@ -23,7 +24,9 @@ type Point3 = tuple[float, float, float]
 type StationZone = tuple[float, float, str]
 
 _FRAME_MS = 16
-_MAX_FRAME_CATCHUP_MS = 5 * _FRAME_MS
+_FRAME_NS = _FRAME_MS * 1_000_000
+_MAX_FRAME_STEPS_PER_TICK = 5
+_MAX_FRAME_BACKLOG_NS = 250_000_000
 _SIDE_ARROWS = {Qt.Key.Key_Left, Qt.Key.Key_Right}
 _STEER_KEYS = _SIDE_ARROWS | {Qt.Key.Key_Up, Qt.Key.Key_Down}
 _STEERING_CHORDS = {
@@ -73,6 +76,38 @@ _CHASE_YAW = atan2(1.45, 15.5)
 _CHASE_PITCH = atan2(5.4, hypot(15.5, 1.45))
 _MIN_ORBIT_PITCH, _MAX_ORBIT_PITCH = radians(12), radians(75)
 _ORBIT_RAD_PER_PIXEL = 0.006
+
+
+class _FrameTimer(QTimer):
+    frame_due = Signal()
+
+    def __init__(self, parent: QObject):
+        super().__init__(parent, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
+        self._last_tick_ns: int | None = None
+        self._pending_ns = 0
+        self.timeout.connect(self._tick)
+
+    def start_frames(self) -> None:
+        self.reset_clock()
+        self.start()
+
+    def reset_clock(self) -> None:
+        self._last_tick_ns = monotonic_ns()
+        self._pending_ns = 0
+
+    def _tick(self) -> None:
+        now_ns = monotonic_ns()
+        elapsed_ns = 0 if self._last_tick_ns is None else now_ns - self._last_tick_ns
+        self._last_tick_ns = now_ns
+        # Recover delayed frames over several ticks. A long suspension drops
+        # elapsed time so the trucks cannot leap forward on resume.
+        if elapsed_ns > _MAX_FRAME_BACKLOG_NS:
+            elapsed_ns = _MAX_FRAME_STEPS_PER_TICK * _FRAME_NS
+        pending_ns = min(self._pending_ns + elapsed_ns, _MAX_FRAME_BACKLOG_NS)
+        frames = min(pending_ns // _FRAME_NS, _MAX_FRAME_STEPS_PER_TICK)
+        self._pending_ns = pending_ns - frames * _FRAME_NS
+        for _ in range(frames):
+            self.frame_due.emit()
 
 
 @dataclass
@@ -432,10 +467,12 @@ class MountainWindow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(760, 480)
         self.resize(1080, 680)
-        if animate and not self._shared_clock:
-            self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
-            self._timer.timeout.connect(self.advance_frame)
-            self._timer.start()
+        self._timer = None
+        if not self._shared_clock:
+            self._timer = _FrameTimer(self)
+            self._timer.frame_due.connect(self.advance_frame)
+            if animate:
+                self._timer.start_frames()
 
     def _update_driver_title(self) -> None:
         sim = self.simulation
@@ -612,6 +649,8 @@ class MountainWindow(QWidget):
                 else:
                     self.simulation.reset()
                     self._reset_controls()
+                    if self._timer is not None:
+                        self._timer.reset_clock()
         else:
             super().keyPressEvent(event)
             return
@@ -680,6 +719,8 @@ class MountainWindow(QWidget):
         super().focusOutEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        if self._timer is not None:
+            self._timer.stop()
         if self._shared_clock and isinstance(self.simulation, MountainTrafficSimulation):
             self._clear_active_input()
             self.simulation.halt(self._local_truck)
@@ -1170,13 +1211,10 @@ class _TwoTruckWindows(QObject):
         for window in reversed(self.windows):
             window.show()
         self.windows[0].setFocus(Qt.FocusReason.ActiveWindowFocusReason)
-        self._frame_clock = QElapsedTimer()
-        self._pending_frame_ms = 0
-        self._timer = QTimer(self, interval=_FRAME_MS, timerType=Qt.TimerType.PreciseTimer)
-        self._timer.timeout.connect(self._tick)
+        self._timer = _FrameTimer(self)
+        self._timer.frame_due.connect(self.advance_frame)
         if animate:
-            self._frame_clock.start()
-            self._timer.start()
+            self._timer.start_frames()
 
     def _arrange(self) -> None:
         a, b = self.windows
@@ -1198,17 +1236,6 @@ class _TwoTruckWindows(QObject):
         for window in self.windows:
             window.resize(width, height)
 
-    def _tick(self) -> None:
-        self._advance_elapsed(self._frame_clock.restart())
-
-    def _advance_elapsed(self, elapsed_ms: int) -> None:
-        # A delayed paint can consume more than one timer interval. Bound the
-        # catch-up so a long pause cannot send the trucks lurching forward.
-        self._pending_frame_ms = min(self._pending_frame_ms + elapsed_ms, _MAX_FRAME_CATCHUP_MS)
-        frames, self._pending_frame_ms = divmod(self._pending_frame_ms, _FRAME_MS)
-        for _ in range(frames):
-            self.advance_frame()
-
     def advance_frame(self) -> None:
         a, b = self.windows
         if not (a.isVisible() or b.isVisible()):
@@ -1222,12 +1249,10 @@ class _TwoTruckWindows(QObject):
             window.update()
 
     def reset(self) -> None:
-        self._pending_frame_ms = 0
-        if self._frame_clock.isValid():
-            self._frame_clock.restart()
         self.simulation.reset()
         for window in self.windows:
             window._reset_controls()
+        self._timer.reset_clock()
 
 
 def show_two_truck_windows(simulation: MountainTrafficSimulation, *, animate: bool = True) -> _TwoTruckWindows:

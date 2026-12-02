@@ -322,12 +322,37 @@ class TestTwinMountainWindows(unittest.TestCase):
             self.session.advance_frame()
 
     def test_shared_clock_catches_up_in_fixed_steps_after_a_delayed_paint(self):
-        self.session._advance_elapsed(41)
-        self.assertAlmostEqual(self.simulation.elapsed_s, 0.032)
-        self.session._advance_elapsed(7)
-        self.assertAlmostEqual(self.simulation.elapsed_s, 0.048)
-        self.session._advance_elapsed(1000)
-        self.assertAlmostEqual(self.simulation.elapsed_s, 0.128)
+        with patch("rover.desktop.mountain_view.monotonic_ns",
+                   side_effect=(0, 41_000_000, 48_000_000, 1_048_000_000)):
+            self.session._timer.reset_clock()
+            self.session._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.032)
+            self.session._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.048)
+            self.session._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.128)
+
+    def test_shared_clock_keeps_fractional_milliseconds_and_clears_them_on_restart(self):
+        samples = [i * 16_800_000 for i in range(22)]
+        samples.extend((5_000_000_000, 5_015_999_999, 5_016_000_000))
+        with patch("rover.desktop.mountain_view.monotonic_ns", side_effect=samples):
+            self.session._timer.reset_clock()
+            for _ in range(21):
+                self.session._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.352)
+            QTest.keyClick(self.b, Qt.Key.Key_R)
+            self.session._timer.timeout.emit()
+            self.assertEqual(self.simulation.elapsed_s, 0.0)
+            self.session._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.016)
+
+    def test_shared_clock_catches_up_after_a_slow_frame_without_jumping(self):
+        with patch("rover.desktop.mountain_view.monotonic_ns",
+                   side_effect=(0, 180_000_000, 196_000_000, 212_000_000)):
+            self.session._timer.reset_clock()
+            for elapsed_s in (0.080, 0.160, 0.208):
+                self.session._timer.timeout.emit()
+                self.assertAlmostEqual(self.simulation.elapsed_s, elapsed_s)
 
     def test_both_windows_use_the_same_clock_and_independent_keys(self):
         self.assertTrue(self.a.isVisible() and self.b.isVisible())
@@ -433,6 +458,17 @@ class TestMountainView(unittest.TestCase):
         self.window.resize(960, 600)
         self.window.show()
         self.addCleanup(dispose_widget, self.window)
+
+    def test_single_clock_catches_up_and_retains_remainder_within_catchup_limit(self):
+        with patch("rover.desktop.mountain_view.monotonic_ns",
+                   side_effect=(0, 8_000_000, 88_000_000, 96_000_000)):
+            self.window._timer.reset_clock()
+            self.window._timer.timeout.emit()
+            self.assertEqual(self.simulation.elapsed_s, 0.0)
+            self.window._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.08)
+            self.window._timer.timeout.emit()
+            self.assertAlmostEqual(self.simulation.elapsed_s, 0.096)
 
     def test_startup_throttle_limit_requires_a_shift_tap_before_driving(self):
         start = self.simulation.truck
