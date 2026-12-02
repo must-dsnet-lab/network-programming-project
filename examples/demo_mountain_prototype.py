@@ -150,7 +150,9 @@ def main() -> int:
     parser.add_argument("--solo", action="store_true", help="remove the scripted oncoming small truck")
     parser.add_argument("--empty", action="store_true", help="drive the large truck without aggregate")
     parser.add_argument("--narrow", action="store_true", help="restore the original narrow bend")
-    parser.add_argument("--dual", action="store_true", help="drive two large trucks on the same road")
+    parser.add_argument(
+        "--dual", action="store_true", help="drive two large trucks with AI truck B by default in the window",
+    )
     parser.add_argument("--ai", choices=("A", "B"), help="assign one truck to AI in dual mode")
     parser.add_argument(
         "--bay-practice", action="store_true",
@@ -167,9 +169,10 @@ def main() -> int:
 
     road = prototype_road(narrow=args.narrow)
     if dual:
-        simulation = MountainTrafficSimulation(
-            road, ai_truck="B" if args.bay_practice else args.ai, bay_practice=args.bay_practice,
-        )
+        ai_truck = args.ai
+        if args.bay_practice or (ai_truck is None and not args.check):
+            ai_truck = "B"
+        simulation = MountainTrafficSimulation(road, ai_truck=ai_truck, bay_practice=args.bay_practice)
         if args.check:
             return _show_bay_check(simulation) if args.bay_practice else _show_dual_check(simulation)
     else:

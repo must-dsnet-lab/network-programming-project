@@ -4,6 +4,9 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 
 
+_STEERING_WHEEL_LOCK_DEG = 540.0
+
+
 def wheel_bounds(width: int, height: int) -> QRectF:
     radius = min(70.0, height * 0.105)
     return QRectF(width * 0.34 - radius, height - 91 - radius * 2, radius * 2, radius * 2)
@@ -37,8 +40,12 @@ def draw_cab(
     trim.setColorAt(1, QColor("#111d1f"))
     painter.fillPath(dash, trim)
 
-    _draw_drive_display(painter, width, height, throttle, throttle_limit, gear)
-    _draw_wheel(painter, wheel_bounds(width, height), steering, draggable)
+    bounds = wheel_bounds(width, height)
+    steering_deg = steering * _STEERING_WHEEL_LOCK_DEG if draggable else 0.0
+    if draggable:
+        _draw_drive_display(painter, width, height, throttle, throttle_limit, gear)
+        _draw_steering_readout(painter, bounds, steering_deg)
+    _draw_wheel(painter, bounds, steering_deg, draggable)
     painter.restore()
 
 
@@ -79,7 +86,28 @@ def _draw_drive_display(
     painter.fillRect(QRectF(limit_x - 0.5, track.top() - 2, 1.5, track.height() + 4), QColor("#e4b46e"))
 
 
-def _draw_wheel(painter: QPainter, bounds: QRectF, steering: float, draggable: bool) -> None:
+def _steering_label(steering_deg: float) -> str:
+    degrees = abs(steering_deg)
+    if degrees < 0.5:
+        return "方向盘居中"
+    side = "左" if steering_deg > 0 else "右"
+    return f"{side} {degrees / 360:.2f} 圈 · {degrees:.0f}°"
+
+
+def _draw_steering_readout(painter: QPainter, bounds: QRectF, steering_deg: float) -> None:
+    pill = QRectF(bounds.left() - 147, bounds.bottom() - 31, 132, 26)
+    painter.setPen(QPen(QColor("#566462"), 1))
+    painter.setBrush(QColor("#172224"))
+    painter.drawRoundedRect(pill, 6, 6)
+    font = QFont("Microsoft YaHei UI")
+    font.setPixelSize(13)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#b6c0bb" if abs(steering_deg) < 0.5 else "#f2cd8d"))
+    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, _steering_label(steering_deg))
+
+
+def _draw_wheel(painter: QPainter, bounds: QRectF, steering_deg: float, draggable: bool) -> None:
     hub = bounds.center()
     radius = bounds.width() / 2
     painter.translate(hub)
@@ -88,7 +116,7 @@ def _draw_wheel(painter: QPainter, bounds: QRectF, steering: float, draggable: b
     painter.drawPolygon(QPolygonF([QPointF(-9, 5), QPointF(9, 5), QPointF(16, radius + 8),
                                     QPointF(-16, radius + 8)]))
     # Positive steering turns left in the road model and counterclockwise on screen.
-    painter.rotate(-540.0 * steering)
+    painter.rotate(-steering_deg)
     ring = QRectF(-radius, -radius, radius * 2, radius * 2)
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(QColor("#10191b"), 13))
