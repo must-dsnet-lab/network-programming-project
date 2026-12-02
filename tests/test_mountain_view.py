@@ -328,7 +328,7 @@ class TestMountainView(unittest.TestCase):
             self.assertEqual(step.call_args.args[0].throttle, 0)
             QTest.keyRelease(self.window, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
 
-    def test_shift_taps_raise_five_powered_levels_and_holds_lower_to_zero(self):
+    def test_shift_taps_raise_five_powered_levels_and_one_hold_lowers_to_zero(self):
         with patch.object(self.simulation, "step") as step:
             QTest.keyPress(self.window, Qt.Key.Key_W)
             for target in (0.2, 0.4, 0.6, 0.8, 1.0, 1.0):
@@ -337,14 +337,14 @@ class TestMountainView(unittest.TestCase):
                     self.window.advance_frame()
                 self.assertEqual(step.call_args.args[0].throttle, target)
 
-            for target in (0.8, 0.6, 0.4, 0.2, 0.0, 0.0):
-                QTest.keyPress(self.window, Qt.Key.Key_Shift)
-                QTest.qWait(550)
+            QTest.keyPress(self.window, Qt.Key.Key_Shift)
+            for delay_ms, target in ((550, 0.8), (300, 0.6), (300, 0.4), (300, 0.2), (300, 0.0), (350, 0.0)):
+                QTest.qWait(delay_ms)
                 self.window.advance_frame()
                 self.assertEqual(step.call_args.args[0].throttle, target)
-                QTest.keyRelease(self.window, Qt.Key.Key_Shift)
-                self.window.advance_frame()
-                self.assertEqual(step.call_args.args[0].throttle, target)
+            QTest.keyRelease(self.window, Qt.Key.Key_Shift)
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].throttle, 0.0)
 
             QTest.keyClick(self.window, Qt.Key.Key_Shift)
             for _ in range(15):
@@ -360,6 +360,19 @@ class TestMountainView(unittest.TestCase):
             QTest.keyRelease(self.window, Qt.Key.Key_W)
             self.window.advance_frame()
             self.assertEqual(step.call_args.args[0].throttle, 0)
+
+    def test_releasing_shift_mid_hold_stops_repeating_without_raising_limit(self):
+        raise_throttle_limit(self.window)
+        QTest.keyPress(self.window, Qt.Key.Key_Shift)
+        QTest.qWait(550)
+        QTest.keyRelease(self.window, Qt.Key.Key_Shift)
+        QTest.qWait(350)
+        with patch.object(self.simulation, "step") as step:
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            for _ in range(60):
+                self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].throttle, 0.8)
+            QTest.keyRelease(self.window, Qt.Key.Key_W)
 
     def test_d_is_default_and_experimental_gears_remain_available(self):
         with patch.object(self.simulation, "step") as step:
@@ -378,6 +391,7 @@ class TestMountainView(unittest.TestCase):
             QTest.qWait(550)
             self.app.sendEvent(self.window, repeat)
             self.app.sendEvent(self.window, QFocusEvent(QEvent.Type.FocusOut))
+            QTest.qWait(350)
             QTest.keyRelease(self.window, Qt.Key.Key_Shift)
             self.app.sendEvent(self.window, repeat)
             QTest.keyPress(self.window, Qt.Key.Key_W)

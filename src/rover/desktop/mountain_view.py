@@ -35,6 +35,7 @@ _GEAR_KEYS = {
     Qt.Key.Key_3: MountainGear.THIRD,
 }
 _SHIFT_HOLD_MS = 500
+_SHIFT_REPEAT_MS = 300
 _THROTTLE_STEP_PCT = 20
 _KEYBOARD_STEER_PER_S = 0.8
 _STEER_RETURN_GAIN = 2.8
@@ -320,8 +321,9 @@ class MountainWindow(QWidget):
         self._wheel_drag_origin = 0.0
         self._controls = _DriverControls()
         self._shift_held = QElapsedTimer()
-        self._shift_timer = QTimer(self, interval=_SHIFT_HOLD_MS, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
-        self._shift_timer.timeout.connect(self._lower_throttle_limit)
+        self._shift_hold_triggered = False
+        self._shift_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self._shift_timer.timeout.connect(self._repeat_throttle_reduction)
         self._sections, points = _road_scene(simulation.road)
         bounds = tuple((min(axis), max(axis)) for axis in zip(*points))
         self._scene_center = tuple((low + high) / 2 for low, high in bounds)
@@ -381,12 +383,16 @@ class MountainWindow(QWidget):
         controls.throttle = min(controls.throttle, controls.throttle_limit_pct / 100)
         self.update()
 
-    def _lower_throttle_limit(self) -> None:
+    def _repeat_throttle_reduction(self) -> None:
+        self._shift_hold_triggered = True
         self._adjust_throttle_limit(-_THROTTLE_STEP_PCT)
+        if self._controls.throttle_limit_pct > 0:
+            self._shift_timer.start(_SHIFT_REPEAT_MS)
 
     def _cancel_shift(self) -> None:
         self._shift_timer.stop()
         self._shift_held.invalidate()
+        self._shift_hold_triggered = False
 
     def _in_cab(self) -> bool:
         return self._first_person and not self._overhead
@@ -400,7 +406,7 @@ class MountainWindow(QWidget):
     def _pedal_hint(self) -> str:
         return (
             f"W/S 前进/倒车   空格 制动   油门上限 {self._controls.throttle_limit_pct}%"
-            "   Shift 点按升/长按 0.5 秒降"
+            "   Shift 点按升/长按连降"
         )
 
     def _viewed_truck(self) -> TruckState:
@@ -444,7 +450,7 @@ class MountainWindow(QWidget):
         elif key == Qt.Key.Key_Shift:
             if not event.isAutoRepeat() and not self._shift_held.isValid():
                 self._shift_held.start()
-                self._shift_timer.start()
+                self._shift_timer.start(_SHIFT_HOLD_MS)
         elif key in _GEAR_KEYS:
             if not event.isAutoRepeat():
                 self._controls.gear = _GEAR_KEYS[key]
@@ -488,7 +494,7 @@ class MountainWindow(QWidget):
             event.accept()
         elif event.key() == Qt.Key.Key_Shift:
             if not event.isAutoRepeat() and self._shift_held.isValid():
-                if self._shift_timer.isActive():
+                if not self._shift_hold_triggered:
                     # Release can arrive before the timer callback when painting takes longer than a frame.
                     held_long = self._shift_held.elapsed() >= _SHIFT_HOLD_MS
                     change = -_THROTTLE_STEP_PCT if held_long else _THROTTLE_STEP_PCT
