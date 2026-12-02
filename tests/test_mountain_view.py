@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import replace
 from math import hypot, remainder, tau
+from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QPoint, Qt
 from PySide6.QtGui import QFocusEvent, QKeyEvent
@@ -167,7 +168,8 @@ class TestMountainView(unittest.TestCase):
         self._orbit(0, -100)
         self.assertNotEqual(self._scene(), turned)
         self.assertEqual(self.simulation.truck, truck)
-        self.window.advance_frame()
+        for _ in range(12):
+            self.window.advance_frame()
         QTest.keyRelease(self.window, Qt.Key.Key_W)
         self.assertGreater(self.simulation.truck.s_m, truck.s_m)
 
@@ -211,6 +213,48 @@ class TestMountainView(unittest.TestCase):
         loaded = self._scene()
         self.simulation.loaded = False
         self.assertNotEqual(loaded, self._scene(), "cargo must be visible from uphill")
+
+    def test_keyboard_wheel_and_pedal_apply_partial_input_before_full_travel(self):
+        with patch.object(self.simulation, "step") as step:
+            QTest.keyPress(self.window, Qt.Key.Key_W)
+            QTest.keyPress(self.window, Qt.Key.Key_A)
+            self.window.advance_frame()
+            first = step.call_args.args[0]
+            self.assertGreater(first.steering, 0)
+            self.assertLess(first.steering, 0.1)
+            self.assertGreater(first.throttle, 0)
+            self.assertLess(first.throttle, 0.1)
+            for _ in range(20):
+                self.window.advance_frame()
+            held = step.call_args.args[0]
+            self.assertLess(first.steering, held.steering)
+            self.assertLess(first.throttle, held.throttle)
+            QTest.keyRelease(self.window, Qt.Key.Key_A)
+            QTest.keyRelease(self.window, Qt.Key.Key_W)
+            self.window.advance_frame()
+            released = step.call_args.args[0]
+            self.assertGreater(released.steering, 0)
+            self.assertLess(released.steering, held.steering)
+            self.assertEqual(released.throttle, 0)
+
+    def test_gear_and_throttle_limit_change_the_driving_input(self):
+        QTest.keyClick(self.window, Qt.Key.Key_1)
+        for _ in range(5):
+            QTest.keyClick(self.window, Qt.Key.Key_Minus)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        with patch.object(self.simulation, "step") as step:
+            for _ in range(60):
+                self.window.advance_frame()
+            limited = step.call_args.args[0]
+            self.assertEqual(limited.gear, "1")
+            self.assertAlmostEqual(limited.throttle, 0.5)
+            QTest.keyClick(self.window, Qt.Key.Key_N)
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].gear, "N")
+            QTest.keyClick(self.window, Qt.Key.Key_G)
+            self.window.advance_frame()
+            self.assertEqual(step.call_args.args[0].gear, "D")
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
 
     def test_cab_uses_truck_heading_and_hides_own_exterior(self):
         chase = self._scene()
@@ -372,6 +416,22 @@ class TestMountainTrafficView(unittest.TestCase):
         self._drive(self.window, Qt.Key.Key_Enter)
         QTest.keyRelease(self.window, Qt.Key.Key_Down)
         self.assertEqual(self.simulation.vehicle("B").truck.speed_mps, 0.0)
+
+    def test_selected_truck_gear_and_throttle_limit_do_not_change_other_truck(self):
+        QTest.keyClick(self.window, Qt.Key.Key_Tab)
+        QTest.keyClick(self.window, Qt.Key.Key_2)
+        for _ in range(5):
+            QTest.keyClick(self.window, Qt.Key.Key_Minus)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        QTest.keyPress(self.window, Qt.Key.Key_Up)
+        with patch.object(self.simulation, "step") as step:
+            for _ in range(70):
+                self.window.advance_frame()
+            a, b, _ = step.call_args.args
+        QTest.keyRelease(self.window, Qt.Key.Key_Up)
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        self.assertEqual((a.gear, b.gear), ("D", "2"))
+        self.assertEqual((a.throttle, b.throttle), (1.0, 0.5))
 
     def test_tab_enters_chase_and_switches_the_followed_truck(self):
         self.window.show()

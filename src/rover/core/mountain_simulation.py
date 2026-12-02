@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from math import atan, ceil, cos, hypot, isfinite, pi, remainder, sin, tau
 
 from rover.core.driving import DriveInput
@@ -20,21 +21,41 @@ REVERSE_SPEED_MPS = 1.25
 EMPTY_ACCEL_MPS2 = 2.4
 COAST_DECEL_MPS2 = 0.24
 BRAKE_DECEL_MPS2 = 3.6
+DOWNSHIFT_DECEL_MPS2 = 1.2
 
 type Point = tuple[float, float]
 type Footprint = tuple[Point, ...]
 
 
+class MountainGear(StrEnum):
+    AUTO = "D"
+    NEUTRAL = "N"
+    FIRST = "1"
+    SECOND = "2"
+    THIRD = "3"
+
+
+# Traction factors and speed limits tuned for the low-speed prototype.
+_FORWARD_GEARS = {
+    MountainGear.FIRST: (1.32, 2.0),
+    MountainGear.SECOND: (1.06, 3.4),
+    MountainGear.THIRD: (0.78, DRIVE_SPEED_MPS),
+}
+
+
 @dataclass(frozen=True)
 class MountainDriveInput(DriveInput):
-    """Local mountain-road controls with a requested travel direction."""
+    """Local mountain-road controls with a requested direction and forward gear."""
 
     reverse: bool = False
+    gear: MountainGear = MountainGear.AUTO
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if type(self.reverse) is not bool:
             raise ValueError("reverse must be a boolean")
+        if not isinstance(self.gear, MountainGear):
+            raise ValueError("gear must be a MountainGear")
 
 
 @dataclass(frozen=True)
@@ -149,9 +170,12 @@ def _reverse_footprint_within_ends(road: MountainRoad, truck: TruckState) -> boo
 def _drive_truck(
     road: MountainRoad, truck: TruckState, controls: DriveInput, dt_s: float, *, loaded: bool,
 ) -> TruckState:
-    requested_reverse = isinstance(controls, MountainDriveInput) and controls.reverse
+    local_controls = controls if isinstance(controls, MountainDriveInput) else None
+    requested_reverse = local_controls is not None and local_controls.reverse
     reversing = truck.reversing if truck.speed_mps > 0.0 else requested_reverse
-    if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or controls.brake > 0.0):
+    gear = local_controls.gear if local_controls is not None and not reversing else MountainGear.AUTO
+    can_apply_throttle = controls.brake == 0.0 and gear is not MountainGear.NEUTRAL
+    if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or not can_apply_throttle):
         return truck if reversing == truck.reversing else replace(truck, reversing=reversing)
 
     direction = -1.0 if reversing else 1.0
@@ -159,10 +183,28 @@ def _drive_truck(
     mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if loaded else 0.0)
     # While changing direction, coast or apply the driver's brake until
     # stationary. Opposite-direction input never accelerates the current gear.
-    drive_enabled = controls.brake == 0.0 and requested_reverse == reversing
-    motive_acceleration = controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg if drive_enabled else 0.0
-    acceleration = motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2 - 9.81 * grade
+    drive_enabled = can_apply_throttle and requested_reverse == reversing
     speed_limit = REVERSE_SPEED_MPS if reversing else DRIVE_SPEED_MPS
+    traction_factor = 1.0
+    engine_drag_mps2 = 0.0
+    gear_limits = _FORWARD_GEARS.get(gear)
+    if gear_limits is not None:
+        traction_factor, gear_speed_mps = gear_limits
+        if truck.speed_mps > gear_speed_mps:
+            drive_enabled = False
+            engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
+        # A downshift reduces speed through drag over time before the new
+        # gear's speed limit can take effect.
+        speed_limit = max(truck.speed_mps, gear_speed_mps)
+
+    motive_acceleration = (
+        controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg * traction_factor
+        if drive_enabled else 0.0
+    )
+    acceleration = (
+        motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2
+        - 9.81 * grade - engine_drag_mps2
+    )
     speed = max(0.0, min(speed_limit, truck.speed_mps + acceleration * dt_s))
     distance = direction * (truck.speed_mps + speed) * dt_s / 2
     half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)

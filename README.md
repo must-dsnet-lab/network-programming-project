@@ -69,7 +69,7 @@
 
 ### 期末三维盘山小样
 
-通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`F` 进入驾驶室，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`F` 进入带后视镜的驾驶室，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
 
 加 `--dual` 可在同一台电脑上驾驶两辆大货车。加 `--ai A` 或 `--ai B` 可指定由 AI 驾驶的车辆。`--bay-practice` 从会车湾附近开始练习。 [双车键位与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型)
 

@@ -5,7 +5,7 @@ from dataclasses import replace
 from examples.demo_mountain_prototype import run_reference_drive
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import prototype_road
-from rover.core.mountain_simulation import MountainDriveInput, MountainSimulation, _footprint
+from rover.core.mountain_simulation import MountainDriveInput, MountainGear, MountainSimulation, _footprint
 
 
 class TestMountainSimulation(unittest.TestCase):
@@ -161,6 +161,70 @@ class TestMountainSimulation(unittest.TestCase):
         stopped = simulation.truck
         simulation.step(DriveInput(1, 0, 0), 0.1)
         self.assertEqual(simulation.truck, stopped)
+
+    def test_first_gear_launches_faster_and_third_has_a_higher_cruising_speed(self):
+        first = MountainSimulation(small_truck=False, loaded=False)
+        third = MountainSimulation(small_truck=False, loaded=False)
+        first_controls = MountainDriveInput(1, 0, 0, gear=MountainGear.FIRST)
+        third_controls = MountainDriveInput(1, 0, 0, gear=MountainGear.THIRD)
+        self.move(first, 0.6, first_controls)
+        self.move(third, 0.6, third_controls)
+        self.assertGreater(first.truck.speed_mps, third.truck.speed_mps)
+
+        self.move(first, 1.8, first_controls)
+        self.move(third, 1.8, third_controls)
+        self.assertGreater(third.truck.speed_mps, first.truck.speed_mps)
+        self.assertIsNone(first.collision)
+        self.assertIsNone(third.collision)
+
+    def test_neutral_throttle_coasts_and_brake_still_stops(self):
+        neutral = MountainSimulation(small_truck=False)
+        coast = MountainSimulation(small_truck=False)
+        neutral.truck = replace(neutral.truck, speed_mps=2.0)
+        coast.truck = neutral.truck
+        self.move(neutral, 0.4, MountainDriveInput(1, 0, 0, gear=MountainGear.NEUTRAL))
+        self.move(coast, 0.4, DriveInput(0, 0, 0))
+        self.assertEqual(neutral.truck, coast.truck)
+
+        self.move(neutral, 1.0, MountainDriveInput(1, 1, 0, gear=MountainGear.NEUTRAL))
+        self.assertEqual(neutral.truck.speed_mps, 0.0)
+        stopped = neutral.truck
+        self.move(neutral, 0.4, MountainDriveInput(1, 0, 0, gear=MountainGear.NEUTRAL))
+        self.assertEqual(neutral.truck, stopped)
+
+    def test_downshift_slows_over_time_without_clipping_momentum(self):
+        simulation = MountainSimulation(small_truck=False)
+        simulation.truck = replace(simulation.truck, speed_mps=4.2)
+        controls = MountainDriveInput(1, 0, 0, gear=MountainGear.FIRST)
+        initial = simulation.truck
+        simulation.step(controls, 0.02)
+        after_shift = simulation.truck
+        self.assertGreater(after_shift.speed_mps, initial.speed_mps - 0.08)
+        self.assertLess(after_shift.speed_mps, initial.speed_mps)
+        self.assertGreater(after_shift.s_m - initial.s_m, 0.08)
+
+        self.move(simulation, 0.4, controls)
+        self.assertLess(simulation.truck.speed_mps, after_shift.speed_mps - 0.1)
+        self.assertGreater(simulation.truck.speed_mps, 2.5)
+
+    def test_reverse_shortcut_works_the_same_in_every_forward_gear_and_neutral(self):
+        baseline = MountainSimulation(small_truck=False)
+        self.move(baseline, 1.0, MountainDriveInput(1, 0, 0, reverse=True))
+        self.assertTrue(baseline.truck.reversing)
+        self.assertGreater(baseline.truck.speed_mps, 0.0)
+        for gear in MountainGear:
+            with self.subTest(gear=gear):
+                simulation = MountainSimulation(small_truck=False)
+                self.move(simulation, 1.0, MountainDriveInput(1, 0, 0, reverse=True, gear=gear))
+                self.assertEqual(simulation.truck, baseline.truck)
+
+    def test_automatic_gear_matches_legacy_driving_controls(self):
+        automatic = MountainSimulation(small_truck=False)
+        legacy = MountainSimulation(small_truck=False)
+        for seconds, pedals in ((1.0, (0.65, 0, 0)), (0.7, (0, 0, 0)), (0.8, (0.8, 0.6, 0))):
+            self.move(automatic, seconds, MountainDriveInput(*pedals))
+            self.move(legacy, seconds, DriveInput(*pedals))
+            self.assertEqual(automatic.truck, legacy.truck)
 
     def test_rejects_invalid_time_step(self):
         simulation = MountainSimulation()

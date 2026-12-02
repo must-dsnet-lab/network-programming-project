@@ -1,48 +1,94 @@
 """Windshield frame and virtual steering wheel for the mountain-road cab."""
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 
 
 def wheel_bounds(width: int, height: int) -> QRectF:
-    radius = min(67.0, height * 0.096)
-    return QRectF(width * 0.24 - radius, height - 92 - radius * 2, radius * 2, radius * 2)
+    radius = min(70.0, height * 0.105)
+    return QRectF(width * 0.34 - radius, height - 91 - radius * 2, radius * 2, radius * 2)
 
 
-def draw_cab(painter: QPainter, width: int, height: int, steering: float, *, draggable: bool) -> None:
+def draw_cab(
+    painter: QPainter, width: int, height: int, steering: float, *, draggable: bool,
+    throttle: float = 0.0, throttle_limit: float = 1.0, gear: str = "D",
+) -> None:
     painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
     for color, outline in (
-        ("#172527", ((0, 0), (width, 0), (width, 26), (0, 17))),
-        ("#202e30", ((0, 0), (19, 0), (64, height - 96), (0, height - 63))),
-        ("#202e30", ((width - 17, 0), (width, 0), (width, height - 64), (width - 58, height - 96))),
-        ("#334549", ((19, 0), (25, 11), (71, height - 97), (64, height - 96))),
+        ("#172527", ((0, 0), (width, 0), (width, 17), (0, 13))),
+        ("#202e30", ((0, 0), (13, 0), (40, height - 99), (18, height - 74))),
+        ("#202e30", ((width - 12, 0), (width, 0), (width - 14, height - 74), (width - 35, height - 99))),
+        ("#465557", ((13, 0), (17, 10), (44, height - 98), (40, height - 99))),
     ):
         painter.setBrush(QColor(color))
         painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in outline]))
 
-    dash_top = height - 113
-    dash = QPainterPath(QPointF(0, dash_top - 3))
-    dash.cubicTo(width * 0.20, dash_top + 17, width * 0.72, dash_top + 11, width, dash_top - 6)
+    dash_top = height - 106
+    dash = QPainterPath(QPointF(0, dash_top - 4))
+    dash.cubicTo(width * 0.30, dash_top + 14, width * 0.76, dash_top + 5, width, dash_top - 5)
     dash.lineTo(width, height)
     dash.lineTo(0, height)
     dash.closeSubpath()
     trim = QLinearGradient(0, dash_top, 0, height)
-    trim.setColorAt(0, QColor("#465658"))
-    trim.setColorAt(0.14, QColor("#2c3b3e"))
+    trim.setColorAt(0, QColor("#394749"))
+    trim.setColorAt(0.14, QColor("#253337"))
     trim.setColorAt(0.52, QColor("#172527"))
     trim.setColorAt(1, QColor("#111d1f"))
     painter.fillPath(dash, trim)
 
-    bounds = wheel_bounds(width, height)
+    _draw_drive_display(painter, width, height, throttle, throttle_limit, gear)
+    _draw_wheel(painter, wheel_bounds(width, height), steering, draggable)
+    painter.restore()
+
+
+def _draw_drive_display(
+    painter: QPainter, width: int, height: int, throttle: float, limit: float, gear: str,
+) -> None:
+    throttle = max(0.0, min(1.0, throttle))
+    limit = max(0.0, min(1.0, limit))
+    panel = QRectF(width * 0.54, height - 139, min(254.0, width * 0.35), 53)
+    painter.setPen(QPen(QColor("#566462"), 1))
+    painter.setBrush(QColor("#172224"))
+    painter.drawRoundedRect(panel, 7, 7)
+
+    selector = QRectF(panel.left() + 9, panel.top() + 9, 35, 35)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#304143"))
+    painter.drawRoundedRect(selector, 5, 5)
+    font = QFont("Microsoft YaHei UI")
+    font.setPixelSize(21)
+    font.setBold(True)
+    painter.setFont(font)
+    painter.setPen(QColor("#f2cd8d"))
+    painter.drawText(selector, Qt.AlignmentFlag.AlignCenter, gear)
+
+    left = selector.right() + 14
+    font.setPixelSize(12)
+    painter.setFont(font)
+    painter.setPen(QColor("#e9f0ed"))
+    painter.drawText(QPointF(left, panel.top() + 23), f"油门 {throttle:.0%}")
+    painter.setPen(QColor("#b6c0bb"))
+    painter.drawText(QRectF(left, panel.top() + 9, panel.right() - left - 14, 17),
+                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"上限 {limit:.0%}")
+
+    track = QRectF(left, panel.top() + 36, panel.right() - left - 14, 8)
+    painter.fillRect(track, QColor("#38494a"))
+    painter.fillRect(QRectF(track.left(), track.top(), track.width() * throttle, track.height()), QColor("#71b9a6"))
+    limit_x = track.left() + (track.width() - 1) * limit
+    painter.fillRect(QRectF(limit_x - 0.5, track.top() - 2, 1.5, track.height() + 4), QColor("#e4b46e"))
+
+
+def _draw_wheel(painter: QPainter, bounds: QRectF, steering: float, draggable: bool) -> None:
     hub = bounds.center()
     radius = bounds.width() / 2
     painter.translate(hub)
+    painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(QColor("#273637"))
     painter.drawPolygon(QPolygonF([QPointF(-9, 5), QPointF(9, 5), QPointF(16, radius + 8),
                                     QPointF(-16, radius + 8)]))
     # Positive steering turns left in the road model and counterclockwise on screen.
-    painter.rotate(-135.0 * steering)
+    painter.rotate(-540.0 * steering)
     ring = QRectF(-radius, -radius, radius * 2, radius * 2)
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(QColor("#10191b"), 13))
@@ -60,4 +106,3 @@ def draw_cab(painter: QPainter, width: int, height: int, steering: float, *, dra
     painter.drawRoundedRect(QRectF(-17, -12, 34, 24), 7, 7)
     painter.setBrush(QColor("#d7b379" if draggable else "#7c8d89"))
     painter.drawRoundedRect(QRectF(-8, -radius - 4, 16, 7), 3, 3)
-    painter.restore()
