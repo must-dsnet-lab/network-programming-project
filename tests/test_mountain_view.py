@@ -12,7 +12,7 @@ from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainSimulation
 from rover.core.mountain_traffic import MountainTrafficSimulation
 from rover.desktop.mountain_cab import wheel_bounds
-from rover.desktop.mountain_view import MountainWindow
+from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
 from tests.qt_fixture import dispose_widget
 
 
@@ -27,6 +27,116 @@ def start_wheel_drag(window, dx):
     QTest.mousePress(window, Qt.MouseButton.LeftButton, pos=center)
     QTest.mouseMove(window, end)
     return end
+
+
+class TestTwinMountainWindows(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.simulation = MountainTrafficSimulation(bay_practice=True)
+        self.session = show_two_truck_windows(self.simulation, animate=False)
+        self.a, self.b = self.session.windows
+        for window in self.session.windows:
+            self.addCleanup(dispose_widget, window)
+        self.app.processEvents()
+
+    def advance(self, frames=1):
+        for _ in range(frames):
+            self.session.advance_frame()
+
+    def test_both_windows_use_the_same_clock_and_independent_keys(self):
+        self.assertTrue(self.a.isVisible() and self.b.isVisible())
+        self.assertIs(self.a.simulation, self.b.simulation)
+        self.assertIn("A 车", self.a.windowTitle())
+        self.assertIn("B 车", self.b.windowTitle())
+        first_a, first_b = (self.simulation.vehicle(name).truck for name in ("A", "B"))
+        raise_throttle_limit(self.a)
+        QTest.keyPress(self.a, Qt.Key.Key_W)
+        with patch.object(self.simulation, "step", wraps=self.simulation.step) as step:
+            self.advance(40)
+            self.a.advance_frame()
+            self.b.advance_frame()
+            self.assertEqual(step.call_count, 40)
+        QTest.keyRelease(self.a, Qt.Key.Key_W)
+        self.assertGreater(self.simulation.vehicle("A").truck.s_m, first_a.s_m)
+        self.assertEqual(self.simulation.vehicle("B").truck, first_b)
+
+        raise_throttle_limit(self.b)
+        QTest.keyPress(self.b, Qt.Key.Key_W)
+        self.advance(40)
+        QTest.keyRelease(self.b, Qt.Key.Key_W)
+        self.assertLess(self.simulation.vehicle("B").truck.s_m, first_b.s_m)
+
+    def test_reset_in_either_window_clears_both_controls(self):
+        initial = tuple(self.simulation.vehicle(name) for name in ("A", "B"))
+        for window in self.session.windows:
+            raise_throttle_limit(window)
+            QTest.keyPress(window, Qt.Key.Key_W)
+        self.advance(40)
+        for name, parked in zip(("A", "B"), initial):
+            self.assertNotEqual(self.simulation.vehicle(name), parked)
+
+        QTest.keyClick(self.b, Qt.Key.Key_R)
+        self.assertEqual(self.simulation.elapsed_s, 0.0)
+        for window in self.session.windows:
+            self.assertIn("油门上限 0%", window._pedal_hint())
+            raise_throttle_limit(window)
+        self.advance(40)
+        for window in self.session.windows:
+            QTest.keyRelease(window, Qt.Key.Key_W)
+        self.assertEqual(tuple(self.simulation.vehicle(name) for name in ("A", "B")), initial)
+
+    def test_focus_loss_clears_only_that_windows_driving_input(self):
+        for window in self.session.windows:
+            raise_throttle_limit(window)
+            QTest.keyPress(window, Qt.Key.Key_W)
+        self.advance(10)
+        self.app.sendEvent(self.a, QFocusEvent(QEvent.Type.FocusOut))
+        with patch.object(self.simulation, "step", wraps=self.simulation.step) as step:
+            self.advance()
+        a, b, _ = step.call_args.args
+        self.assertEqual(a.throttle, 0.0)
+        self.assertGreater(b.throttle, 0.0)
+        for window in self.session.windows:
+            QTest.keyRelease(window, Qt.Key.Key_W)
+
+    def test_window_deactivation_clears_input_even_without_a_focus_event(self):
+        raise_throttle_limit(self.a)
+        QTest.keyPress(self.a, Qt.Key.Key_W)
+        self.advance(10)
+        self.app.sendEvent(self.a, QEvent(QEvent.Type.WindowDeactivate))
+        with patch.object(self.simulation, "step", wraps=self.simulation.step) as step:
+            self.advance()
+        QTest.keyRelease(self.a, Qt.Key.Key_W)
+        self.assertEqual(step.call_args.args[0].throttle, 0.0)
+
+    def test_closing_one_window_stops_its_truck_and_keeps_peer_drivable(self):
+        for window in self.session.windows:
+            raise_throttle_limit(window)
+            QTest.keyPress(window, Qt.Key.Key_W)
+        self.advance(40)
+        self.assertGreater(self.simulation.vehicle("A").truck.speed_mps, 0.0)
+        self.a.close()
+        self.app.processEvents()
+        QTest.keyRelease(self.b, Qt.Key.Key_W)
+        QTest.keyPress(self.b, Qt.Key.Key_W)
+        b_before = self.simulation.vehicle("B").truck.s_m
+        self.advance(40)
+        QTest.keyRelease(self.b, Qt.Key.Key_W)
+        self.assertEqual(self.simulation.vehicle("A").truck.speed_mps, 0.0)
+        self.assertLess(self.simulation.vehicle("B").truck.s_m, b_before)
+
+    def test_bay_hud_shows_encounter_and_own_role_at_minimum_size(self):
+        for window, instruction in ((self.a, "减速驶入会车湾"), (self.b, "停车等 A 车让行")):
+            window.resize(760, 480)
+            with patch.object(window, "_text", wraps=window._text) as draw_text:
+                window.grab()
+            labels = [call.args[3] for call in draw_text.call_args_list]
+            self.assertIn("会车 1 · 等待让行", labels)
+            self.assertIn(instruction, labels)
+            self.assertTrue(any(label.startswith("沿路相距") for label in labels))
 
 
 class TestMountainView(unittest.TestCase):

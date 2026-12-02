@@ -13,7 +13,7 @@ from rover.core.mountain_simulation import (
     MountainSimulation,
     TruckState,
 )
-from rover.core.mountain_traffic import MountainTrafficSimulation
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
 
 
 def _steer_toward(truck: TruckState, x_m: float, y_m: float) -> float:
@@ -96,14 +96,22 @@ def _show_dual_check(simulation: MountainTrafficSimulation) -> int:
 
 
 def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
-    """Drive A into the bay in the same scene used for keyboard practice."""
+    """Replay the fixed-bay exercise with the same simulation as the windows."""
     road = simulation.road
     hold = DriveInput(0, 1, 0)
+    phases = [simulation.passing_phase]
+
+    def advance(a_controls: DriveInput = hold, b_controls: DriveInput = hold) -> None:
+        simulation.step(a_controls, b_controls, MAX_STEP_S)
+        phase = simulation.passing_phase
+        if phase != phases[-1]:
+            phases.append(phase)
+
     park_station_m = road.bay_end_m - 7.0
     entry_m = road.bay_start_m - 3.0
     parked_lateral_m = -2.80
     for _ in range(round(12.0 / MAX_STEP_S)):
-        simulation.step(hold, hold, MAX_STEP_S)
+        advance()
     waiting = simulation.vehicle("B").truck
     waited = waiting.speed_mps == 0 and waiting.s_m >= road.bay_end_m
 
@@ -118,27 +126,61 @@ def _show_bay_check(simulation: MountainTrafficSimulation) -> int:
         steering = _steer_toward(a.truck, *target.offset_xy(lateral_m))
         throttle = float(a.truck.speed_mps < 1.35)
         brake = max(0.0, min(1.0, (a.truck.speed_mps - 1.40) * 3.0))
-        simulation.step(DriveInput(throttle, brake, steering), hold, MAX_STEP_S)
+        advance(DriveInput(throttle, brake, steering))
 
     for _ in range(round(40.0 / MAX_STEP_S)):
         a, b = simulation.vehicle("A"), simulation.vehicle("B")
-        if a.collision or b.collision or b.truck.s_m + b.truck.dimensions.length_m / 2 < road.bay_start_m:
+        if a.collision or b.collision:
             break
-        simulation.step(hold, hold, MAX_STEP_S)
+        phase = simulation.passing_phase
+        if phase is BayPassingPhase.READY_TO_MERGE:
+            break
+        b_controls = hold
+        if simulation.ai_truck is None and phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
+            target = road.at(b.truck.s_m - 4.0)
+            steer = _steer_toward(b.truck, *target.offset_xy(-PLAYER_LATERAL_M))
+            throttle = float(b.truck.speed_mps < 1.15)
+            brake = max(0.0, min(1.0, (b.truck.speed_mps - 1.20) * 3.0))
+            b_controls = DriveInput(throttle, brake, steer)
+        advance(b_controls=b_controls)
 
-    a, b = simulation.vehicle("A"), simulation.vehicle("B")
+    parked_a, passing_b = simulation.vehicle("A").truck, simulation.vehicle("B").truck
+    if simulation.passing_phase is BayPassingPhase.READY_TO_MERGE:
+        for _ in range(round(20.0 / MAX_STEP_S)):
+            a = simulation.vehicle("A").truck
+            target = road.at(a.s_m + 4.0)
+            fraction = max(0.0, min(1.0, (target.s_m - parked_a.s_m) / 11.0))
+            blend = 0.5 * (1.0 - cos(pi * fraction))
+            lateral_m = parked_a.lateral_m + (PLAYER_LATERAL_M - parked_a.lateral_m) * blend
+            steering = _steer_toward(a, *target.offset_xy(lateral_m))
+            throttle = float(a.speed_mps < 1.20)
+            brake = max(0.0, min(1.0, (a.speed_mps - 1.25) * 3.0))
+            advance(DriveInput(throttle, brake, steering))
+            if simulation.passing_phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
+                break
+
     clearance = simulation.closest_clearance_m
     passed = (
-        waited and a.truck.speed_mps == 0 and a.truck.s_m >= park_station_m
-        and b.truck.s_m + b.truck.dimensions.length_m / 2 < road.bay_start_m
-        and a.collision is None and b.collision is None and clearance is not None and clearance > 0
+        waited and parked_a.speed_mps == 0 and parked_a.s_m >= park_station_m
+        and phases == [
+            BayPassingPhase.WAITING,
+            BayPassingPhase.READY_TO_PASS,
+            BayPassingPhase.PASSING,
+            BayPassingPhase.READY_TO_MERGE,
+            BayPassingPhase.COMPLETE,
+        ]
+        and clearance is not None and clearance > 0
     )
     print(f"Bay practice: {'passed' if passed else 'failed'}")
     print(f"Truck B waited near s={waiting.s_m:.2f} m at {waiting.speed_mps:.2f} m/s")
-    print(f"Truck A parked at s={a.truck.s_m:.2f} m, lateral={a.truck.lateral_m:.2f} m")
-    print(f"Truck B after passing: s={b.truck.s_m:.2f} m")
+    print(f"Truck A parked at s={parked_a.s_m:.2f} m, lateral={parked_a.lateral_m:.2f} m")
+    print(f"Truck B after passing: s={passing_b.s_m:.2f} m")
+    print("Passing phases: " + " -> ".join(str(phase) for phase in phases))
+    if simulation.passing_phase is BayPassingPhase.COMPLETE:
+        print(f'Truck A merged at s={simulation.vehicle("A").truck.s_m:.2f} m')
     if clearance is not None:
         print(f"Minimum vehicle clearance: {clearance:.3f} m")
+    a, b = simulation.vehicle("A"), simulation.vehicle("B")
     if a.collision or b.collision:
         print(f"Collision: A={a.collision}, B={b.collision}")
     return 0 if passed else 1
@@ -158,8 +200,15 @@ def main() -> int:
         "--bay-practice", action="store_true",
         help="start near the passing bay with a human driving A and AI driving B",
     )
+    parser.add_argument(
+        "--two-windows", action="store_true",
+        help="open one driving window per truck in the same local passing-bay practice",
+    )
     args = parser.parse_args()
-    dual = args.dual or args.bay_practice
+    bay_practice = args.bay_practice or args.two_windows
+    dual = args.dual or bay_practice
+    if args.two_windows and args.ai is not None:
+        parser.error("--two-windows requires both trucks to be in manual mode")
     if args.bay_practice and args.ai == "A":
         parser.error("--bay-practice assigns B to AI")
     if args.ai and not dual:
@@ -170,11 +219,11 @@ def main() -> int:
     road = prototype_road(narrow=args.narrow)
     if dual:
         ai_truck = args.ai
-        if args.bay_practice or (ai_truck is None and not args.check):
+        if not args.two_windows and (bay_practice or (ai_truck is None and not args.check)):
             ai_truck = "B"
-        simulation = MountainTrafficSimulation(road, ai_truck=ai_truck, bay_practice=args.bay_practice)
+        simulation = MountainTrafficSimulation(road, ai_truck=ai_truck, bay_practice=bay_practice)
         if args.check:
-            return _show_bay_check(simulation) if args.bay_practice else _show_dual_check(simulation)
+            return _show_bay_check(simulation) if bay_practice else _show_dual_check(simulation)
     else:
         simulation = MountainSimulation(road, small_truck=not args.solo, loaded=not args.empty)
         if args.check:
@@ -182,11 +231,16 @@ def main() -> int:
 
     from PySide6.QtWidgets import QApplication
 
-    from rover.desktop.mountain_view import MountainWindow
-
     app = QApplication(sys.argv[:1])
-    window = MountainWindow(simulation)
-    window.show()
+    if args.two_windows:
+        from rover.desktop.mountain_view import show_two_truck_windows
+
+        window = show_two_truck_windows(simulation)
+    else:
+        from rover.desktop.mountain_view import MountainWindow
+
+        window = MountainWindow(simulation)
+        window.show()
     return app.exec()
 
 

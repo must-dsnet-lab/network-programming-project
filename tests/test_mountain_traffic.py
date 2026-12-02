@@ -5,11 +5,12 @@ from dataclasses import FrozenInstanceError, replace
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import _at_road_point
-from rover.core.mountain_traffic import MountainTrafficSimulation
+from rover.core.mountain_traffic import BayPassingPhase, MountainTrafficSimulation
 
 
 IDLE = DriveInput(0.0, 0.0, 0.0)
 DRIVE = DriveInput(1.0, 0.0, 0.0)
+BRAKE = DriveInput(0.0, 1.0, 0.0)
 
 
 def straight_road(length_m=40):
@@ -212,3 +213,78 @@ class TestMountainTraffic(unittest.TestCase):
         simulation.reset()
         self.assertEqual(simulation.vehicle("A"), a)
         self.assertEqual(simulation.vehicle("B"), b)
+
+    def test_passing_phases_follow_the_bay_footprints_and_finish_after_uphill_merge(self):
+        simulation = MountainTrafficSimulation(bay_practice=True)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+        self.place_on_road(simulation, "B", 100.0, 0.95)
+        # A has its centre in the bay but the rear still projects outside it.
+        self.place_on_road(simulation, "A", 79.0, -2.7)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+
+        self.place_on_road(simulation, "A", 85.0, -2.8)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_PASS)
+
+        self.place_on_road(simulation, "B", 98.7, 0.95, speed_mps=1.0)
+        simulation.step(BRAKE, DRIVE, 0.2)
+        self.assertGreater(simulation.vehicle("B").truck.s_m, simulation.road.bay_end_m)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.PASSING)
+
+        self.place_on_road(simulation, "B", 74.0, 0.95)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.PASSING)
+        self.place_on_road(simulation, "B", 71.0, 0.95)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_MERGE)
+
+        # The centre is on the main road while the outer corner is still in the bay.
+        self.place_on_road(simulation, "A", 87.0, -1.3, speed_mps=0.5)
+        simulation.step(DRIVE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_MERGE)
+        self.place_on_road(simulation, "A", 87.0, -0.95)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.READY_TO_MERGE)
+        simulation.step(DRIVE, BRAKE, 0.4)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.COMPLETE)
+        self.assertGreater(simulation.vehicle("A").truck.s_m, 87.0)
+
+    def test_passing_permission_is_revoked_if_a_moves_before_b_clears(self):
+        simulation = MountainTrafficSimulation(bay_practice=True)
+        self.place_on_road(simulation, "A", 85.0, -2.8)
+        self.place_on_road(simulation, "B", 98.5, 0.95)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.PASSING)
+        simulation.step(DRIVE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+        self.assertIsNone(simulation.vehicle("A").collision)
+        self.assertIsNone(simulation.vehicle("B").collision)
+
+    def test_parking_after_unpermitted_pass_does_not_allow_merge_or_complete(self):
+        simulation = MountainTrafficSimulation(bay_practice=True)
+        self.place_on_road(simulation, "A", 90.5, -2.8)
+        self.place_on_road(simulation, "B", 71.0, 0.95)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+
+        self.place_on_road(simulation, "A", 88.0, -2.8)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+
+        self.place_on_road(simulation, "A", 88.0, -0.95)
+        simulation.step(DRIVE, BRAKE, 0.4)
+        self.assertGreater(simulation.vehicle("A").truck.s_m, 88.0)
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)
+
+    def test_passing_collision_aborts_and_reset_restores_waiting(self):
+        self.assertIsNone(MountainTrafficSimulation().passing_phase)
+        simulation = MountainTrafficSimulation(bay_practice=True)
+        self.place_on_road(simulation, "A", 85.0, -2.8)
+        self.place_on_road(simulation, "B", 85.0, -2.8)
+        simulation.step(BRAKE, BRAKE, 0.02)
+        self.assertEqual(simulation.vehicle("A").collision, "oncoming")
+        self.assertEqual(simulation.vehicle("B").collision, "oncoming")
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.ABORTED)
+        simulation.reset()
+        self.assertEqual(simulation.passing_phase, BayPassingPhase.WAITING)

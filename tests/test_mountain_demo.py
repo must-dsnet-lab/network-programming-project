@@ -44,6 +44,20 @@ class TestMountainDemo(unittest.TestCase):
         self.assertIn("Truck B: station 127.00 -> 122.68 m after 2 s", output.getvalue())
         self.assertIn("Truck A: 0.00 m/s; truck B: still moving at 5.00 m/s", output.getvalue())
 
+    def test_two_windows_launches_one_shared_bay_without_ai(self):
+        with (
+            patch("sys.argv", ["demo_mountain_prototype", "--two-windows"]),
+            patch("PySide6.QtWidgets.QApplication") as application,
+            patch("rover.desktop.mountain_view.show_two_truck_windows") as show_pair,
+            redirect_stderr(StringIO()),
+        ):
+            application.return_value.exec.return_value = 0
+            self.assertEqual(main(), 0)
+        show_pair.assert_called_once()
+        simulation = show_pair.call_args.args[0]
+        self.assertTrue(simulation.bay_practice)
+        self.assertIsNone(simulation.ai_truck)
+
     def test_ai_requires_dual_mode(self):
         error = StringIO()
         argv = ["demo_mountain_prototype", "--check", "--ai", "B"]
@@ -53,8 +67,14 @@ class TestMountainDemo(unittest.TestCase):
         self.assertIn("--ai requires --dual", error.getvalue())
 
     def test_bay_practice_check_uses_the_playable_scene(self):
-        output = StringIO()
-        argv = ["demo_mountain_prototype", "--bay-practice", "--check"]
-        with patch("sys.argv", argv), redirect_stdout(output), redirect_stderr(StringIO()):
-            self.assertEqual(main(), 0)
-        self.assertIn("Bay practice: passed", output.getvalue())
+        for mode in ("--bay-practice", "--two-windows"):
+            with self.subTest(mode=mode):
+                output = StringIO()
+                argv = ["demo_mountain_prototype", mode, "--check"]
+                with patch("sys.argv", argv), redirect_stdout(output), redirect_stderr(StringIO()):
+                    self.assertEqual(main(), 0)
+                self.assertIn("Bay practice: passed", output.getvalue())
+                self.assertIn(
+                    "Passing phases: waiting -> ready_to_pass -> passing -> ready_to_merge -> complete",
+                    output.getvalue(),
+                )

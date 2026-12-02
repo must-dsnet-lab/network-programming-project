@@ -1,11 +1,12 @@
 """Two independently driven large trucks on one local simulation clock."""
 
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from math import atan2, ceil, cos, hypot, isfinite, sin
 from typing import Literal
 
 from rover.core.driving import DriveInput
-from rover.core.mountain_road import MountainRoad, prototype_road
+from rover.core.mountain_road import MountainRoad, RoadProjection, prototype_road
 from rover.core.mountain_simulation import (
     LARGE_TRUCK,
     LARGE_TURN_RADIUS_M,
@@ -31,6 +32,15 @@ AI_PASS_SPEED_MPS = 1.15
 AI_PASS_CLEARANCE_M = 0.50
 AI_PASS_SAMPLE_M = 0.50
 AI_PASS_INTERSAMPLE_MARGIN_M = 0.30
+
+
+class BayPassingPhase(StrEnum):
+    WAITING = "waiting"
+    READY_TO_PASS = "ready_to_pass"
+    PASSING = "passing"
+    READY_TO_MERGE = "ready_to_merge"
+    COMPLETE = "complete"
+    ABORTED = "aborted"
 
 
 @dataclass(frozen=True)
@@ -79,6 +89,9 @@ class MountainTrafficSimulation:
         }
         self.elapsed_s = 0.0
         self.closest_clearance_m: float | None = None
+        self.passing_phase: BayPassingPhase | None = (
+            BayPassingPhase.WAITING if self.bay_practice else None
+        )
         self._checked_parked_truck: TruckState | None = None
         self._parked_min_station_m: float | None = None
 
@@ -116,13 +129,52 @@ class MountainTrafficSimulation:
                 return None
         return lower_m
 
+    def _parked_min_station(self, truck: TruckState) -> float | None:
+        if truck != self._checked_parked_truck:
+            self._parked_min_station_m = self._check_parked_truck(truck)
+            self._checked_parked_truck = truck
+        return self._parked_min_station_m
+
+    def _project_corners(self, truck: TruckState) -> tuple[RoadProjection, ...]:
+        return tuple(self.road.project(x_m, y_m) for x_m, y_m in _footprint(truck))
+
+    def _update_passing_phase(self, a: TrafficVehicle, b: TrafficVehicle, previous_a_station_m: float) -> None:
+        phase = self.passing_phase
+        if phase is None or phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
+            return
+        if a.collision is not None or b.collision is not None:
+            self.passing_phase = BayPassingPhase.ABORTED
+            return
+
+        a_sheltered = a.truck.speed_mps == 0.0 and self._parked_min_station(a.truck) is not None
+        if not a_sheltered and phase is not BayPassingPhase.READY_TO_MERGE:
+            self.passing_phase = BayPassingPhase.WAITING
+            return
+
+        b_stations = [projection.point.s_m for projection in self._project_corners(b.truck)]
+        if max(b_stations) < self.road.bay_start_m:
+            # A truck already beyond the bay has not completed this encounter
+            # unless it entered the passage while A was safely parked.
+            if phase not in (BayPassingPhase.PASSING, BayPassingPhase.READY_TO_MERGE):
+                self.passing_phase = BayPassingPhase.WAITING
+                return
+            self.passing_phase = BayPassingPhase.READY_TO_MERGE
+            if a.truck.s_m > previous_a_station_m and all(
+                abs(corner.lateral_m) <= corner.point.width_m / 2
+                for corner in self._project_corners(a.truck)
+            ):
+                self.passing_phase = BayPassingPhase.COMPLETE
+        elif not a_sheltered:
+            self.passing_phase = BayPassingPhase.WAITING
+        elif min(b_stations) <= self.road.bay_end_m:
+            self.passing_phase = BayPassingPhase.PASSING
+        else:
+            self.passing_phase = BayPassingPhase.READY_TO_PASS
+
     def _downhill_pass_speed(self, truck: TruckState, other: TruckState, *, other_moving: bool) -> float | None:
         if other_moving or other.speed_mps > 0.0 or abs(truck.s_m - other.s_m) > 26.0:
             return None
-        if other != self._checked_parked_truck:
-            self._parked_min_station_m = self._check_parked_truck(other)
-            self._checked_parked_truck = other
-        lowest_m = self._parked_min_station_m
+        lowest_m = self._parked_min_station(other)
         tail_m = truck.s_m + truck.dimensions.length_m / 2
         if lowest_m is None or tail_m + AI_PASS_CLEARANCE_M < lowest_m:
             return None
@@ -207,6 +259,7 @@ class MountainTrafficSimulation:
             next_b = replace(b, truck=replace(b.truck, speed_mps=0.0), collision=next_b.collision or "oncoming")
 
         self._vehicles = {"A": next_a, "B": next_b}
+        self._update_passing_phase(next_a, next_b, a.truck.s_m)
         self.elapsed_s += dt_s
 
     def step(self, a_controls: DriveInput, b_controls: DriveInput, dt_s: float) -> None:
