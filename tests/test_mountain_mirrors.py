@@ -6,7 +6,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
-from rover.core.mountain_road import prototype_road
+from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
 from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point
 from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, side_clearances
 from rover.desktop.mountain_view import _Camera, _road_scene, _truck_faces
@@ -47,6 +47,23 @@ class TestMountainMirrors(unittest.TestCase):
         self.assertEqual(side_clearances(self.road, replace(uphill, reversing=True)), (left, right))
         self.assertEqual(side_clearances(self.road, replace(uphill, heading_rad=radians(8.0)))[1], 0.0)
 
+    def test_clearances_keep_the_truck_on_its_deck_of_a_stacked_road(self):
+        road = MountainRoad(
+            (
+                RoadPoint(0, 0, 0, 0, 0, 6),
+                RoadPoint(100, 100, 0, 0, 0, 6),
+                RoadPoint(200, 100, 100, 15, 0, 6),
+                RoadPoint(300, 0, 100, 15, 0, 6),
+                RoadPoint(401, 0, -1, 15, 0, 6),
+                RoadPoint(501, 100, -1, 15, 0, 6),
+            ),
+            0, 0,
+        )
+        approaching = _at_road_point(road.at(50), -1.50, LARGE_TRUCK)
+        overlapping = _at_road_point(road.at(50), -1.75, LARGE_TRUCK)
+        self.assertAlmostEqual(side_clearances(road, approaching)[1], 0.20)
+        self.assertEqual(side_clearances(road, overlapping)[1], 0.0)
+
     def test_real_scene_images_change_as_truck_moves_both_ways(self):
         sections, _ = _road_scene(self.road)
         terrain = [face for _, faces in sections for face in faces]
@@ -57,34 +74,42 @@ class TestMountainMirrors(unittest.TestCase):
                     for s in (57.0, 63.0)
                 )
                 for x in (49, 635):
-                    before_view = before.copy(x, 187, 72, 57)
-                    after_view = after.copy(x, 187, 72, 57)
-                    self.assertNotEqual(before_view, after_view)
+                    for y, height in ((182, 76), (271, 32)):
+                        before_view = before.copy(x, y, 72, height)
+                        after_view = after.copy(x, y, 72, height)
+                        self.assertNotEqual(before_view, after_view)
 
-    def test_glass_shows_the_truck_body_and_both_cameras_face_rearward(self):
+    def test_both_mirrors_show_own_truck_with_wider_and_lower_secondary_lenses(self):
         for reverse_heading in (False, True):
             with self.subTest(reverse_heading=reverse_heading):
                 truck = _at_road_point(self.road.at(85.0), 0.0, LARGE_TRUCK, reverse=reverse_heading)
                 views = []
 
-                def capture(eye, target, width, height):
-                    views.append((eye, target))
-                    return _Camera(eye, target, width, height)
+                def capture(eye, target, width, height, horizontal_fov_deg):
+                    views.append((eye, target, horizontal_fov_deg))
+                    return _Camera(eye, target, width, height, horizontal_fov_deg)
 
                 body = self._render([], truck, capture)
                 empty = self._render([], truck, include_body=False)
                 forward = (cos(truck.heading_rad), sin(truck.heading_rad))
                 left = (-forward[1], forward[0])
-                self.assertEqual(len(views), 2)
-                for x, side, (eye, target) in zip((46, 628), (1, -1), views):
-                    aim = (target[0] - eye[0], target[1] - eye[1])
-                    self.assertLess(sum(a * b for a, b in zip(aim, forward)), -12.0)
-                    self.assertGreater(side * sum(a * b for a, b in zip(aim, left)), 2.0)
-                    self.assertNotEqual(body.copy(x, 181, 80, 75), empty.copy(x, 181, 80, 75))
+                self.assertEqual(len(views), 4)
+                for x, side, lenses in ((40, 1, views[:2]), (620, -1, views[2:])):
+                    slopes = []
+                    for eye, target, _ in lenses:
+                        aim = (target[0] - eye[0], target[1] - eye[1])
+                        rearward = -sum(a * b for a, b in zip(aim, forward))
+                        self.assertGreater(rearward, 0)
+                        self.assertGreater(side * sum(a * b for a, b in zip(aim, left)), 0)
+                        slopes.append((eye[2] - target[2]) / rearward)
+                    self.assertLess(lenses[0][2], lenses[1][2])
+                    self.assertLess(slopes[0] + 0.30, slopes[1])
+                    for y, height in ((182, 76), (271, 32)):
+                        self.assertNotEqual(body.copy(x, y, 100, height), empty.copy(x, y, 100, height))
 
     def test_mirror_flips_horizontal_projection_and_clips_it_to_the_glass(self):
         class AsymmetricCamera:
-            def __init__(self, eye, target, width, height):
+            def __init__(self, eye, target, width, height, horizontal_fov_deg):
                 self.height = height
 
             def draw(self, painter, faces):
@@ -93,10 +118,11 @@ class TestMountainMirrors(unittest.TestCase):
         truck = _at_road_point(self.road.at(39.0), 0, LARGE_TRUCK)
         image = self._render([], truck, AsymmetricCamera)
         for left, right in ((33, 140), (620, 727)):
-            pink = [x for x in range(left, right) if image.pixelColor(x, 222).name() == "#fe37a8"]
-            self.assertGreaterEqual(len(pink), 4)
-            self.assertGreater(min(pink), right - 21)
-        self.assertNotEqual(image.pixelColor(158, 222).name(), "#fe37a8")
+            for y in (224, 290):
+                pink = [x for x in range(left, right) if image.pixelColor(x, y).name() == "#fe37a8"]
+                self.assertGreaterEqual(len(pink), 4)
+                self.assertGreater(min(pink), right - 21)
+                self.assertNotEqual(image.pixelColor(right + 2, y).name(), "#fe37a8")
 
     def _render(self, terrain, truck, camera_factory=_Camera, *, include_body=True):
         image = QImage(760, 480, QImage.Format.Format_RGB32)

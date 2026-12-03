@@ -4,25 +4,27 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF
 
 
-_STEERING_WHEEL_LOCK_DEG = 540.0
+STEERING_WHEEL_LOCK_DEG = 540.0
 
 
 def wheel_bounds(width: int, height: int) -> QRectF:
     radius = min(70.0, height * 0.105)
-    return QRectF(width * 0.34 - radius, height - 91 - radius * 2, radius * 2, radius * 2)
+    return QRectF(width * 0.43 - radius, height - 91 - radius * 2, radius * 2, radius * 2)
 
 
 def draw_cab(
     painter: QPainter, width: int, height: int, steering: float, *, draggable: bool,
-    throttle: float = 0.0, throttle_limit: float = 1.0, gear: str = "D",
+    throttle: float = 0.0, throttle_limit: float = 1.0, gear: str = "D", speed_limit_label: str | None = None,
+    steering_wheel_lock_deg: float = STEERING_WHEEL_LOCK_DEG, show_wheel: bool = True,
+    centerline_x: float | None = None,
 ) -> None:
     painter.save()
     painter.setPen(Qt.PenStyle.NoPen)
     for color, outline in (
         ("#172527", ((0, 0), (width, 0), (width, 17), (0, 13))),
-        ("#202e30", ((0, 0), (13, 0), (40, height - 99), (18, height - 74))),
-        ("#202e30", ((width - 12, 0), (width, 0), (width - 14, height - 74), (width - 35, height - 99))),
-        ("#465557", ((13, 0), (17, 10), (44, height - 98), (40, height - 99))),
+        ("#202e30", ((0, 0), (23, 0), (56, height - 99), (18, height - 74))),
+        ("#202e30", ((width - 10, 0), (width, 0), (width - 9, height - 74), (width - 25, height - 99))),
+        ("#465557", ((23, 0), (27, 10), (60, height - 98), (56, height - 99))),
     ):
         painter.setBrush(QColor(color))
         painter.drawPolygon(QPolygonF([QPointF(x, y) for x, y in outline]))
@@ -40,17 +42,31 @@ def draw_cab(
     trim.setColorAt(1, QColor("#111d1f"))
     painter.fillPath(dash, trim)
 
-    bounds = wheel_bounds(width, height)
-    steering_deg = steering * _STEERING_WHEEL_LOCK_DEG if draggable else 0.0
+    if centerline_x is not None:
+        # The center of the vehicle falls on the passenger side of the driver's sight line.
+        reference = QRectF(centerline_x - 33, dash_top - 65, 66, 19)
+        painter.setBrush(QColor("#d9172527"))
+        painter.drawRoundedRect(reference, 4, 4)
+        font = QFont("Microsoft YaHei UI")
+        font.setPixelSize(11)
+        painter.setFont(font)
+        painter.setPen(QColor("#dce6df"))
+        painter.drawText(reference, Qt.AlignmentFlag.AlignCenter, "车头中线")
+        painter.drawLine(QPointF(centerline_x, reference.bottom() + 1), QPointF(centerline_x, reference.bottom() + 9))
+
     if draggable:
-        _draw_drive_display(painter, width, height, throttle, throttle_limit, gear)
-        _draw_steering_readout(painter, bounds, steering_deg)
-    _draw_wheel(painter, bounds, steering_deg, draggable)
+        _draw_drive_display(painter, width, height, throttle, throttle_limit, gear, speed_limit_label)
+    if show_wheel:
+        bounds = wheel_bounds(width, height)
+        steering_deg = steering * steering_wheel_lock_deg if draggable else 0.0
+        if draggable:
+            _draw_steering_readout(painter, bounds, steering_deg)
+        _draw_wheel(painter, bounds, steering_deg, draggable)
     painter.restore()
 
 
 def _draw_drive_display(
-    painter: QPainter, width: int, height: int, throttle: float, limit: float, gear: str,
+    painter: QPainter, width: int, height: int, throttle: float, limit: float, gear: str, speed_limit_label: str | None,
 ) -> None:
     throttle = max(0.0, min(1.0, throttle))
     limit = max(0.0, min(1.0, limit))
@@ -77,7 +93,8 @@ def _draw_drive_display(
     painter.drawText(QPointF(left, panel.top() + 23), f"油门 {throttle:.0%}")
     painter.setPen(QColor("#b6c0bb"))
     painter.drawText(QRectF(left, panel.top() + 9, panel.right() - left - 14, 17),
-                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"上限 {limit:.0%}")
+                     Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                     speed_limit_label if speed_limit_label is not None else f"上限 {limit:.0%}")
 
     track = QRectF(left, panel.top() + 36, panel.right() - left - 14, 8)
     painter.fillRect(track, QColor("#38494a"))

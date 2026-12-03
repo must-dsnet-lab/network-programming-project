@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan, ceil, cos, hypot, isfinite, pi, remainder, sin, tau
+from math import atan, ceil, cos, hypot, inf, isfinite, pi, remainder, sin, tan, tau
 
 from rover.core.driving import DriveInput
 from rover.core.mountain_road import NARROW_BEND_WIDTH_M, MountainRoad, RoadPoint, prototype_road
@@ -19,9 +19,11 @@ ONCOMING_SPEED_MPS = 1.6
 DRIVE_SPEED_MPS = 5.0
 REVERSE_SPEED_MPS = 1.25
 EMPTY_ACCEL_MPS2 = 2.4
+DESKTOP_EMPTY_ACCEL_MPS2 = 3.8
 COAST_DECEL_MPS2 = 0.24
 BRAKE_DECEL_MPS2 = 3.6
 DOWNSHIFT_DECEL_MPS2 = 1.2
+_DESKTOP_SPEED_BANDS_KMH = (0, 6, 14, 24, 36, 48)
 
 type Point = tuple[float, float]
 type Footprint = tuple[Point, ...]
@@ -43,12 +45,29 @@ _FORWARD_GEARS = {
 }
 
 
+def _desktop_gear_speed_limit_mps(gear: MountainGear) -> float:
+    if gear in (MountainGear.FIRST, MountainGear.SECOND):
+        return _FORWARD_GEARS[gear][1]
+    return _DESKTOP_SPEED_BANDS_KMH[-1] / 3.6
+
+
+def mountain_forward_speed_limit_mps(throttle_limit_pct: int, gear: MountainGear = MountainGear.AUTO) -> float | None:
+    """Return the desktop's powered forward cap, or None for neutral."""
+    if type(throttle_limit_pct) is not int or throttle_limit_pct not in range(0, 101, 20):
+        raise ValueError("throttle_limit_pct must be a 20-percent step from 0 to 100")
+    if gear is MountainGear.NEUTRAL:
+        return None
+    band_mps = _DESKTOP_SPEED_BANDS_KMH[throttle_limit_pct // 20] / 3.6
+    return min(band_mps, _desktop_gear_speed_limit_mps(gear))
+
+
 @dataclass(frozen=True)
 class MountainDriveInput(DriveInput):
     """Local mountain-road controls with a requested direction and forward gear."""
 
     reverse: bool = False
     gear: MountainGear = MountainGear.AUTO
+    forward_speed_limit_mps: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -56,6 +75,9 @@ class MountainDriveInput(DriveInput):
             raise ValueError("reverse must be a boolean")
         if not isinstance(self.gear, MountainGear):
             raise ValueError("gear must be a MountainGear")
+        limit = self.forward_speed_limit_mps
+        if limit is not None and (type(limit) not in (int, float) or not 0.0 <= limit <= _DESKTOP_SPEED_BANDS_KMH[-1] / 3.6):
+            raise ValueError("forward_speed_limit_mps must be between 0 and the desktop maximum")
 
 
 @dataclass(frozen=True)
@@ -169,27 +191,61 @@ def _reverse_footprint_within_ends(road: MountainRoad, truck: TruckState) -> boo
 
 def _drive_truck(
     road: MountainRoad, truck: TruckState, controls: DriveInput, dt_s: float, *, loaded: bool,
+    turn_radius_m: float = LARGE_TURN_RADIUS_M, wheelbase_m: float = 0.0, rear_axle_to_center_m: float = 0.0,
+    automatic_low_range: bool = False, empty_mass_kg: float = LARGE_EMPTY_MASS_KG,
+    payload_mass_kg: float = AGGREGATE_MASS_KG,
 ) -> TruckState:
     local_controls = controls if isinstance(controls, MountainDriveInput) else None
     requested_reverse = local_controls is not None and local_controls.reverse
     reversing = truck.reversing if truck.speed_mps > 0.0 else requested_reverse
     gear = local_controls.gear if local_controls is not None and not reversing else MountainGear.AUTO
-    can_apply_throttle = controls.brake == 0.0 and gear is not MountainGear.NEUTRAL
+    changing_direction = (
+        local_controls is not None and controls.throttle > 0.0 and requested_reverse != reversing
+    )
+    brake = 1.0 if changing_direction else controls.brake
+    can_apply_throttle = brake == 0.0 and gear is not MountainGear.NEUTRAL
     if truck.speed_mps == 0.0 and (controls.throttle == 0.0 or not can_apply_throttle):
         return truck if reversing == truck.reversing else replace(truck, reversing=reversing)
 
     direction = -1.0 if reversing else 1.0
     grade = _road_grade(road, truck.s_m, truck.heading_rad) * direction
-    mass_kg = LARGE_EMPTY_MASS_KG + (AGGREGATE_MASS_KG if loaded else 0.0)
-    # While changing direction, coast or apply the driver's brake until
-    # stationary. Opposite-direction input never accelerates the current gear.
+    mass_kg = empty_mass_kg + (payload_mass_kg if loaded else 0.0)
     drive_enabled = can_apply_throttle and requested_reverse == reversing
+    requested_limit = local_controls.forward_speed_limit_mps if local_controls is not None and not reversing else None
     speed_limit = REVERSE_SPEED_MPS if reversing else DRIVE_SPEED_MPS
-    traction_factor = 1.0
+    traction_factor, gear_speed_mps = _FORWARD_GEARS.get(gear, (1.0, None))
+    engine_accel_mps2 = EMPTY_ACCEL_MPS2
+    throttle = controls.throttle
     engine_drag_mps2 = 0.0
-    gear_limits = _FORWARD_GEARS.get(gear)
-    if gear_limits is not None:
-        traction_factor, gear_speed_mps = gear_limits
+    if gear is MountainGear.NEUTRAL:
+        speed_limit = inf
+    elif reversing and automatic_low_range and local_controls is not None:
+        engine_accel_mps2 = DESKTOP_EMPTY_ACCEL_MPS2
+        traction_factor = _FORWARD_GEARS[MountainGear.FIRST][0]
+    elif requested_limit is not None:
+        engine_accel_mps2 = DESKTOP_EMPTY_ACCEL_MPS2
+        if automatic_low_range and gear is MountainGear.AUTO:
+            # Use first-gear leverage for crawling on grades. Blend out the
+            # extra traction as the hill eases or the truck gains speed.
+            grade_share = max(0.0, min(1.0, (grade - 0.06) / 0.12))
+            speed_share = max(0.0, min(1.0, (3.4 - truck.speed_mps) / 1.6))
+            low_gear_traction = _FORWARD_GEARS[MountainGear.FIRST][0]
+            traction_factor += (low_gear_traction - 1.0) * grade_share * speed_share
+        # Make low pedal settings responsive without changing full-throttle power.
+        throttle *= 1.35 - 0.35 * throttle
+        gear_limit = _desktop_gear_speed_limit_mps(gear)
+        if drive_enabled and throttle > 0.0:
+            target = min(requested_limit, gear_limit)
+            if truck.speed_mps > target:
+                engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
+            drive_enabled = target > 0.0 and truck.speed_mps <= target
+            # Lowering the setting cuts drive and adds drag, preserving speed at the transition.
+            speed_limit = max(truck.speed_mps, target)
+        else:
+            speed_limit = inf
+            if gear in (MountainGear.FIRST, MountainGear.SECOND) and truck.speed_mps > gear_limit:
+                engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
+    elif gear_speed_mps is not None:
         if truck.speed_mps > gear_speed_mps:
             drive_enabled = False
             engine_drag_mps2 = DOWNSHIFT_DECEL_MPS2
@@ -198,21 +254,29 @@ def _drive_truck(
         speed_limit = max(truck.speed_mps, gear_speed_mps)
 
     motive_acceleration = (
-        controls.throttle * EMPTY_ACCEL_MPS2 * LARGE_EMPTY_MASS_KG / mass_kg * traction_factor
+        throttle * engine_accel_mps2 * empty_mass_kg / mass_kg * traction_factor
         if drive_enabled else 0.0
     )
     acceleration = (
-        motive_acceleration - COAST_DECEL_MPS2 - controls.brake * BRAKE_DECEL_MPS2
+        motive_acceleration - COAST_DECEL_MPS2 - brake * BRAKE_DECEL_MPS2
         - 9.81 * grade - engine_drag_mps2
     )
     speed = max(0.0, min(speed_limit, truck.speed_mps + acceleration * dt_s))
     distance = direction * (truck.speed_mps + speed) * dt_s / 2
-    half_turn = controls.steering * distance / (2 * LARGE_TURN_RADIUS_M)
+    if wheelbase_m:
+        maximum_angle = atan(wheelbase_m / turn_radius_m)
+        half_turn = tan(controls.steering * maximum_angle) * distance / (2 * wheelbase_m)
+    else:
+        half_turn = controls.steering * distance / (2 * turn_radius_m)
     heading = remainder(truck.heading_rad + 2 * half_turn, tau)
     chord = distance * sin(half_turn) / half_turn if half_turn else distance
     x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
     y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
-    projection = road.project(x_m, y_m)
+    if rear_axle_to_center_m:
+        # The axle follows the arc and carries the chassis centre with its yaw.
+        x_m += rear_axle_to_center_m * (cos(heading) - cos(truck.heading_rad))
+        y_m += rear_axle_to_center_m * (sin(heading) - sin(truck.heading_rad))
+    projection = road.project(x_m, y_m, near_station_m=truck.s_m)
     next_truck = replace(
         truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
         speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
@@ -223,7 +287,7 @@ def _drive_truck(
     return next_truck
 
 
-def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
+def _road_contact(road: MountainRoad, footprint: Footprint, *, near_station_m: float | None = None) -> str | None:
     # Along a curved wall, a truck's side can cross a boundary between its
     # corners. Check intermediate points at roughly metre-scale intervals.
     for start, end in _edges(footprint):
@@ -232,6 +296,7 @@ def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
             t = step / subdivisions
             point = road.project(
                 start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t,
+                near_station_m=near_station_m,
             )
             lower, upper = road.bounds(point.point.s_m)
             if point.lateral_m > upper + 1e-6:
@@ -242,18 +307,43 @@ def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
 
 
 class MountainSimulation:
-    """A manually driven large truck sharing one road with a scripted small truck."""
+    """A manually driven vehicle with an optional scripted oncoming truck."""
 
     def __init__(
         self, road: MountainRoad | None = None, *, small_truck: bool = True, loaded: bool = True,
+        start_station_m: float | None = None, turn_radius_m: float = LARGE_TURN_RADIUS_M,
+        wheelbase_m: float = 0.0, rear_axle_to_center_m: float = 0.0, automatic_low_range: bool = False,
+        recoverable_road_contacts: bool = False, dimensions: TruckDimensions = LARGE_TRUCK,
+        empty_mass_kg: float = LARGE_EMPTY_MASS_KG, payload_mass_kg: float = AGGREGATE_MASS_KG,
     ) -> None:
         self.road = prototype_road() if road is None else road
+        if not isfinite(turn_radius_m) or turn_radius_m <= 0.0:
+            raise ValueError("turn radius must be positive and finite")
+        if not isfinite(wheelbase_m) or wheelbase_m < 0.0 or not 0.0 <= rear_axle_to_center_m < dimensions.length_m / 2:
+            raise ValueError("invalid vehicle axle geometry")
+        if not isfinite(empty_mass_kg) or empty_mass_kg <= 0.0 or not isfinite(payload_mass_kg) or payload_mass_kg < 0.0:
+            raise ValueError("invalid vehicle mass")
+        self.turn_radius_m = turn_radius_m
+        self.wheelbase_m = wheelbase_m
+        self.rear_axle_to_center_m = rear_axle_to_center_m
+        self._automatic_low_range = automatic_low_range
+        self._dimensions = dimensions
+        self._empty_mass_kg = empty_mass_kg
+        self._payload_mass_kg = payload_mass_kg
+        end_margin_m = dimensions.length_m / 2 + 0.5
+        if start_station_m is not None and (
+            not isfinite(start_station_m) or not end_margin_m <= start_station_m <= self.road.length_m - end_margin_m
+        ):
+            raise ValueError("start station must leave room for the vehicle at either end of the road")
+        self._start_station_m = PLAYER_START_M if start_station_m is None else start_station_m
         self.loaded = loaded
         self._has_oncoming = small_truck
+        self._recoverable_road_contacts = recoverable_road_contacts
         self.reset()
 
     def reset(self) -> None:
-        self.truck = _at_road_point(self.road.at(PLAYER_START_M), PLAYER_LATERAL_M, LARGE_TRUCK)
+        self.truck = _at_road_point(self.road.at(self._start_station_m), PLAYER_LATERAL_M, self._dimensions)
+        self.truck = replace(self.truck, pitch_rad=atan(_road_grade(self.road, self.truck.s_m, self.truck.heading_rad)))
         self.oncoming = (
             _at_road_point(
                 self.road.at(self.road.bay_start_m + 6.0), ONCOMING_LATERAL_M, SMALL_TRUCK,
@@ -265,8 +355,16 @@ class MountainSimulation:
         self.closest_clearance_m: float | None = None
         self.closest_clearance_station_m: float | None = None
         self.collision: str | None = None
+        self.road_contact_notice: str | None = None
         self.finished = False
+        self.parking_brake = False
         self._traffic_started = False
+
+    def toggle_parking_brake(self) -> bool:
+        if self.truck.speed_mps != 0.0 or self.collision is not None or self.finished:
+            return False
+        self.parking_brake = not self.parking_brake
+        return True
 
     def _passing_truck(self, dt_s: float) -> TruckState | None:
         if self.oncoming is None or not self._traffic_started:
@@ -294,32 +392,43 @@ class MountainSimulation:
         )
         return ONCOMING_PRACTICE_WIDTH_SHARE * max(0.0, width_m - NARROW_BEND_WIDTH_M)
 
-    def _road_contact(self, footprint: Footprint) -> str | None:
-        return _road_contact(self.road, footprint)
+    def _road_contact(self, footprint: Footprint, *, near_station_m: float | None = None) -> str | None:
+        return _road_contact(self.road, footprint, near_station_m=near_station_m)
 
     def _advance(self, controls: DriveInput, dt_s: float) -> None:
-        next_truck = _drive_truck(self.road, self.truck, controls, dt_s, loaded=self.loaded)
+        next_truck = self.truck if self.parking_brake else _drive_truck(
+            self.road, self.truck, controls, dt_s, loaded=self.loaded, turn_radius_m=self.turn_radius_m,
+            wheelbase_m=self.wheelbase_m, rear_axle_to_center_m=self.rear_axle_to_center_m,
+            automatic_low_range=self._automatic_low_range, empty_mass_kg=self._empty_mass_kg,
+            payload_mass_kg=self._payload_mass_kg,
+        )
         self._traffic_started = self._traffic_started or next_truck.speed_mps > 0.0
         next_oncoming = self._passing_truck(dt_s)
         self.elapsed_s += dt_s
         footprint = _footprint(next_truck)
-        collision = self._road_contact(footprint)
+        collision = self._road_contact(footprint, near_station_m=next_truck.s_m)
         if next_oncoming is not None:
             clearance = _vehicle_clearance(footprint, _footprint(next_oncoming))
             if self.closest_clearance_m is None or clearance < self.closest_clearance_m:
                 self.closest_clearance_m = clearance
                 self.closest_clearance_station_m = next_truck.s_m
             if clearance == 0.0:
-                collision = collision or "oncoming"
+                collision = "oncoming" if self._recoverable_road_contacts else collision or "oncoming"
         if collision is not None:
-            self.collision = collision
             self.truck = replace(self.truck, speed_mps=0.0)
+            if self._recoverable_road_contacts and collision in {"rock_wall", "guardrail"}:
+                self.road_contact_notice = collision
+                self.oncoming = next_oncoming
+                return
+            self.collision = collision
             if self.oncoming is not None:
                 self.oncoming = replace(self.oncoming, speed_mps=0.0)
             return
+        if next_truck.speed_mps > 0.0:
+            self.road_contact_notice = None
         self.truck = next_truck
         self.oncoming = next_oncoming
-        finish_station_m = self.road.length_m - LARGE_TRUCK.length_m / 2 - 0.5
+        finish_station_m = self.road.length_m - self.truck.dimensions.length_m / 2 - 0.5
         if not self.truck.reversing and self.truck.s_m >= finish_station_m:
             self.finished = True
             self.truck = replace(self.truck, speed_mps=0.0)

@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 
 type Point3 = tuple[float, float, float]
+type MirrorCamera = Callable[[Point3, Point3, int, int, float], _Camera]
 
 
 def _world(truck: TruckState, forward: float, lateral: float, height: float) -> Point3:
@@ -30,14 +31,19 @@ def _world(truck: TruckState, forward: float, lateral: float, height: float) -> 
     )
 
 
-def driver_view(truck: TruckState) -> tuple[Point3, Point3]:
+def driver_view(truck: TruckState, *, coach: bool = False) -> tuple[Point3, Point3]:
     """Place the driver's eye in the front left of the pitched cab model."""
-    forward = truck.dimensions.length_m * 0.36
+    forward = truck.dimensions.length_m / 2 - 0.60 if coach else truck.dimensions.length_m * 0.36
     lateral = truck.dimensions.width_m * 0.20
-    eye_height = 2.72
+    eye_height = 1.92 if coach else 2.72
     eye = _world(truck, forward, lateral, eye_height)
-    target = _world(truck, forward + 16.0, lateral, eye_height - 1.7)
+    target = _world(truck, forward + 16.0, lateral, eye_height - (1.35 if coach else 1.7))
     return eye, target
+
+
+def windshield_center(truck: TruckState, *, coach: bool = False) -> Point3:
+    """Reference point on the vehicle's centerline at the base of the windshield."""
+    return _world(truck, truck.dimensions.length_m / 2, 0.0, 1.50 if coach else 2.05)
 
 
 def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float]:
@@ -48,7 +54,9 @@ def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float
         divisions = ceil(hypot(dx, dy))
         for index in range(divisions):
             fraction = index / divisions
-            contact = road.project(start[0] + dx * fraction, start[1] + dy * fraction)
+            contact = road.project(
+                start[0] + dx * fraction, start[1] + dy * fraction, near_station_m=truck.s_m,
+            )
             right_edge, left_edge = road.bounds(contact.point.s_m)
             road_left_m = min(road_left_m, left_edge - contact.lateral_m)
             road_right_m = min(road_right_m, contact.lateral_m - right_edge)
@@ -58,67 +66,82 @@ def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float
     return (left_m, right_m) if same_heading else (right_m, left_m)
 
 
-def _mirror_view(truck: TruckState, side: int) -> tuple[Point3, Point3]:
-    forward = truck.dimensions.length_m * 0.39
-    lateral = side * (truck.dimensions.width_m / 2 + 0.32)
-    eye_height = 2.55
-    eye = _world(truck, forward, lateral, eye_height)
-    target = _world(truck, forward - 14.0, lateral + side * 2.9, eye_height - 2.30)
-    return eye, target
+def _mirror_views(
+    truck: TruckState, side: int, *, coach: bool = False,
+) -> tuple[tuple[Point3, Point3], tuple[Point3, Point3]]:
+    forward = truck.dimensions.length_m / 2 - 0.35 if coach else truck.dimensions.length_m * 0.39
+    lateral = side * (truck.dimensions.width_m / 2 + (0.30 if coach else 0.46))
+    main_eye = _world(truck, forward, lateral, 2.08 if coach else 2.65)
+    main_target = _world(truck, forward - 24.0, lateral + side * 6.2, 0.65)
+    wide_eye = _world(truck, forward, lateral, 1.85 if coach else 2.40)
+    wide_target = _world(truck, forward - 5.5, lateral + side * 2.8, -1.4)
+    return (main_eye, main_target), (wide_eye, wide_target)
 
 
-def _rear_scene(truck: TruckState, scene_faces: Sequence[_Face]) -> list[_Face]:
-    # Both mirrors share a cut of the scene. Include the own truck exterior
-    # and any nearby face that reaches rearward or alongside the windshield.
+def _mirror_scenes(truck: TruckState, scene_faces: Sequence[_Face]) -> tuple[list[_Face], list[_Face]]:
+    # The lower lenses only need the adjacent road and vehicle geometry.
     heading_x, heading_y = cos(truck.heading_rad), sin(truck.heading_rad)
-    front = truck.dimensions.length_m / 2 + 1.0
-    return [
-        face for face in scene_faces
-        if any(
-            -52.0 <= (x - truck.x_m) * heading_x + (y - truck.y_m) * heading_y <= front
-            for x, y, _ in face.vertices
-        )
-    ]
+    origin = truck.x_m * heading_x + truck.y_m * heading_y
+    front = origin + truck.dimensions.length_m / 2 + 1.0
+    rear_limit, nearby_limit = origin - 52.0, origin - 13.0
+    rear, nearby = [], []
+    for face in scene_faces:
+        stations = tuple(x * heading_x + y * heading_y for x, y, _ in face.vertices)
+        if min(stations) <= front:
+            nearest = max(stations)
+            if nearest >= rear_limit:
+                rear.append(face)
+            if nearest >= nearby_limit:
+                nearby.append(face)
+    return rear, nearby
+
+
+def _draw_glass(
+    painter: QPainter, glass: QRectF, view: tuple[Point3, Point3], horizontal_fov_deg: float,
+    faces: list[_Face], camera_factory: MirrorCamera,
+) -> None:
+    clip = QPainterPath()
+    clip.addRoundedRect(glass, 4, 4)
+    painter.save()
+    # Keep the fast raster path for the terrain and the small glass clip.
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+    sky = QLinearGradient(0, glass.top(), 0, glass.bottom())
+    sky.setColorAt(0.0, QColor("#a3b8bd"))
+    sky.setColorAt(1.0, QColor("#a6b3a0"))
+    painter.fillRect(glass, sky)
+    painter.translate(glass.right(), glass.top())
+    painter.scale(-1, 1)
+    camera_factory(*view, int(glass.width()), int(glass.height()), horizontal_fov_deg).draw(painter, faces)
+    painter.restore()
 
 
 def draw_mirrors(
     painter: QPainter, width: int, height: int, road: MountainRoad, truck: TruckState,
-    scene_faces: Sequence[_Face], camera_factory: Callable[[Point3, Point3, int, int], _Camera],
+    scene_faces: Sequence[_Face], camera_factory: MirrorCamera, *, coach: bool = False,
 ) -> None:
-    """Draw live mirror glass and clearance readouts within the cab frame."""
-    mirror_w = min(130, max(100, round(width * 0.135)))
-    mirror_h = min(134, max(91, round(height * 0.19)))
+    """Draw the main and convex-style views with a clearance readout on each side."""
+    mirror_w = min(132, max(108, round(width * 0.135)))
+    main_h = min(148, max(94, round(height * 0.195)))
+    wide_h = min(72, max(42, round(height * 0.09)))
     inset = min(55, round(width * 0.047))
     top = max(172, round(height * 0.30))
-    rear_faces = _rear_scene(truck, scene_faces)
+    rear_faces, nearby_faces = _mirror_scenes(truck, scene_faces)
     left_gap, right_gap = side_clearances(road, truck)
     for side, x, label, clearance in (
         (1, inset, "左侧净距", left_gap),
         (-1, width - inset - mirror_w, "右侧净距", right_gap),
     ):
-        frame = QRectF(x, top, mirror_w, mirror_h)
-        glass = frame.adjusted(4, 4, -4, -4)
+        frame = QRectF(x, top, mirror_w, main_h + wide_h)
+        main_glass = QRectF(x, top, mirror_w, main_h).adjusted(4, 4, -4, -2)
+        wide_glass = QRectF(x, top + main_h, mirror_w, wide_h).adjusted(4, 2, -4, -4)
         painter.save()
-        painter.setPen(QColor("#718782"))
-        painter.setBrush(QColor("#182628"))
-        painter.drawRoundedRect(frame, 8, 8)
-
-        clip = QPainterPath()
-        clip.addRoundedRect(glass, 5, 5)
-        painter.save()
-        painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
-        sky = QLinearGradient(0, glass.top(), 0, glass.bottom())
-        sky.setColorAt(0.0, QColor("#a0b3b5"))
-        sky.setColorAt(1.0, QColor("#839485"))
-        painter.fillRect(glass, sky)
-        painter.translate(glass.right(), glass.top())
-        painter.scale(-1, 1)
-        # Match the main 3D pass. Antialiasing the clipped terrain polygons in
-        # the small glass doubles the frame time on the Windows Qt renderer.
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        eye, target = _mirror_view(truck, side)
-        camera_factory(eye, target, int(glass.width()), int(glass.height())).draw(painter, rear_faces)
-        painter.restore()
+        painter.setPen(QColor("#657c79"))
+        painter.setBrush(QColor("#122123"))
+        painter.drawRoundedRect(frame, 7, 7)
+        main_view, wide_view = _mirror_views(truck, side, coach=coach)
+        _draw_glass(painter, main_glass, main_view, 46.0, rear_faces, camera_factory)
+        _draw_glass(painter, wide_glass, wide_view, 90.0, nearby_faces, camera_factory)
 
         readout = QRectF(x, frame.bottom() + 5, mirror_w, 20)
         painter.setPen(Qt.PenStyle.NoPen)

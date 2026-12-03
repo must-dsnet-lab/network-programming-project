@@ -2,7 +2,7 @@
 
 虚拟小车网络遥控 · 网络编程小组项目（MUST）。
 
-[协议清单](#protocol-checklist) · [体验清单](#experience-checklist) · [团队开发规范](docs/development-standards.md)
+[协议清单](#protocol-checklist) · [体验清单](#experience-checklist) · [期末三维运输](#mountain-transport) · [团队开发规范](docs/development-standards.md)
 
 <a id="final-release"></a>
 
@@ -67,13 +67,56 @@
 
 [详细开发路线](docs/development-roadmap.md) · [AI 与贡献者入口](AGENTS.md) · [图 10 核心函数运行结构](#advanced-runtime-map) · [展开模块与函数关系](docs/runtime-reference.md) · [新增验收记录](docs/verification.md)
 
-### 期末三维盘山小样
+<a id="mountain-transport"></a>
+<a id="期末三维盘山小样"></a>
 
-通过源码入口 `python -m examples.demo_mountain_prototype` 可本机体验 134 m 的贴崖试验路，核对单车爬坡、两车型弯中错车和碰撞反馈。左键拖动可绕车观察，`F` 进入带后视镜的驾驶室，`V` 切换全局俯视。默认加宽弯道已完成一轮手动全程试跑，`--narrow` 可复现最初的窄弯。 [运行与试跑记录](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) · [期末开发顺序](docs/development-roadmap.md#65-开发顺序草案)
+### 期末三维盘山运输
 
-加 `--dual` 可在同一条路上体验两辆大货车。默认玩家开 A 车、AI 开 B 车，指定 `--ai A` 可改为玩家开 B 车。`Tab` 切换观察车辆，`--bay-practice` 从会车湾附近开始练习。加 `--two-windows` 可打开分别绑定 A、B 车的两个本机驾驶窗口，切换窗口焦点开展一次固定湾会车。 [双车入口与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型) · [同机双窗口会车验收](docs/final-mountain-transport-scenario.md#同机双窗口会车验收)
+在天门山比例场景运行双车运输。A 满载碎石上山，在工程站卸货。B 空载下山，在 A 的出发站装货。短途 **775 m**、中途 **1,875 m**、长途 **5,900 m**，各有一个固定会车湾。 [站点与路线](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 
-默认使用 D 挡，油门上限为 0%。按 `Shift` 不满 0.5 秒即松开可升一档，先升到 20% 再按 `W` 前进或停稳后按 `S` 倒车。按住 `Shift` 0.5 秒降一档，之后每 0.3 秒再降一档，直到松手或降到 0%。长按后松手保持当前上限。所有视角均显示当前上限。用 `空格` 制动。用 `↑+←` / `↑+→` 转向，松开左右键后继续按住 `↑` 可保持舵角，松开 `↑` 后缓慢回中。`X` 立即回中。 [精细操控与可选挡位](docs/final-mountain-transport-scenario.md#本机驾驶室与虚拟方向盘)
+<a id="mountain-transport-current"></a>
+
+#### 当前任务怎么跑
+
+按 [1.2 创建环境与安装依赖](#environment-setup) 配好环境后，在仓库根目录运行。第一条打开图形启动界面，第二条在终端自动复跑短途任务。
+
+```powershell
+.\.venv\Scripts\python.exe -m examples.demo_mountain_prototype --delivery
+.\.venv\Scripts\python.exe -m examples.demo_mountain_prototype --delivery --check --route short --role a --difficulty normal
+```
+
+- **选择角色。** 单人可开 A 或 B，另一辆由 AI 驾驶。AB 本机模式可创建多个房间，每个房间保存路线、难度和房主座位。选定房间后，另一座位加入并打开两个驾驶窗口，键盘操控当前聚焦窗口的车辆。 [房间与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
+- **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后显示「运输完成」。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
+- **碰撞与耐久。** 碰撞后车辆反弹，损伤按撞击强度扣减。两车初始耐久为 100，简单、普通、困难的伤害系数分别为 0.65、1.00、1.45。持续贴住同一侧路缘只结算一次，耐久归零可按 `R` 重开。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
+
+货车默认 D 挡，油门上限从 0% 起步。点按 `Shift` 每次升一档，六个上限位置的前进限速为 0、6、14、24、36、48 km/h。长按 `Shift` 0.5 秒先降一档，之后每 0.3 秒再降一档。`W/S` 前进或倒车，`空格` 制动。行驶中按反向键会先减速，停稳后转为反向行驶，同时按 `W` 和 `S` 则保持制动。`↑+←` / `↑+→` 逐步转向，只按住 `↑` 保舵，松开后平滑回中。`X` 立即回中。 [驾驶键位与限速](docs/final-mountain-transport-scenario.md#油门档位与车速)
+
+按 `F` 切换驾驶室和第三人称，第三人称下用左键拖动绕车。按 `V` 查看全景，左键拖动平移、右键拖动旋转，滚轮缩放，`C` 恢复初始构图。驾驶室眼点在车身左侧，主镜看后方，广角近距镜看车旁路缘。 [驾驶室视角](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck)
+
+以下两张图取自 Windows 本机短途脚本复跑，截图时 B 已进湾，A 正沿主路通过。
+
+![天门山运输任务的驾驶室，含左右两组后视镜、任务提示和油门仪表](reference_image/mountain/tianmen-delivery-cab.png)
+
+![天门山运输任务的全景，展示连续折返道路与峡谷](reference_image/mountain/tianmen-delivery-overview.png)
+
+项目负责人确认本机基本流程和驾驶体验。Windows 本机自动复跑覆盖短途单人 A、单人 B、AB，以及中途和长途 AB。另验证了 A、B 分别先到湾区时的避让，以及 B 先到站时独立装货。加入引擎迁移基线导出后，Python 3.12、Qt 离屏的全量回归共 856 项通过。 [复现与测量](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission) · [引擎迁移基线](docs/mountain-engine-migration.md)
+
+<a id="mountain-transport-history"></a>
+
+#### 三维开发历程与历史入口
+
+下表的启动参数接在 `python -m examples.demo_mountain_prototype` 后。早期小样和天门山试车保留独立入口，当前运输从 [`--delivery`](#mountain-transport-current) 进入。
+
+| 阶段 | 改动与验证 | 复跑入口与记录 |
+| --- | --- | --- |
+| 运动与三维小样 | 从二维固定步长的加速、滑行、制动、转向推进到约 134 m 贴崖路。用坡道高程、第三人称环视和一大一小的错车验证车身走线。默认加宽弯道已人工走完全程。 | 基础入口直接启动。`--narrow` 复跑初版窄弯。 [二维驾驶](#desktop-2d-driving) · [第一轮三维试跑](docs/final-mountain-transport-scenario.md#7-第一轮可驾驶小样) |
+| 两大车与本机双窗口 | 加入倒车和固定湾。两个驾驶窗口共用场景和时钟，各自负责一辆车。项目负责人已轮流操控两车通过会车路段。 | `--dual` 默认开 A、AI 开 B，加 `--ai A` 改为玩家开 B。`--bay-practice` 从湾区附近练习。`--two-windows` 打开同机双窗口。 [双车入口与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型) · [同机双窗口验收](docs/final-mountain-transport-scenario.md#同机双窗口会车验收) |
+| 三维远程回环预检 | 两个本机客户端各自通过 TLS 和 UDP 控制一辆车。预检验证了 A 停发触发停车时，B 仍可继续行驶。物理双机运输另行验收。 | `python -m examples.demo_mountain_remote --check`。 [双端远程回环预检](docs/final-mountain-transport-scenario.md#双端远程回环预检) |
+| 站点、装卸与换班 | 两端加宽站坪并设置装卸位。首程完成被勾选，在约 270 m 的扩展短路还验证了掉头、站内换班、返程第二次会车及到站。 | `--transport-demo` 复跑首程，加 `--round-trip` 复跑早期换班与返程。 [首程人工验证](docs/final-mountain-transport-scenario.md#短路线本机运输演示) · [换班及返程](docs/final-mountain-transport-scenario.md#短路线换班与返程) |
+| 环视、驾驶室与操纵 | 增加第一人称驾驶室、主镜和广角近距镜，保留第三人称环视与全局视角。调整油门档、转向保舵、回中和倒车切换。天门山版本进一步将驾驶员眼点置于车身左侧。 | [驾驶室及方向盘](docs/final-mountain-transport-scenario.md#本机驾驶室与虚拟方向盘) · [天门山左侧驾驶视角](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck) |
+| 车速与真实用时 | 用单调时钟累计真实经过时间，按 16 ms 步长推进仿真。旧原型在 Windows 离屏水平直道对照中，单窗、双窗的 14 与 48 km/h 四组测量偏差均在 0.15% 以内。 | [测速方法与四组原始记录](docs/final-mountain-transport-scenario.md#现实时间速度验收) |
+| 天门山重建 | 用实景轨迹与高程重建约 4.46 km 的天门山上段，加入峡谷水系、三处道路跨沟和一处保留高差的立交。该货车试车入口保留原路难度，撞到岩壁或护栏后可倒车退出。 | `--tianmen` 试驾，加 `--check` 检查路长、净升、跨沟和起步。 [地形与完整截段](docs/final-mountain-transport-scenario.md#tianmen-reference-scene) |
+| 景区中巴与比例货车 | 中巴在约 6.0 m 宽的路面验证车路比例和渐变弯形，采用 `←/→` 直接转向。再按轴距比放大弯道与地形、按车宽比换算铺装，得到约 5.98 km 的货车场景。常规路宽 7.61 m，两处参考回头弯半径约 12.7 m。 | `--tianmen --coach` 开中巴。`--tianmen --scaled-truck` 驾驶比例场景中的货车。 [中巴复跑](docs/final-mountain-transport-scenario.md#tianmen-coach-mode) · [比例与急弯验证](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck) |
 
 ### 开发清单（交付归档）
 
