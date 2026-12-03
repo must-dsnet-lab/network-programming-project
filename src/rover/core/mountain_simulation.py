@@ -253,7 +253,7 @@ def _drive_truck(
     chord = distance * sin(half_turn) / half_turn if half_turn else distance
     x_m = truck.x_m + chord * cos(truck.heading_rad + half_turn)
     y_m = truck.y_m + chord * sin(truck.heading_rad + half_turn)
-    projection = road.project(x_m, y_m)
+    projection = road.project(x_m, y_m, near_station_m=truck.s_m)
     next_truck = replace(
         truck, x_m=x_m, y_m=y_m, z_m=projection.point.z_m, heading_rad=heading,
         speed_mps=speed, s_m=projection.point.s_m, lateral_m=projection.lateral_m,
@@ -264,7 +264,7 @@ def _drive_truck(
     return next_truck
 
 
-def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
+def _road_contact(road: MountainRoad, footprint: Footprint, *, near_station_m: float | None = None) -> str | None:
     # Along a curved wall, a truck's side can cross a boundary between its
     # corners. Check intermediate points at roughly metre-scale intervals.
     for start, end in _edges(footprint):
@@ -273,6 +273,7 @@ def _road_contact(road: MountainRoad, footprint: Footprint) -> str | None:
             t = step / subdivisions
             point = road.project(
                 start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t,
+                near_station_m=near_station_m,
             )
             lower, upper = road.bounds(point.point.s_m)
             if point.lateral_m > upper + 1e-6:
@@ -287,14 +288,22 @@ class MountainSimulation:
 
     def __init__(
         self, road: MountainRoad | None = None, *, small_truck: bool = True, loaded: bool = True,
+        start_station_m: float | None = None,
     ) -> None:
         self.road = prototype_road() if road is None else road
+        end_margin_m = LARGE_TRUCK.length_m / 2 + 0.5
+        if start_station_m is not None and (
+            not isfinite(start_station_m) or not end_margin_m <= start_station_m <= self.road.length_m - end_margin_m
+        ):
+            raise ValueError("start station must leave room for the truck at either end of the road")
+        self._start_station_m = PLAYER_START_M if start_station_m is None else start_station_m
         self.loaded = loaded
         self._has_oncoming = small_truck
         self.reset()
 
     def reset(self) -> None:
-        self.truck = _at_road_point(self.road.at(PLAYER_START_M), PLAYER_LATERAL_M, LARGE_TRUCK)
+        self.truck = _at_road_point(self.road.at(self._start_station_m), PLAYER_LATERAL_M, LARGE_TRUCK)
+        self.truck = replace(self.truck, pitch_rad=atan(_road_grade(self.road, self.truck.s_m, self.truck.heading_rad)))
         self.oncoming = (
             _at_road_point(
                 self.road.at(self.road.bay_start_m + 6.0), ONCOMING_LATERAL_M, SMALL_TRUCK,
@@ -335,8 +344,8 @@ class MountainSimulation:
         )
         return ONCOMING_PRACTICE_WIDTH_SHARE * max(0.0, width_m - NARROW_BEND_WIDTH_M)
 
-    def _road_contact(self, footprint: Footprint) -> str | None:
-        return _road_contact(self.road, footprint)
+    def _road_contact(self, footprint: Footprint, *, near_station_m: float | None = None) -> str | None:
+        return _road_contact(self.road, footprint, near_station_m=near_station_m)
 
     def _advance(self, controls: DriveInput, dt_s: float) -> None:
         next_truck = _drive_truck(self.road, self.truck, controls, dt_s, loaded=self.loaded)
@@ -344,7 +353,7 @@ class MountainSimulation:
         next_oncoming = self._passing_truck(dt_s)
         self.elapsed_s += dt_s
         footprint = _footprint(next_truck)
-        collision = self._road_contact(footprint)
+        collision = self._road_contact(footprint, near_station_m=next_truck.s_m)
         if next_oncoming is not None:
             clearance = _vehicle_clearance(footprint, _footprint(next_oncoming))
             if self.closest_clearance_m is None or clearance < self.closest_clearance_m:

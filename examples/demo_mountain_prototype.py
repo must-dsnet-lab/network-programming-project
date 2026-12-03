@@ -10,6 +10,7 @@ from rover.core.mountain_simulation import (
     LARGE_TURN_RADIUS_M,
     MAX_STEP_S,
     PLAYER_LATERAL_M,
+    MountainDriveInput,
     MountainSimulation,
     TruckState,
 )
@@ -345,8 +346,10 @@ def _show_return_check(simulation: MountainTrafficSimulation) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Local short mountain-road driving prototype.")
+    parser = argparse.ArgumentParser(description="Local mountain-road driving prototype.")
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
+    parser.add_argument("--tianmen", action="store_true", help="open the full Tianmen upper-road terrain and stream")
+    parser.add_argument("--tianmen-from", type=float, metavar="METRES", help="choose the starting station on the Tianmen road")
     parser.add_argument("--solo", action="store_true", help="remove the scripted oncoming small truck")
     parser.add_argument("--empty", action="store_true", help="drive the large truck without aggregate")
     parser.add_argument("--narrow", action="store_true", help="restore the original narrow bend")
@@ -385,8 +388,35 @@ def main() -> int:
         parser.error("--ai requires --dual")
     if dual and (args.solo or args.empty):
         parser.error("--solo and --empty apply only to the single-truck mode")
+    if args.tianmen and (dual or args.narrow):
+        parser.error("--tianmen is a single-truck scene with its own road width")
+    if args.tianmen_from is not None and not args.tianmen:
+        parser.error("--tianmen-from requires --tianmen")
 
-    road = prototype_road(narrow=args.narrow, turnaround_aprons=args.round_trip)
+    tianmen = None
+    if args.tianmen:
+        from rover.core.tianmen_scene import tianmen_scene
+
+        tianmen = tianmen_scene()
+        road = tianmen.road
+        try:
+            simulation = MountainSimulation(
+                road, small_truck=False, loaded=not args.empty, start_station_m=args.tianmen_from,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        if args.check:
+            simulation.step(MountainDriveInput(1.0, 0.0, 0.0, forward_speed_limit_mps=6.0 / 3.6), 0.5)
+            moving = simulation.truck.speed_mps > 0.0 and simulation.collision is None
+            elevations = road.at(road.length_m).z_m - road.at(0.0).z_m
+            print(f"Road: {road.length_m:.1f} m; net climb: {elevations:.1f} m")
+            print(f"Water crossings: {len(tianmen.stream_crossings_m)}")
+            passed = 4200 < road.length_m < 4500 and len(tianmen.stream_crossings_m) == 3 and moving
+            print(f"Tianmen scene: {'passed' if passed else 'failed'} (geometry and initial motion)")
+            return 0 if passed else 1
+    else:
+        road = prototype_road(narrow=args.narrow, turnaround_aprons=args.round_trip)
+
     if dual:
         ai_truck = args.ai
         if not two_windows and (bay_practice or (ai_truck is None and not args.check)):
@@ -399,7 +429,7 @@ def main() -> int:
             if args.transport_demo:
                 return _show_transport_check(simulation)
             return _show_bay_check(simulation) if bay_practice else _show_dual_check(simulation)
-    else:
+    elif tianmen is None:
         simulation = MountainSimulation(road, small_truck=not args.solo, loaded=not args.empty)
         if args.check:
             return _show_check(simulation)
@@ -414,7 +444,7 @@ def main() -> int:
     else:
         from rover.desktop.mountain_view import MountainWindow
 
-        window = MountainWindow(simulation)
+        window = MountainWindow(simulation, tianmen=tianmen) if tianmen is not None else MountainWindow(simulation)
         window.show()
     return app.exec()
 

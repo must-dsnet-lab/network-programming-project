@@ -49,7 +49,9 @@ class MountainRoad:
     apron_extension_m: float = 0.0
     apron_taper_m: float = 0.0
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
-    _projection_segments: tuple[tuple[RoadPoint, RoadPoint], ...] = field(init=False, repr=False)
+    _projection_blocks: tuple[tuple[float, float, float, float, tuple[tuple[RoadPoint, RoadPoint], ...]], ...] = field(
+        init=False, repr=False,
+    )
 
     def __post_init__(self) -> None:
         stations = tuple(point.s_m for point in self.samples)
@@ -61,7 +63,13 @@ class MountainRoad:
             lower = bisect_left(stations, self.apron_extension_m)
             upper = bisect_right(stations, self.length_m - self.apron_extension_m)
             projection_samples = (self.samples[0], *self.samples[lower:upper], self.samples[-1])
-        object.__setattr__(self, "_projection_segments", tuple(zip(projection_samples, projection_samples[1:])))
+        blocks = []
+        size = 24 if len(projection_samples) > 256 else len(projection_samples)
+        for start in range(0, len(projection_samples) - 1, size):
+            block = projection_samples[start:start + size + 1]
+            xs, ys = zip(*((point.x_m, point.y_m) for point in block))
+            blocks.append((min(xs), max(xs), min(ys), max(ys), tuple(zip(block, block[1:]))))
+        object.__setattr__(self, "_projection_blocks", tuple(blocks))
 
     @property
     def length_m(self) -> float:
@@ -88,21 +96,36 @@ class MountainRoad:
             width_m=left.width_m + ratio * (right.width_m - left.width_m),
         )
 
-    def project(self, x_m: float, y_m: float) -> RoadProjection:
-        """Find the nearest centerline segment in plan view."""
+    def project(self, x_m: float, y_m: float, *, near_station_m: float | None = None) -> RoadProjection:
+        """Find the nearest centerline segment, optionally on the current deck."""
         best_station_m = 0.0
         best_distance_squared = math.inf
-        for start, end in self._projection_segments:
-            dx = end.x_m - start.x_m
-            dy = end.y_m - start.y_m
-            fraction = ((x_m - start.x_m) * dx + (y_m - start.y_m) * dy) / (dx * dx + dy * dy)
-            fraction = min(1.0, max(0.0, fraction))
-            difference_x = x_m - (start.x_m + fraction * dx)
-            difference_y = y_m - (start.y_m + fraction * dy)
-            distance_squared = difference_x * difference_x + difference_y * difference_y
-            if distance_squared < best_distance_squared:
-                best_distance_squared = distance_squared
-                best_station_m = start.s_m + fraction * (end.s_m - start.s_m)
+        start_m, end_m = -math.inf, math.inf
+        if near_station_m is not None:
+            # A simulation step or a vehicle footprint corner cannot move
+            # between the two station ranges of a vertically stacked road.
+            start_m = near_station_m - 24.0
+            end_m = near_station_m + 24.0
+        for xmin, xmax, ymin, ymax, segments in self._projection_blocks:
+            if segments[-1][1].s_m < start_m or segments[0][0].s_m > end_m:
+                continue
+            bound_x = max(xmin - x_m, x_m - xmax, 0.0)
+            bound_y = max(ymin - y_m, y_m - ymax, 0.0)
+            if bound_x * bound_x + bound_y * bound_y >= best_distance_squared:
+                continue
+            for start, end in segments:
+                if end.s_m < start_m or start.s_m > end_m:
+                    continue
+                dx = end.x_m - start.x_m
+                dy = end.y_m - start.y_m
+                fraction = ((x_m - start.x_m) * dx + (y_m - start.y_m) * dy) / (dx * dx + dy * dy)
+                fraction = min(1.0, max(0.0, fraction))
+                difference_x = x_m - (start.x_m + fraction * dx)
+                difference_y = y_m - (start.y_m + fraction * dy)
+                distance_squared = difference_x * difference_x + difference_y * difference_y
+                if distance_squared < best_distance_squared:
+                    best_distance_squared = distance_squared
+                    best_station_m = start.s_m + fraction * (end.s_m - start.s_m)
 
         point = self.at(best_station_m)
         lateral_m = (

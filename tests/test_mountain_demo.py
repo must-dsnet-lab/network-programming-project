@@ -7,6 +7,16 @@ from examples.demo_mountain_prototype import main
 
 
 class TestMountainDemo(unittest.TestCase):
+    def test_tianmen_check_loads_the_full_scene_without_qt(self):
+        output = StringIO()
+        with (
+            patch("sys.argv", ["demo_mountain_prototype", "--tianmen", "--check"]),
+            redirect_stdout(output), redirect_stderr(StringIO()),
+        ):
+            self.assertEqual(main(), 0)
+        self.assertIn("Water crossings: 3", output.getvalue())
+        self.assertIn("Tianmen scene: passed", output.getvalue())
+
     def test_dual_check_runs_with_either_vehicle_driven_by_ai(self):
         for ai_options in (["--ai", "A"], ["--ai", "B"]):
             with self.subTest(ai=ai_options):

@@ -73,7 +73,9 @@
 
 加 `--dual` 可在同一条路上体验两辆大货车。默认玩家开 A 车、AI 开 B 车，指定 `--ai A` 可改为玩家开 B 车。`Tab` 切换观察车辆，`--bay-practice` 从会车湾附近开始练习。加 `--two-windows` 可打开分别绑定 A、B 车的两个本机驾驶窗口，切换窗口焦点开展一次固定湾会车。 [双车入口与会车复跑](docs/final-mountain-transport-scenario.md#8-本机双车同图原型) · [同机双窗口会车验收](docs/final-mountain-transport-scenario.md#同机双窗口会车验收)
 
-加 `--transport-demo` 可从两端站点开始本机双车运输。项目负责人已用两个窗口完成首程，A 车到山顶卸货，B 车到山脚装货。再加 `--round-trip` 时，134 m 山路两端各接一块带标线的平整站坪。整车驶入即可停稳装卸，之后可自行或辅助掉头、换班和完成第二次会车。宽站坪版本已完成双窗口人工整轮试跑。下一版先按 **2.02 km** 定线，在车辆稀少、停等较少的条件下，单程以现实时间约 3 分钟为目标。车辆耐久与碰撞后果另列为后续任务。 [短路线本机运输演示](docs/final-mountain-transport-scenario.md#短路线本机运输演示) · [短路线换班与返程](docs/final-mountain-transport-scenario.md#短路线换班与返程) · [长路线开发计划](docs/development-roadmap.md#long-route-development-plan)
+加 `--transport-demo` 可从两端站点开始本机双车运输。项目负责人已用两个窗口完成首程，A 车到山顶卸货，B 车到山脚装货。再加 `--round-trip` 时，134 m 山路两端各接一块带标线的平整站坪。整车驶入即可停稳装卸，之后可自行或辅助掉头、换班和完成第二次会车。宽站坪版本已完成双窗口人工整轮试跑。车辆耐久与碰撞后果另列为后续任务。 [短路线本机运输演示](docs/final-mountain-transport-scenario.md#短路线本机运输演示) · [短路线换班与返程](docs/final-mountain-transport-scenario.md#短路线换班与返程)
+
+加 `--tianmen` 可查看约 **4.4 km** 的天门山上段，包括完整折返群、天门洞广场入口、峡谷水系和三处道路跨沟位置。先从全景核对山形，按 `V` 切换观察视角，按 `F` 进入单车驾驶室。加 `--check` 可从命令行核对路长、净升、跨沟数量及车辆起步。 [天门山场景](docs/final-mountain-transport-scenario.md#tianmen-reference-scene) · [长路线开发计划](docs/development-roadmap.md#long-route-development-plan)
 
 默认使用 D 挡，油门上限为 0%。轻按 `Shift` 逐档提高油门上限，0%、20%、40%、60%、80%、100% 对应的前进限速为 0、6、14、24、36、48 km/h。用 `W` 给油，`空格` 制动，停稳后用 `S` 低速倒车。按住 `Shift` 0.5 秒降一档，之后每 0.3 秒再降一档，直到松手或降到 0%。用 `↑+←` / `↑+→` 转向，继续按住 `↑` 可保持舵角，松开后平滑回中。`X` 立即回中。 [油门档位与车速](docs/final-mountain-transport-scenario.md#油门档位与车速)
 
