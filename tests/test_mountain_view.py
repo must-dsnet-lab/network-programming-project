@@ -531,17 +531,51 @@ class TestMountainView(unittest.TestCase):
         self.assertGreater(self.simulation.truck.speed_mps, 0)
         self.assertFalse(self.simulation.truck.reversing)
 
-        QTest.keyPress(self.window, Qt.Key.Key_Space)
-        for _ in range(40):
-            self.window.advance_frame()
-        QTest.keyRelease(self.window, Qt.Key.Key_Space)
-        stopped = self.simulation.truck.s_m
-        self.assertEqual(self.simulation.truck.speed_mps, 0.0)
-        for _ in range(40):
+        for _ in range(70):
             self.window.advance_frame()
         QTest.keyRelease(self.window, Qt.Key.Key_S)
-        self.assertLess(self.simulation.truck.s_m, stopped)
+        self.assertLess(self.simulation.truck.s_m, forward.s_m)
+        self.assertGreater(self.simulation.truck.speed_mps, 0.0)
         self.assertTrue(self.simulation.truck.reversing)
+
+    def test_both_pedal_keys_brake_and_hold_until_one_is_released(self):
+        raise_throttle_limit(self.window)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        for _ in range(40):
+            self.window.advance_frame()
+        self.assertGreater(self.simulation.truck.speed_mps, 0)
+        QTest.keyPress(self.window, Qt.Key.Key_S)
+        for _ in range(70):
+            self.window.advance_frame()
+        stopped = self.simulation.truck
+        self.assertEqual(stopped.speed_mps, 0)
+        self.window.advance_frame()
+        self.assertEqual(self.simulation.truck, stopped)
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        self.window.advance_frame()
+        self.assertTrue(self.simulation.truck.reversing)
+        QTest.keyRelease(self.window, Qt.Key.Key_S)
+
+    def test_single_parking_key_clears_held_pedal_and_updates_hud(self):
+        raise_throttle_limit(self.window)
+        QTest.keyClick(self.window, Qt.Key.Key_P)
+        self.assertTrue(self.simulation.parking_brake)
+        with patch.object(self.window, "_text", wraps=self.window._text) as draw_text:
+            self.window.grab()
+        self.assertIn("驻车制动", [call.args[3] for call in draw_text.call_args_list])
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        self.window.advance_frame()
+        QTest.keyClick(self.window, Qt.Key.Key_P)
+        self.assertFalse(self.simulation.parking_brake)
+        parked = self.simulation.truck
+        self.window.advance_frame()
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
+        self.assertEqual(self.simulation.truck, parked)
+        QTest.keyPress(self.window, Qt.Key.Key_W)
+        for _ in range(40):
+            self.window.advance_frame()
+        self.assertGreater(self.simulation.truck.s_m, parked.s_m)
+        QTest.keyRelease(self.window, Qt.Key.Key_W)
 
     def test_up_with_left_and_right_turn_in_opposite_directions(self):
         before = self.simulation.truck.heading_rad
@@ -904,6 +938,23 @@ class TestMountainView(unittest.TestCase):
         self.assertGreater(self.window._camera().eye[1], before_y)
         self.assertGreater(self.window._camera().eye[2], before_z)
         self.assertNotEqual(self._scene(), cab)
+
+    def test_cab_view_and_wheel_share_the_left_seat_sight_line(self):
+        QTest.keyClick(self.window, Qt.Key.Key_F)
+        for width, height in ((760, 480), (1280, 860)):
+            with self.subTest(width=width, height=height):
+                self.window.resize(width, height)
+                camera = self.window._camera()
+                wheel_x = wheel_bounds(width, height).center().x()
+                self.assertAlmostEqual(camera.center_x, wheel_x)
+                self.assertLess(camera.center_x, width * 0.5)
+                for heading, pitch in ((0.0, 0.0), (1.0, -0.16), (2.0, 0.18)):
+                    self.simulation.truck = replace(self.simulation.truck, heading_rad=heading, pitch_rad=pitch)
+                    with patch("rover.desktop.mountain_view.draw_cab") as draw:
+                        self.window.grab()
+                    centerline_x = draw.call_args.kwargs["centerline_x"]
+                    self.assertGreater(centerline_x, wheel_x + width * 0.12)
+                    self.assertLess(centerline_x, width - 25)
 
     def test_cab_returns_from_overview_and_c_recenters_outside(self):
         outside = self._scene()

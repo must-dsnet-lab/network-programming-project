@@ -1,0 +1,82 @@
+import unittest
+
+from rover.core.mountain_road import MountainRoad, RoadPoint
+from rover.core.tianmen_scene import TianmenTerrain, tianmen_scene
+from rover.desktop.mountain_view import _terrain_faces
+
+
+def _ground_height(faces, x, y):
+    for face in faces:
+        if len(face.vertices) != 3:
+            continue
+        (ax, ay, az), (bx, by, bz), (cx, cy, cz) = face.vertices
+        if not min(ax, bx, cx) <= x <= max(ax, bx, cx) or not min(ay, by, cy) <= y <= max(ay, by, cy):
+            continue
+        determinant = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        u = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / determinant
+        v = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / determinant
+        if min(u, v, 1 - u - v) >= -1e-8:
+            return az + u * (bz - az) + v * (cz - az)
+    raise AssertionError(f"Terrain has no surface at ({x}, {y})")
+
+
+class TestTianmenLandscape(unittest.TestCase):
+    def test_extended_landscape_meets_the_original_grid_without_a_border_gap(self):
+        scene = tianmen_scene()
+        terrain = scene.terrain
+        row = len(terrain.heights_m) // 2
+        y = terrain.y0_m + row * terrain.spacing_m
+        faces = _terrain_faces(terrain, scene.road, scene.watercourse, scene.stream_crossings_m)
+        boundary = (terrain.x0_m, y, terrain.heights_m[row][0])
+        joined = [face for face in faces if boundary in face.vertices]
+        self.assertTrue(any(min(p[0] for p in face.vertices) < terrain.x0_m for face in joined))
+        self.assertTrue(any(max(p[0] for p in face.vertices) > terrain.x0_m for face in joined))
+        for distance in (0.01, 75.0, 300.0, 1_000.0, 2_500.0):
+            height = _ground_height(faces, terrain.x0_m - distance, y)
+            self.assertTrue(-1_000.0 < height < 1_100.0)
+        outside = _ground_height(faces, terrain.x0_m - 0.01, y)
+        self.assertAlmostEqual(outside, boundary[2], delta=0.05)
+
+    def test_roadbed_rises_to_support_a_high_road_without_filling_the_stream(self):
+        road = MountainRoad(
+            (RoadPoint(0, 0, 0, 8, 0, 8), RoadPoint(120, 120, 0, 8, 0, 8)),
+            0.0, 0.0, _bay_extra_width_m=0.0,
+        )
+        terrain = TianmenTerrain(-20, -30, 10, ((0,) * 17,) * 7)
+        watercourse = tuple((60, y, 1.0) for y in range(-25, 26, 5))
+        faces = _terrain_faces(terrain, road, watercourse, (60,))
+
+        for station in (30, 90):
+            for lateral in (-4, 4):
+                with self.subTest(station=station, lateral=lateral):
+                    self.assertGreater(_ground_height(faces, station, lateral), 6.0)
+                    self.assertLess(_ground_height(faces, station, lateral), 8.0)
+        self.assertLess(_ground_height(faces, 60, 0), 1.0)
+        retaining_wall = next(
+            face for face in faces if face.vertices[:2] == ((30, -4, 8), (32, -4, 8))
+        )
+        for x, y, z in retaining_wall.vertices[2:]:
+            self.assertLess(z, _ground_height(faces, x, y))
+        self.assertFalse(any(
+            len(face.vertices) == 4 and all(55 <= x <= 65 for x, _, _ in face.vertices)
+            for face in faces
+        ))
+
+    def test_tianmen_apron_and_lower_deck_remain_above_the_ground(self):
+        scene = tianmen_scene()
+        faces = _terrain_faces(scene.terrain, scene.road, scene.watercourse, scene.stream_crossings_m)
+        for station in (3200, 3240, 4360, 4374, 4390):
+            for lateral in scene.road.bounds(station):
+                with self.subTest(station=station, lateral=lateral):
+                    point = scene.road.at(station)
+                    self.assertLess(_ground_height(faces, *point.offset_xy(lateral)), point.z_m)
+
+        lower = scene.road.at(3278.938)
+        upper = scene.road.at(3402)
+        self.assertLess(_ground_height(faces, lower.x_m, lower.y_m), lower.z_m)
+        for lateral in scene.road.bounds(upper.s_m):
+            x, y = upper.offset_xy(lateral)
+            ground = _ground_height(faces, x, y)
+            self.assertLess(ground, upper.z_m - 12)
+            fascia = next(face for face in faces if face.vertices[0] == (x, y, upper.z_m))
+            self.assertGreater(min(vertex[2] for vertex in fascia.vertices), upper.z_m - 1)

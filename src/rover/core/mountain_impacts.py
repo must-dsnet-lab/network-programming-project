@@ -1,0 +1,211 @@
+"""Damped planar collision response for the Tianmen delivery simulation."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from enum import StrEnum
+from math import atan, ceil, cos, exp, hypot, remainder, sin, sqrt, tau
+
+from rover.core.mountain_road import MountainRoad
+from rover.core.mountain_simulation import LARGE_EMPTY_MASS_KG, Point, TruckState, _edges, _footprint, _road_grade
+
+
+class Difficulty(StrEnum):
+    EASY = "easy"
+    NORMAL = "normal"
+    HARD = "hard"
+
+
+_DAMAGE_MULTIPLIER = {Difficulty.EASY: 0.65, Difficulty.NORMAL: 1.0, Difficulty.HARD: 1.45}
+_WALL_RESTITUTION = 0.30
+_VEHICLE_RESTITUTION = 0.25
+_RELEASE_GAP_M = 0.12
+_TRUCK_HEIGHT_M = 3.25
+
+
+@dataclass(frozen=True)
+class ImpactState:
+    health: float = 100.0
+    rebound_x_mps: float = 0.0
+    rebound_y_mps: float = 0.0
+    contact: str | None = None
+    _notice_s: float = 0.0
+    _active_edge: str | None = None
+    _active_vehicle: bool = False
+
+
+@dataclass(frozen=True)
+class _RoadBoundary:
+    gap_m: float
+    normal: Point
+    kind: str
+    contact_point: Point
+
+
+def _dot(a: Point, b: Point) -> float:
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _road_boundary(road: MountainRoad, truck: TruckState) -> _RoadBoundary:
+    best: _RoadBoundary | None = None
+    for start, end in _edges(_footprint(truck)):
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        count = ceil(hypot(dx, dy))
+        for index in range(count):
+            xy = (start[0] + dx * index / count, start[1] + dy * index / count)
+            projection = road.project(*xy, near_station_m=truck.s_m)
+            right, left = road.bounds(projection.point.s_m)
+            right_gap, left_gap = projection.lateral_m - right, left - projection.lateral_m
+            heading = projection.point.heading_rad
+            if right_gap < left_gap:
+                sample = _RoadBoundary(right_gap, (-sin(heading), cos(heading)), "guardrail", xy)
+            else:
+                sample = _RoadBoundary(left_gap, (sin(heading), -cos(heading)), "rock_wall", xy)
+            if best is None or sample.gap_m < best.gap_m:
+                best = sample
+    assert best is not None
+    return best
+
+
+def _pair_separation(a: TruckState, b: TruckState) -> tuple[float, Point]:
+    """Return the separating-axis gap and a contact normal pointing away from B."""
+    pitch_reach = sum(abs(sin(truck.pitch_rad)) * truck.dimensions.length_m / 2 for truck in (a, b))
+    if abs(a.z_m - b.z_m) > _TRUCK_HEIGHT_M + pitch_reach:
+        return float("inf"), (0.0, 0.0)
+    a_corners, b_corners = _footprint(a), _footprint(b)
+    centers = (a.x_m - b.x_m, a.y_m - b.y_m)
+    gaps = []
+    for heading in (a.heading_rad, b.heading_rad):
+        for axis in ((cos(heading), sin(heading)), (-sin(heading), cos(heading))):
+            a_span = [_dot(p, axis) for p in a_corners]
+            b_span = [_dot(p, axis) for p in b_corners]
+            gap = max(min(a_span) - max(b_span), min(b_span) - max(a_span))
+            normal = axis if _dot(centers, axis) >= 0.0 else (-axis[0], -axis[1])
+            gaps.append((gap, normal))
+    return max(gaps, key=lambda entry: entry[0])
+
+
+def _relocate(road: MountainRoad, truck: TruckState, x: float, y: float, heading: float) -> TruckState:
+    projection = road.project(x, y, near_station_m=truck.s_m)
+    return replace(truck, x_m=x, y_m=y, heading_rad=heading, z_m=projection.point.z_m,
+                   s_m=projection.point.s_m, lateral_m=projection.lateral_m,
+                   pitch_rad=atan(_road_grade(road, projection.point.s_m, heading)))
+
+
+def _between(road: MountainRoad, start: TruckState, end: TruckState, fraction: float) -> TruckState:
+    if fraction == 0.0:
+        return start
+    if fraction == 1.0:
+        return end
+    turn = remainder(end.heading_rad - start.heading_rad, tau)
+    return _relocate(road, start, start.x_m + fraction * (end.x_m - start.x_m),
+                     start.y_m + fraction * (end.y_m - start.y_m), start.heading_rad + fraction * turn)
+
+
+def _safe_fraction(intersects: Callable[[float], bool]) -> float:
+    # At current speed and step limits eight passes place contact within a few millimetres.
+    safe, blocked = 0.0, 1.0
+    for _ in range(8):
+        middle = (safe + blocked) / 2
+        if intersects(middle):
+            blocked = middle
+        else:
+            safe = middle
+    return safe
+
+
+def _with_velocity(truck: TruckState, state: ImpactState, velocity: Point) -> tuple[TruckState, ImpactState]:
+    if not state.health:
+        return replace(truck, speed_mps=0.0), replace(state, rebound_x_mps=0.0, rebound_y_mps=0.0)
+    forward = (cos(truck.heading_rad), sin(truck.heading_rad))
+    speed = _dot(velocity, forward)
+    return (replace(truck, speed_mps=abs(speed), reversing=speed < 0 if speed else truck.reversing),
+            replace(state, rebound_x_mps=velocity[0] - speed * forward[0],
+                    rebound_y_mps=velocity[1] - speed * forward[1]))
+
+
+def _impact(
+    state: ImpactState, kind: str, closing_speed: float, mass_kg: float, difficulty: Difficulty, *, repeated: bool,
+) -> ImpactState:
+    # Normal kinetic energy drives the scale. A sideways scrape does less
+    # damage than a square hit at the same vehicle speed.
+    damage = 0.56 * closing_speed**2 * sqrt(mass_kg / LARGE_EMPTY_MASS_KG) * _DAMAGE_MULTIPLIER[difficulty]
+    return replace(state, contact=kind, _notice_s=0.50,
+                   health=state.health if repeated else max(0.0, state.health - damage))
+
+
+def _resolve_boundary(
+    road: MountainRoad, before: TruckState, proposal: TruckState, state: ImpactState,
+    dt_s: float, mass_kg: float, difficulty: Difficulty,
+) -> tuple[TruckState, ImpactState, Point]:
+    notice = max(0.0, state._notice_s - dt_s)
+    decay = exp(-5.0 * dt_s)
+    slip = (state.rebound_x_mps * decay, state.rebound_y_mps * decay)
+    slip = (0.0, 0.0) if hypot(*slip) < 0.02 else slip
+    state = replace(state, rebound_x_mps=slip[0], rebound_y_mps=slip[1],
+                    contact=state.contact if notice else None, _notice_s=notice)
+    if not state.health:
+        return replace(before, speed_mps=0), state, (0.0, 0.0)
+    if slip != (0.0, 0.0):
+        proposal = _relocate(road, proposal, proposal.x_m + slip[0] * dt_s,
+                             proposal.y_m + slip[1] * dt_s, proposal.heading_rad)
+    velocity = ((proposal.x_m - before.x_m) / dt_s, (proposal.y_m - before.y_m) / dt_s)
+    boundary = _road_boundary(road, proposal)
+    if boundary.gap_m >= -1e-6:
+        if boundary.gap_m > _RELEASE_GAP_M:
+            state = replace(state, _active_edge=None)
+        return proposal, state, velocity
+
+    turn_rate = remainder(proposal.heading_rad - before.heading_rad, tau) / dt_s
+    px, py = boundary.contact_point
+    edge_velocity = (velocity[0] - turn_rate * (py - proposal.y_m),
+                     velocity[1] + turn_rate * (px - proposal.x_m))
+    closing = max(0.0, -_dot(edge_velocity, boundary.normal))
+    state = _impact(state, boundary.kind, closing, mass_kg, difficulty, repeated=state._active_edge == boundary.kind)
+    state = replace(state, _active_edge=boundary.kind)
+    fraction = _safe_fraction(lambda t: _road_boundary(road, _between(road, before, proposal, t)).gap_m < 0.0)
+    corrected = _between(road, before, proposal, fraction)
+    normal_impulse = (1.0 + _WALL_RESTITUTION) * closing
+    reflected = (0.90 * velocity[0] + normal_impulse * boundary.normal[0],
+                 0.90 * velocity[1] + normal_impulse * boundary.normal[1])
+    # Rotation can push the nose into the wall. Limit the energy assigned
+    # to the linear model by that corner's actual approach velocity.
+    limit = max(hypot(*velocity), hypot(*edge_velocity))
+    if hypot(*reflected) > limit:
+        ratio = limit / hypot(*reflected)
+        reflected = (reflected[0] * ratio, reflected[1] * ratio)
+    corrected, state = _with_velocity(corrected, state, reflected)
+    return corrected, state, reflected if state.health else (0.0, 0.0)
+
+
+def resolve_impacts(
+    road: MountainRoad, previous: tuple[TruckState, TruckState], proposals: tuple[TruckState, TruckState],
+    state: tuple[ImpactState, ImpactState], dt_s: float, *, difficulty: Difficulty, masses_kg: tuple[float, float],
+) -> tuple[tuple[TruckState, TruckState], tuple[ImpactState, ImpactState]]:
+    """Resolve road boundaries then exchange a normal impulse on same-deck contact."""
+    a, state_a, va = _resolve_boundary(road, previous[0], proposals[0], state[0], dt_s, masses_kg[0], difficulty)
+    b, state_b, vb = _resolve_boundary(road, previous[1], proposals[1], state[1], dt_s, masses_kg[1], difficulty)
+    gap, normal = _pair_separation(a, b)
+    if gap > 0.0:
+        if gap > _RELEASE_GAP_M:
+            state_a = replace(state_a, _active_vehicle=False)
+            state_b = replace(state_b, _active_vehicle=False)
+        return (a, b), (state_a, state_b)
+
+    def overlap(fraction: float) -> bool:
+        return _pair_separation(_between(road, previous[0], a, fraction),
+                                _between(road, previous[1], b, fraction))[0] <= 0.0
+
+    fraction = _safe_fraction(overlap)
+    a = _between(road, previous[0], a, fraction)
+    b = _between(road, previous[1], b, fraction)
+    closing = max(0.0, -_dot((va[0] - vb[0], va[1] - vb[1]), normal))
+    inv_a = 1.0 / masses_kg[0] if state_a.health else 0.0
+    inv_b = 1.0 / masses_kg[1] if state_b.health else 0.0
+    if inv_a + inv_b > 0.0:
+        impulse = (1.0 + _VEHICLE_RESTITUTION) * closing / (inv_a + inv_b)
+        a_delta, b_delta = impulse * inv_a, impulse * inv_b
+        state_a = _impact(state_a, "oncoming", a_delta, masses_kg[0], difficulty, repeated=state_a._active_vehicle)
+        state_b = _impact(state_b, "oncoming", b_delta, masses_kg[1], difficulty, repeated=state_b._active_vehicle)
+        a, state_a = _with_velocity(a, state_a, (va[0] + a_delta * normal[0], va[1] + a_delta * normal[1]))
+        b, state_b = _with_velocity(b, state_b, (vb[0] - b_delta * normal[0], vb[1] - b_delta * normal[1]))
+    return (a, b), (replace(state_a, _active_vehicle=True), replace(state_b, _active_vehicle=True))

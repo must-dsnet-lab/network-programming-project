@@ -6,7 +6,7 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtWidgets import QApplication
 
-from rover.core.mountain_road import prototype_road
+from rover.core.mountain_road import MountainRoad, RoadPoint, prototype_road
 from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point
 from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, side_clearances
 from rover.desktop.mountain_view import _Camera, _road_scene, _truck_faces
@@ -46,6 +46,23 @@ class TestMountainMirrors(unittest.TestCase):
         self.assertAlmostEqual(downhill_right, left)
         self.assertEqual(side_clearances(self.road, replace(uphill, reversing=True)), (left, right))
         self.assertEqual(side_clearances(self.road, replace(uphill, heading_rad=radians(8.0)))[1], 0.0)
+
+    def test_clearances_keep_the_truck_on_its_deck_of_a_stacked_road(self):
+        road = MountainRoad(
+            (
+                RoadPoint(0, 0, 0, 0, 0, 6),
+                RoadPoint(100, 100, 0, 0, 0, 6),
+                RoadPoint(200, 100, 100, 15, 0, 6),
+                RoadPoint(300, 0, 100, 15, 0, 6),
+                RoadPoint(401, 0, -1, 15, 0, 6),
+                RoadPoint(501, 100, -1, 15, 0, 6),
+            ),
+            0, 0,
+        )
+        approaching = _at_road_point(road.at(50), -1.50, LARGE_TRUCK)
+        overlapping = _at_road_point(road.at(50), -1.75, LARGE_TRUCK)
+        self.assertAlmostEqual(side_clearances(road, approaching)[1], 0.20)
+        self.assertEqual(side_clearances(road, overlapping)[1], 0.0)
 
     def test_real_scene_images_change_as_truck_moves_both_ways(self):
         sections, _ = _road_scene(self.road)

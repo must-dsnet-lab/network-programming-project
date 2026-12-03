@@ -1,5 +1,7 @@
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QImage
@@ -8,6 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import MountainSimulation
+from rover.core.tianmen_scene import tianmen_scene
 from rover.desktop.mountain_view import MountainWindow
 from tests.qt_fixture import dispose_widget
 
@@ -64,6 +67,107 @@ class TestTianmenView(unittest.TestCase):
         self.assertFalse(window._in_cab())
         QTest.keyClick(window, Qt.Key.Key_V)
         self.assertTrue(window._overhead)
+
+    def test_cab_reaches_full_steering_at_hairpin_speed_and_damps_at_road_speed(self):
+        scene = world_fixture()
+        simulation = MountainSimulation(scene.road, small_truck=False)
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        QTest.keyClick(window, Qt.Key.Key_F)
+        truck = replace(simulation.truck, speed_mps=4.0)
+        with patch("rover.desktop.mountain_view.monotonic_ns", return_value=0) as clock:
+            QTest.keyPress(window, Qt.Key.Key_Up)
+            QTest.keyPress(window, Qt.Key.Key_Left)
+            clock.return_value = 2_000_000_000
+            low_speed = window._driver_input("A", truck)
+            QTest.keyRelease(window, Qt.Key.Key_Left)
+        self.assertEqual(low_speed.steering, 1.0)
+        fast = window._driver_input("A", replace(truck, speed_mps=13.3))
+        self.assertLess(fast.steering, 0.4)
+        with patch("rover.desktop.mountain_cab._draw_steering_readout") as steering_readout:
+            window.grab()
+        self.assertEqual(steering_readout.call_args.args[2], 720.0)
+
+    def test_steering_taps_use_elapsed_time_even_between_frames_or_during_catchup(self):
+        scene = world_fixture()
+        simulation = MountainSimulation(scene.road, small_truck=False)
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        with patch("rover.desktop.mountain_view.monotonic_ns", return_value=0) as clock:
+            QTest.keyPress(window, Qt.Key.Key_Up)
+            QTest.keyPress(window, Qt.Key.Key_Left)
+            clock.return_value = 12_000_000
+            QTest.keyRelease(window, Qt.Key.Key_Left)
+            self.assertAlmostEqual(window._driver_input("A", simulation.truck).steering, 0.006)
+
+            clock.return_value = 20_000_000
+            QTest.keyPress(window, Qt.Key.Key_Right)
+            clock.return_value = 24_000_000
+            for _ in range(5):
+                self.assertAlmostEqual(window._driver_input("A", simulation.truck).steering, 0.004)
+            QTest.keyRelease(window, Qt.Key.Key_Right)
+            clock.return_value = 50_000_000
+            self.assertAlmostEqual(window._driver_input("A", simulation.truck).steering, 0.004)
+
+    def test_first_speed_band_climbs_a_slope_without_increasing_the_speed_limit(self):
+        scene = tianmen_scene()
+        for station in (3277, 3300):
+            with self.subTest(station=station):
+                simulation = scene.driving_simulation(start_station_m=station)
+                window = MountainWindow(simulation, tianmen=scene, animate=False)
+                self.addCleanup(dispose_widget, window)
+                QTest.keyClick(window, Qt.Key.Key_Shift)
+                QTest.keyPress(window, Qt.Key.Key_W)
+                for _ in range(250):
+                    window.advance_frame()
+                    self.assertLessEqual(simulation.truck.speed_mps, 6 / 3.6)
+                QTest.keyRelease(window, Qt.Key.Key_W)
+                self.assertGreater(simulation.truck.s_m, station + 3.0)
+                self.assertIsNone(simulation.road_contact_notice)
+                self.assertIsNone(simulation.collision)
+
+    def test_steering_taps_use_elapsed_time_without_overview_points(self):
+        scene = world_fixture()
+        simulation = MountainSimulation(scene.road, small_truck=False)
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        window._tianmen_overview_points = ()
+
+        with patch("rover.desktop.mountain_view.monotonic_ns", return_value=0) as clock:
+            QTest.keyPress(window, Qt.Key.Key_Up)
+            QTest.keyPress(window, Qt.Key.Key_Left)
+            clock.return_value = 12_000_000
+            QTest.keyRelease(window, Qt.Key.Key_Left)
+            self.assertAlmostEqual(window._driver_input("A", simulation.truck).steering, 0.006)
+
+    def test_hairpin_speed_keeps_full_steering_without_world_faces(self):
+        scene = world_fixture()
+        simulation = MountainSimulation(scene.road, small_truck=False)
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        window._world_faces.clear()
+        truck = replace(simulation.truck, speed_mps=4.0)
+
+        with patch("rover.desktop.mountain_view.monotonic_ns", return_value=0) as clock:
+            QTest.keyPress(window, Qt.Key.Key_Up)
+            QTest.keyPress(window, Qt.Key.Key_Left)
+            clock.return_value = 2_000_000_000
+            self.assertEqual(window._driver_input("A", truck).steering, 1.0)
+
+    def test_first_speed_band_uses_full_pedal_range_without_overview_points(self):
+        scene = world_fixture()
+        simulation = MountainSimulation(scene.road, small_truck=False)
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        window._tianmen_overview_points = ()
+        QTest.keyClick(window, Qt.Key.Key_Shift)
+        QTest.keyPress(window, Qt.Key.Key_W)
+        for _ in range(50):
+            controls = window._driver_input("A", simulation.truck)
+
+        self.assertEqual(controls.throttle, 1.0)
+        self.assertAlmostEqual(controls.forward_speed_limit_mps, 6 / 3.6)
+        self.assertIn("限速档 20%", window._pedal_hint())
 
     def test_coarse_terrain_is_cut_below_the_road_ribbon(self):
         scene = world_fixture()

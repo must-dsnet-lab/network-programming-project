@@ -7,7 +7,10 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCloseEvent, QFocusEvent, QFont, QImage, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter, QPolygonF
+from PySide6.QtGui import (
+    QColor, QCloseEvent, QFocusEvent, QFont, QImage, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter,
+    QPolygonF, QWheelEvent,
+)
 from PySide6.QtWidgets import QWidget
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
@@ -18,8 +21,9 @@ from rover.core.mountain_simulation import (
 from rover.core.mountain_traffic import (
     BayPassingPhase, DestinationStatus, MountainTrafficSimulation, TrafficVehicle, TransportAction, TruckId,
 )
-from rover.desktop.mountain_cab import draw_cab, wheel_bounds
-from rover.desktop.mountain_mirrors import draw_mirrors, driver_view
+from rover.desktop.mountain_cab import STEERING_WHEEL_LOCK_DEG, draw_cab, wheel_bounds
+from rover.desktop.mountain_coach import coach_faces
+from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, windshield_center
 
 if TYPE_CHECKING:
     from rover.core.tianmen_scene import TianmenScene, TianmenTerrain
@@ -56,6 +60,10 @@ _SHIFT_HOLD_MS = 500
 _SHIFT_REPEAT_MS = 300
 _THROTTLE_STEP_PCT = 20
 _KEYBOARD_STEER_PER_S = 0.8
+_TIANMEN_KEYBOARD_STEER_PER_S = 0.5
+_COACH_STEER_PER_S = 6.0
+_TIANMEN_FULL_STEER_SPEED_MPS = 4.0
+_TIANMEN_STEERING_WHEEL_LOCK_DEG = 720.0
 _STEER_RETURN_GAIN = 3.4
 _MIN_STEER_RETURN_PER_S = 0.27
 _MAX_STEER_RETURN_PER_S = 1.25
@@ -81,6 +89,12 @@ _CHASE_YAW = atan2(1.45, 15.5)
 _CHASE_PITCH = atan2(5.4, hypot(15.5, 1.45))
 _MIN_ORBIT_PITCH, _MAX_ORBIT_PITCH = radians(12), radians(75)
 _ORBIT_RAD_PER_PIXEL = 0.006
+_OVERVIEW_YAW = atan2(-0.33, 0.12)
+_OVERVIEW_PITCH = atan2(0.78, hypot(0.12, 0.33))
+_OVERVIEW_DISTANCE_FACTOR = hypot(0.12, 0.33, 0.78)
+_MIN_OVERVIEW_PITCH, _MAX_OVERVIEW_PITCH = radians(22), radians(85)
+_MIN_OVERVIEW_ZOOM, _MAX_OVERVIEW_ZOOM = 0.5, 24.0
+_OVERVIEW_SETTLE_MS = 125
 _TIANMEN_CHUNK_M = 48.0
 _TIANMEN_NEARBY_M = 175.0
 _TIANMEN_CAB_M = 105.0
@@ -156,6 +170,32 @@ class _Face:
     depth_bias: float = 0.0  # Keeps painted lines above the surface they share.
 
 
+@dataclass(frozen=True, slots=True)
+class _OverviewRaster:
+    image: QImage
+    viewport: tuple[int, int]
+    focal_length: float
+    origin_x: float
+    origin_y: float
+    preview: bool
+
+    def target(self, camera: "_Camera") -> QRectF:
+        scale = camera.focal_length / self.focal_length
+        return QRectF(
+            camera.center_x - self.origin_x * scale, camera.center_y - self.origin_y * scale,
+            self.image.width() * scale, self.image.height() * scale,
+        )
+
+    def draw(self, painter: QPainter, target: QRectF, viewport: QRectF) -> None:
+        visible = target.intersected(viewport)
+        scale = self.image.width() / target.width()
+        source = QRectF(
+            (visible.left() - target.left()) * scale, (visible.top() - target.top()) * scale,
+            visible.width() * scale, visible.height() * scale,
+        )
+        painter.drawImage(visible, self.image, source)
+
+
 class _Camera:
     near_m = 0.35
 
@@ -193,11 +233,21 @@ class _Camera:
             previous = vertex
         return clipped
 
-    def draw(self, painter: QPainter, faces: list[_Face], *, clip_screen: bool = False) -> None:
+    def screen_slopes(self, pad_x: int = 0, pad_y: int = 0) -> tuple[float, float, float, float]:
+        return (
+            (-pad_x - self.center_x) / self.focal_length,
+            (self.width + pad_x - self.center_x) / self.focal_length,
+            (self.center_y - self.height - pad_y) / self.focal_length,
+            (self.center_y + pad_y) / self.focal_length,
+        )
+
+    def draw(
+        self, painter: QPainter, faces: list[_Face], *, clip_screen: bool = False,
+        pad_x: int = 0, pad_y: int = 0,
+    ) -> None:
         transformed = {}
         visible = []
-        left, right = -self.center_x / self.focal_length, (self.width - self.center_x) / self.focal_length
-        bottom, top = (self.center_y - self.height) / self.focal_length, self.center_y / self.focal_length
+        left, right, bottom, top = self.screen_slopes(pad_x, pad_y)
         for face in faces:
             vertices = []
             for point in face.vertices:
@@ -314,13 +364,17 @@ def _apron_faces(road: MountainRoad) -> list[tuple[float, list[_Face]]]:
     return sections
 
 
+def _stream_bridge_spans(road: MountainRoad, crossings_m: tuple[float, ...]) -> tuple[tuple[float, float], ...]:
+    return tuple((max(0.0, station - 5.0), min(road.length_m, station + 5.0)) for station in crossings_m)
+
+
 def _road_scene(
     road: MountainRoad, station_zones: tuple[StationZone, ...] = (),
     *, terrain_backed: bool = False, crossings_m: tuple[float, ...] = (),
 ) -> tuple[list[tuple[float, list[_Face]]], tuple[Point3, ...]]:
     # Keep road and shoulder edges on the simulation's actual collision bounds.
     zone_edges = {station for lower, upper, _ in station_zones for station in (lower, upper)}
-    crossings = tuple((max(0.0, s - 5.0), min(road.length_m, s + 5.0)) for s in crossings_m)
+    crossings = _stream_bridge_spans(road, crossings_m)
     crossing_edges = {s for a, b in crossings for s in (a, b)}
     stations = sorted({*range(0, int(road.length_m), 2), road.length_m} | zone_edges | crossing_edges)
     points = [road.at(s_m) for s_m in stations]
@@ -403,15 +457,104 @@ def _road_scene(
     return sections, tuple((point.x_m, point.y_m, point.z_m) for point in points)
 
 
-def _terrain_faces(terrain: "TianmenTerrain", road: MountainRoad, watercourse: tuple[Point3, ...]) -> list[_Face]:
+_LANDSCAPE_HAZE = QColor("#566e60")
+
+
+def _ground_color(slope_x: float, slope_y: float, lighting: int = 104) -> QColor:
+    slope = hypot(slope_x, slope_y)
+    rock = min(1.0, max(0.0, (slope - 0.42) / 0.65))
+    color = QColor(round(84 + 39 * rock), round(112 + 11 * rock), round(68 + 40 * rock))
+    light = (slope_x - slope_y) / hypot(1.0, slope)
+    return color.lighter(round(lighting + 16 * light))
+
+
+def _landscape_color(a: Point3, b: Point3, c: Point3, haze: float = 0.0) -> QColor:
+    ux, uy, uz = (b[i] - a[i] for i in range(3))
+    vx, vy, vz = (c[i] - a[i] for i in range(3))
+    determinant = ux * vy - uy * vx
+    color = _ground_color((uz * vy - uy * vz) / determinant, (ux * vz - uz * vx) / determinant)
+    if haze:
+        color = QColor.fromRgbF(
+            (1.0 - haze) * color.redF() + haze * _LANDSCAPE_HAZE.redF(),
+            (1.0 - haze) * color.greenF() + haze * _LANDSCAPE_HAZE.greenF(),
+            (1.0 - haze) * color.blueF() + haze * _LANDSCAPE_HAZE.blueF(),
+        )
+    return color
+
+
+def _perimeter_faces(terrain: "TianmenTerrain") -> list[_Face]:
+    rings = getattr(terrain, "perimeter_rings", ())
+    faces = []
+    for index, (inner, outer) in enumerate(zip(rings, rings[1:])):
+        haze = max(0.0, (index - 2) / max(1, len(rings) - 4)) ** 1.6
+        step = 1 if len(inner) == len(outer) else 2
+        for column, (c, d) in enumerate(zip(outer, outer[1:] + outer[:1])):
+            start = column * step
+            end = min(start + step, len(inner))
+            a, b = inner[start], inner[end % len(inner)]
+            color = _landscape_color(a, b, d, haze)
+            # At a level-of-detail transition, split the wider face at the
+            # inner ring's extra vertex so both edges stay watertight.
+            faces.append(_Face((a, d, c), color))
+            if end == start + 2:
+                middle = inner[start + 1]
+                faces.append(_Face((a, middle, d), color))
+                faces.append(_Face((middle, b, d), color))
+            else:
+                faces.append(_Face((a, b, d), color))
+    return faces
+
+
+def _distant_terrain_faces(terrain: "TianmenTerrain") -> list[_Face]:
+    # The undetailed DEM cuts beneath the near-road surface in driving view
+    # and joins the far rings at the same perimeter vertices.
+    if not getattr(terrain, "perimeter_rings", ()):
+        return []
+    faces = _perimeter_faces(terrain)
+    rows, columns = len(terrain.heights_m) - 1, len(terrain.heights_m[0]) - 1
+
+    def vertex(row: int, col: int) -> Point3:
+        return (terrain.x0_m + col * terrain.spacing_m, terrain.y0_m + row * terrain.spacing_m,
+                terrain.heights_m[row][col])
+
+    def add_triangle(a: Point3, b: Point3, c: Point3) -> None:
+        faces.append(_Face((a, b, c), _landscape_color(a, b, c)))
+
+    for row in range(0, rows, 2):
+        north = min(row + 2, rows)
+        for col in range(0, columns, 2):
+            east = min(col + 2, columns)
+            corners = (vertex(row, col), vertex(row, east), vertex(north, east), vertex(north, col))
+            horizontal = east - col == 2
+            vertical = north - row == 2
+            subdivide = (
+                vertex(row, col + 1) if horizontal and row == 0 else None,
+                vertex(row + 1, east) if vertical and east == columns else None,
+                vertex(north, col + 1) if horizontal and north == rows else None,
+                vertex(row + 1, col) if vertical and col == 0 else None,
+            )
+            if any(subdivide):
+                boundary = [point for pair in zip(corners, subdivide) for point in pair if point is not None]
+                center = tuple(sum(axis) / 4 for axis in zip(*corners))
+                for a, b in zip(boundary, boundary[1:] + boundary[:1]):
+                    add_triangle(center, a, b)
+            else:
+                a, b, c, d = corners
+                add_triangle(a, b, c)
+                add_triangle(a, c, d)
+    return faces
+
+
+def _terrain_faces(
+    terrain: "TianmenTerrain", road: MountainRoad, watercourse: tuple[Point3, ...],
+    crossings_m: tuple[float, ...] = (),
+) -> list[_Face]:
     spacing = terrain.spacing_m
-    tiles = defaultdict(list)
-    road_points = (road.at(station) for station in (*range(0, int(road.length_m), 3), road.length_m))
-    cut_points = [(p.x_m, p.y_m, p.z_m - 0.85, p.width_m / 2 + 2.8, p.width_m / 2 + 8.0)
-                  for p in road_points]
-    cut_points.extend((x, y, z - 0.42, 4.5, 11.0) for x, y, z in watercourse)
-    for feature in cut_points:
-        x, y, _, _, reach = feature
+    road_tiles = defaultdict(list)
+    stream_tiles = defaultdict(list)
+    mesh: dict[tuple[int, int], list[list[Point3]]] = {}
+
+    def index_feature(tiles, feature, x: float, y: float, reach: float) -> None:
         first_column = floor((x - reach - terrain.x0_m) / spacing)
         last_column = floor((x + reach - terrain.x0_m) / spacing)
         first_row = floor((y - reach - terrain.y0_m) / spacing)
@@ -420,46 +563,121 @@ def _terrain_faces(terrain: "TianmenTerrain", road: MountainRoad, watercourse: t
             for column in range(first_column, last_column + 1):
                 tiles[row, column].append(feature)
 
-    faces = []
+    road_points = [road.at(station) for station in (*range(0, int(road.length_m), 2), road.length_m)]
+    for point in road_points:
+        radius = max(abs(edge) for edge in road.bounds(point.s_m))
+        index_feature(road_tiles, (point, radius), point.x_m, point.y_m, radius + 11.0)
+    for point in watercourse:
+        index_feature(stream_tiles, point, point[0], point[1], 11.0)
+
+    faces = _perimeter_faces(terrain)
     for row, (lower, upper) in enumerate(zip(terrain.heights_m, terrain.heights_m[1:])):
         for column, (sw, se, nw, ne) in enumerate(zip(lower, lower[1:], upper, upper[1:])):
-            landmarks = tiles.get((row, column), ())
-            # The coarse DEM misses narrow cuts and can put slopes through a road surface.
-            # Refine only the tiles containing road or stream, and cut those corridors.
-            count = max(1, ceil(spacing / 4.0)) if landmarks else 1
+            road_grade = road_tiles.get((row, column), ())
+            stream_grade = stream_tiles.get((row, column), ())
+            count = max(1, ceil(spacing / 4.0)) if road_grade or stream_grade else 1
             step = spacing / count
             tile = []
+            near_road = []
             for j in range(count + 1):
                 fy = j / count
                 y = terrain.y0_m + row * spacing + j * step
                 strip = []
+                roadside = []
                 for i in range(count + 1):
                     fx = i / count
                     x = terrain.x0_m + column * spacing + i * step
-                    z = (1.0 - fy) * (sw + (se - sw) * fx) + fy * (nw + (ne - nw) * fx)
-                    original = z
-                    for center_x, center_y, base_z, core_radius, outer_radius in landmarks:
-                        distance = hypot(x - center_x, y - center_y)
-                        if distance < outer_radius and original > base_z:
-                            influence = min(1.0, (outer_radius - distance) / (outer_radius - core_radius))
-                            z = min(z, original + (base_z - original) * influence)
+                    original = (1.0 - fy) * (sw + (se - sw) * fx) + fy * (nw + (ne - nw) * fx)
+                    fill, ceiling = original, float("inf")
+                    under_deck = False
+                    for point, radius in road_grade:
+                        shoulder_distance = hypot(x - point.x_m, y - point.y_m) - radius
+                        under_deck = under_deck or shoulder_distance < 2.0
+                        if shoulder_distance < 11.0:
+                            blend = min(1.0, (11.0 - shoulder_distance) / 5.5)
+                            bed_z = point.z_m - 0.85
+                            fill = max(fill, original + (bed_z - original) * blend)
+                            # A lower road constrains the ground even where the upper road requires fill.
+                            ceiling = min(ceiling, bed_z + (1.0 - blend) * max(12.0, original - bed_z))
+                    z = min(fill, ceiling)
+                    graded = z
+                    for stream_x, stream_y, stream_z in stream_grade:
+                        distance = hypot(x - stream_x, y - stream_y)
+                        if distance < 11.0 and graded > stream_z - 0.42:
+                            blend = min(1.0, (11.0 - distance) / 6.5)
+                            z = min(z, graded + (stream_z - 0.42 - graded) * blend)
                     strip.append((x, y, z))
+                    roadside.append(under_deck)
                 tile.append(strip)
+                near_road.append(roadside)
+            mesh[row, column] = tile
 
-            for south, north in zip(tile, tile[1:]):
-                for a, b, c, d in zip(south, south[1:], north, north[1:]):
+            for j, (south, north) in enumerate(zip(tile, tile[1:])):
+                for i, (a, b, c, d) in enumerate(zip(south, south[1:], north, north[1:])):
                     slope_x = (b[2] + d[2] - a[2] - c[2]) / (2.0 * step)
                     slope_y = (c[2] + d[2] - a[2] - b[2]) / (2.0 * step)
-                    slope = hypot(slope_x, slope_y)
-                    if slope > 0.9:
-                        color = QColor("#7b7b6c")
-                    elif slope > 0.52:
-                        color = QColor("#647553")
-                    else:
-                        color = QColor("#547044")
-                    light = (slope_x - slope_y) / hypot(1.0, slope)
-                    faces.append(_Face((a, b, d), color.lighter(round(104 + 16 * light))))
-                    faces.append(_Face((a, d, c), color.lighter(round(101 + 16 * light))))
+                    # The painter sorts whole polygons by average depth. Near the road,
+                    # ground triangles can otherwise paint over a physically higher deck.
+                    common_edge = near_road[j][i] or near_road[j + 1][i + 1]
+                    depth_bias = step * 0.62
+                    faces.append(_Face((a, b, d), _ground_color(slope_x, slope_y),
+                                       depth_bias if common_edge or near_road[j][i + 1] else 0.0))
+                    faces.append(_Face((a, d, c), _ground_color(slope_x, slope_y, 101),
+                                       depth_bias if common_edge or near_road[j + 1][i] else 0.0))
+
+    def location(x: float, y: float) -> tuple[int, int]:
+        return floor((y - terrain.y0_m) / spacing), floor((x - terrain.x0_m) / spacing)
+
+    def support_base(vertex: Point3) -> Point3:
+        x, y, z = vertex
+        row, column = location(x, y)
+        tile = mesh.get((row, column))
+        if tile is None:
+            return (x, y, z - 0.75)
+        count = len(tile) - 1
+        sub_x = count * ((x - terrain.x0_m) / spacing - column)
+        sub_y = count * ((y - terrain.y0_m) / spacing - row)
+        i, j = min(floor(sub_x), count - 1), min(floor(sub_y), count - 1)
+        u, v = sub_x - i, sub_y - j
+        a, b, c, d = tile[j][i][2], tile[j][i + 1][2], tile[j + 1][i][2], tile[j + 1][i + 1][2]
+        # Match the two triangles above so the wall ends inside the drawn ground.
+        ground = a + v * (d - a) + (u - v) * (b - a) if u >= v else a + u * (d - a) + (v - u) * (c - a)
+        return (x, y, min(ground - 0.16, z - 0.26))
+
+    def crosses_lower_route(vertex: Point3, station: float) -> bool:
+        x, y, z = vertex
+        cell = location(x, y)
+        return any(
+            abs(point.s_m - station) > 25.0 and z - point.z_m > 3.0
+            and hypot(x - point.x_m, y - point.y_m) <= radius + 0.8
+            for point, radius in road_tiles.get(cell, ())
+        )
+
+    bridges = _stream_bridge_spans(road, crossings_m)
+    stations = sorted({point.s_m for point in road_points} | {s for span in bridges for s in span})
+    edges = [
+        tuple(_road_vertex(road.at(station), lateral) for lateral in road.bounds(station))
+        for station in stations
+    ]
+    retaining_face = (QColor("#777667"), QColor("#8b8576"))
+    deck_face = QColor("#777c77")
+    for index, (first, last) in enumerate(zip(edges, edges[1:])):
+        start, end = stations[index:index + 2]
+        if any(lower <= start and end <= upper for lower, upper in bridges):
+            continue  # The road mesh already supplies the stream bridge fascia.
+        for side, (a, b) in enumerate(zip(first, last)):
+            mid = tuple((near + far) / 2 for near, far in zip(a, b))
+            x, y, z = mid
+            open_channel = any(
+                z - stream_z > 1.5 and hypot(x - stream_x, y - stream_y) < 4.3
+                for stream_x, stream_y, stream_z in stream_tiles.get(location(x, y), ())
+            )
+            if open_channel or any(crosses_lower_route(point, (start + end) / 2) for point in (a, mid, b)):
+                faces.append(_Face((a, b, (b[0], b[1], b[2] - 0.75), (a[0], a[1], a[2] - 0.75)), deck_face))
+            else:
+                faces.append(_Face((a, b, support_base(b), support_base(a)), retaining_face[side]))
+    for a, b in (edges[0], edges[-1]):
+        faces.append(_Face((a, b, support_base(b), support_base(a)), retaining_face[0]))
     return faces
 
 
@@ -489,6 +707,34 @@ def _world_chunks(faces: list[_Face]) -> dict[tuple[int, int], list[_Face]]:
         )
         chunks[floor(x / _TIANMEN_CHUNK_M), floor(y / _TIANMEN_CHUNK_M)].append(face)
     return dict(chunks)
+
+
+def _bound_world_chunks(chunks: dict[tuple[int, int], list[_Face]]) -> list[tuple[Point3, float, list[_Face]]]:
+    # Bound every vertex, including polygons that extend beyond their assigned tile.
+    bounds = []
+    for chunk in chunks.values():
+        axes = tuple(zip(*(point for face in chunk for point in face.vertices)))
+        ranges = [(min(axis), max(axis)) for axis in axes]
+        center = tuple((low + high) / 2 for low, high in ranges)
+        radius = hypot(*((high - low) / 2 for low, high in ranges))
+        bounds.append((center, radius, chunk))
+    return bounds
+
+
+def _visible_world_faces(
+    chunks: list[tuple[Point3, float, list[_Face]]], camera: _Camera, pad_x: int, pad_y: int,
+) -> list[_Face]:
+    left, right, bottom, top = camera.screen_slopes(pad_x, pad_y)
+    left_scale, right_scale, bottom_scale, top_scale = (hypot(1.0, edge) for edge in (left, right, bottom, top))
+    faces = []
+    for center, radius, chunk in chunks:
+        x, y, depth = camera.to_camera_space(center)
+        if (depth + radius < camera.near_m
+                or x + radius * left_scale < depth * left or x - radius * right_scale > depth * right
+                or y + radius * bottom_scale < depth * bottom or y - radius * top_scale > depth * top):
+            continue
+        faces.extend(chunk)
+    return faces
 
 
 def _nearby_world_faces(
@@ -567,10 +813,15 @@ class MountainWindow(QWidget):
     ):
         super().__init__()
         self.simulation = simulation
+        self._is_tianmen = tianmen is not None
+        self._coach = bool(getattr(tianmen, "coach", False))
         self._pressed: set[int] = set()
+        self._steering_tick_ns: int | None = None
         self._shared_clock = local_truck is not None
-        self._overhead = tianmen is not None or (
-            isinstance(simulation, MountainTrafficSimulation) and not self._shared_clock
+        self._delivery = simulation.delivery if isinstance(simulation, MountainTrafficSimulation) else None
+        self._overhead = not self._delivery and (
+            (self._is_tianmen and not self._coach)
+            or (isinstance(simulation, MountainTrafficSimulation) and not self._shared_clock)
         )
         self._first_person = False
         self._local_truck: TruckId = local_truck or (
@@ -582,7 +833,15 @@ class MountainWindow(QWidget):
         self._orbit_drag_position: QPointF | None = None
         self._wheel_drag_x: float | None = None
         self._wheel_drag_origin = 0.0
-        self._controls = _DriverControls()
+        self._overview_yaw = _OVERVIEW_YAW
+        self._overview_pitch = _OVERVIEW_PITCH
+        self._overview_zoom = 1.0
+        self._overview_pan = QPointF()
+        self._overview_drag_position: QPointF | None = None
+        self._overview_drag_button = Qt.MouseButton.NoButton
+        self._overview_settle_timer = QTimer(self, singleShot=True, interval=_OVERVIEW_SETTLE_MS)
+        self._overview_settle_timer.timeout.connect(self.update)
+        self._controls = _DriverControls(throttle_limit_pct=40 if self._coach else 0)
         self._transport_feedback: TransportAction | None = None
         self._shift_held = QElapsedTimer()
         self._shift_hold_triggered = False
@@ -600,27 +859,47 @@ class MountainWindow(QWidget):
         )
         self._world_faces = []
         self._world_chunks = {}
-        self._overview_image: QImage | None = None
+        self._driving_landscape: list[_Face] = []
+        self._overview_image: _OverviewRaster | None = None
+        self._overview_wide_image: _OverviewRaster | None = None
+        self._overview_chunks: list[tuple[Point3, float, list[_Face]]] = []
+        self._overview_preview_layers: tuple[list[tuple[Point3, float, list[_Face]]], ...] = ()
         self._tianmen_overview_points: tuple[Point3, ...] = ()
         self._stream_crossing_count = 0
         if tianmen is not None:
-            terrain_faces = _terrain_faces(tianmen.terrain, simulation.road, tianmen.watercourse)
+            terrain_faces = _terrain_faces(
+                tianmen.terrain, simulation.road, tianmen.watercourse, tianmen.stream_crossings_m,
+            )
+            self._driving_landscape = _distant_terrain_faces(tianmen.terrain)
+            water_faces = _watercourse_faces(tianmen.watercourse)
             self._world_faces = [
                 *terrain_faces,
-                *_watercourse_faces(tianmen.watercourse),
+                *water_faces,
                 *(face for _, section in self._sections for face in section),
             ]
             self._world_chunks = _world_chunks(self._world_faces)
+            # Each section begins with its full-width pavement. During drag use
+            # that exact shape as a map layer over the coarse terrain, whose
+            # triangles can otherwise hide sections of the route.
+            preview_landscape = self._driving_landscape or terrain_faces
+            preview_route = [*water_faces, *(section[0] for _, section in self._sections)]
+            self._overview_preview_layers = tuple(
+                _bound_world_chunks(_world_chunks(faces)) for faces in (preview_landscape, preview_route)
+            )
             self._stream_crossing_count = len(tianmen.stream_crossings_m)
             # Frame the road and valley without filling the view with the empty DEM margin.
             self._tianmen_overview_points = (*points[::8], points[-1], *tianmen.watercourse)
+            self._overview_chunks = _bound_world_chunks(self._world_chunks)
             points += tianmen.watercourse
         bounds = tuple((min(axis), max(axis)) for axis in zip(*points))
         self._scene_center = tuple((low + high) / 2 for low, high in bounds)
         self._scene_span = hypot(bounds[0][1] - bounds[0][0], bounds[1][1] - bounds[1][0])
-        if self._shared_clock:
+        if self._shared_clock or self._delivery:
             self._update_driver_title()
-        elif tianmen is not None:
+        elif self._coach:
+            self.setWindowTitle("Rover · 天门山景区中巴")
+            self.setAccessibleName("天门山景区中巴驾驶场景")
+        elif self._is_tianmen:
             self.setWindowTitle("Rover · 天门山通天大道")
             self.setAccessibleName("天门山通天大道驾驶场景")
         else:
@@ -642,7 +921,8 @@ class MountainWindow(QWidget):
         name = f"{self._local_truck} 车驾驶"
         if driver and driver != self._local_truck:
             name += f" · {driver} 接班"
-        self.setWindowTitle(f"Rover · 盘山便道 · {name}")
+        scene_name = "天门山运输" if self._delivery else "盘山便道"
+        self.setWindowTitle(f"Rover · {scene_name} · {name}")
         self.setAccessibleName(f"{name}窗口")
 
     def advance_frame(self) -> None:
@@ -662,36 +942,62 @@ class MountainWindow(QWidget):
             return MountainDriveInput(0, 0, 0)
         forward = Qt.Key.Key_W in self._pressed
         reverse = Qt.Key.Key_S in self._pressed
-        brake = Qt.Key.Key_Space in self._pressed
         sim = self.simulation
-        if isinstance(sim, MountainTrafficSimulation) and sim.transport_demo and sim.vehicle(truck_id).parking_brake:
+        parked = sim.vehicle(truck_id).parking_brake if isinstance(sim, MountainTrafficSimulation) else sim.parking_brake
+        if parked:
             forward = reverse = False
         controls = self._controls
         dt_s = _FRAME_MS / 1000
         arrows = self._pressed & _STEER_KEYS
         turn = _STEERING_CHORDS.get(frozenset(arrows), 0)
-        if turn:
-            controls.set_steering(controls.steering + turn * _KEYBOARD_STEER_PER_S * dt_s)
-        elif Qt.Key.Key_Up not in arrows and self._wheel_drag_x is None:
-            angle = abs(controls.steering)
-            # Limit the release from full lock and ease out before reaching center.
-            rate = max(_MIN_STEER_RETURN_PER_S, min(_MAX_STEER_RETURN_PER_S, angle * _STEER_RETURN_GAIN))
-            controls.steering = copysign(max(0.0, angle - rate * dt_s), controls.steering)
+        if self._coach:
+            target = int(Qt.Key.Key_Left in arrows) - int(Qt.Key.Key_Right in arrows)
+            difference = target - controls.steering
+            step = _COACH_STEER_PER_S * dt_s
+            controls.set_steering(target if abs(difference) <= step else controls.steering + copysign(step, difference))
+        else:
+            if self._is_tianmen:
+                self._apply_timed_steering(monotonic_ns())
+            elif turn:
+                controls.set_steering(controls.steering + turn * _KEYBOARD_STEER_PER_S * dt_s)
+            if not turn and Qt.Key.Key_Up not in arrows and self._wheel_drag_x is None:
+                angle = abs(controls.steering)
+                # Limit the release from full lock and ease out before reaching center.
+                rate = max(_MIN_STEER_RETURN_PER_S, min(_MAX_STEER_RETURN_PER_S, angle * _STEER_RETURN_GAIN))
+                controls.steering = copysign(max(0.0, angle - rate * dt_s), controls.steering)
 
         reverse_requested = reverse and not forward
+        changing_direction = forward != reverse and truck.speed_mps > 0.0 and reverse_requested != truck.reversing
+        brake = Qt.Key.Key_Space in self._pressed or (forward and reverse) or changing_direction
         if brake or forward == reverse or reverse_requested != controls.reverse_requested:
             controls.throttle = 0.0
         controls.reverse_requested = reverse_requested
+        limit = controls.throttle_limit_pct / 100
+        speed_band = self._is_tianmen and (controls.gear is not MountainGear.NEUTRAL or reverse_requested)
         if not brake and forward != reverse:
-            limit = controls.throttle_limit_pct / 100
-            controls.throttle = min(limit, controls.throttle + _PEDAL_PRESS_PER_S * dt_s)
+            pedal_rate = _PEDAL_PRESS_PER_S * limit if speed_band else _PEDAL_PRESS_PER_S
+            controls.throttle = min(limit, controls.throttle + pedal_rate * dt_s)
+        # The selected range sets a speed ceiling. It still needs the full pedal
+        # range to build wheel torque when crawling uphill.
+        throttle = controls.throttle / limit if speed_band and limit > 0 else controls.throttle
 
         # Keep steering damped at higher speeds while allowing the road's curve radius.
-        steering_factor = max(_MIN_SPEED_STEERING_FACTOR, 2.2 / max(2.2, truck.speed_mps))
+        full_steer_speed = _TIANMEN_FULL_STEER_SPEED_MPS if self._is_tianmen else 2.2
+        steering_factor = max(_MIN_SPEED_STEERING_FACTOR, full_steer_speed / max(full_steer_speed, truck.speed_mps))
         return MountainDriveInput(
-            controls.throttle, int(brake), controls.steering * steering_factor, reverse_requested, controls.gear,
-            forward_speed_limit_mps=controls.forward_speed_limit_mps,
+            throttle, int(brake), controls.steering * steering_factor, reverse_requested, controls.gear,
+            forward_speed_limit_mps=self._forward_speed_limit_mps(),
         )
+
+    def _apply_timed_steering(self, now_ns: int) -> None:
+        # Settle the old chord before each key transition so sub-frame taps
+        # and several simulation steps in one timer tick use the same clock.
+        previous_ns = self._steering_tick_ns
+        self._steering_tick_ns = now_ns
+        turn = _STEERING_CHORDS.get(frozenset(self._pressed & _STEER_KEYS), 0)
+        if turn and previous_ns is not None:
+            elapsed_s = (now_ns - previous_ns) / 1_000_000_000
+            self._controls.set_steering(self._controls.steering + turn * _TIANMEN_KEYBOARD_STEER_PER_S * elapsed_s)
 
     def _adjust_throttle_limit(self, change_pct: int) -> None:
         controls = self._controls
@@ -717,19 +1023,29 @@ class MountainWindow(QWidget):
         return self._followed == self._local_truck
 
     def _cab_hint(self) -> str:
+        if self._coach:
+            return "←/→ 直接转向 · 松开回正"
         return "拖动方向盘 · 松手回中" if self._manual_cab() else "旁观 · 方向盘只读"
 
     def _pedal_hint(self) -> str:
         keys = "W/S 前进/倒车   空格 制动"
+        if self._coach:
+            return keys
         shift = "Shift 点按升/长按连降"
         if self._in_cab() and self._manual_cab():
             return f"{keys}   {shift}"
         sim = self.simulation
         truck = sim.vehicle(self._local_truck).truck if isinstance(sim, MountainTrafficSimulation) else sim.truck
-        return f"{keys}   油门上限 {self._controls.throttle_limit_pct}% · {self._speed_limit_label(truck)}   {shift}"
+        range_label = "限速档" if self._is_tianmen else "油门上限"
+        return f"{keys}   {range_label} {self._controls.throttle_limit_pct}% · {self._speed_limit_label(truck)}   {shift}"
+
+    def _forward_speed_limit_mps(self) -> float | None:
+        if self._coach:
+            return (14.0 - 6.0 * abs(self._controls.steering)) / 3.6
+        return self._controls.forward_speed_limit_mps
 
     def _speed_limit_label(self, truck: TruckState) -> str:
-        limit = REVERSE_SPEED_MPS if truck.reversing else self._controls.forward_speed_limit_mps
+        limit = REVERSE_SPEED_MPS if truck.reversing else self._forward_speed_limit_mps()
         return "空挡滑行" if limit is None else f"限速 {limit * 3.6:.3g} km/h"
 
     def _viewed_truck(self) -> TruckState:
@@ -762,6 +1078,8 @@ class MountainWindow(QWidget):
         key = event.key()
         if key in _DRIVE_KEYS:
             if not event.isAutoRepeat():
+                if key in _STEER_KEYS and self._is_tianmen and not self._coach:
+                    self._apply_timed_steering(monotonic_ns())
                 self._pressed.add(key)
                 if key in _PROPULSION_KEYS:
                     self._transport_feedback = None
@@ -777,11 +1095,11 @@ class MountainWindow(QWidget):
                     self._end_pointer_drag()
                 self._controls.steering = 0.0
                 self.update()
-        elif key == Qt.Key.Key_Shift:
+        elif key == Qt.Key.Key_Shift and not self._coach:
             if not event.isAutoRepeat() and not self._shift_held.isValid():
                 self._shift_held.start()
                 self._shift_timer.start(_SHIFT_HOLD_MS)
-        elif key in _GEAR_KEYS:
+        elif key in _GEAR_KEYS and not self._coach:
             if not event.isAutoRepeat():
                 self._controls.gear = _GEAR_KEYS[key]
                 self.update()
@@ -799,10 +1117,17 @@ class MountainWindow(QWidget):
         elif key == Qt.Key.Key_C:
             if not event.isAutoRepeat():
                 self._end_pointer_drag()
-                self._overhead = False
-                self._first_person = False
-                self._orbit_yaw = 0.0
-                self._orbit_pitch = _CHASE_PITCH
+                if self._overhead and self._tianmen_overview_points:
+                    self._overview_yaw = _OVERVIEW_YAW
+                    self._overview_pitch = _OVERVIEW_PITCH
+                    self._overview_zoom = 1.0
+                    self._overview_pan = QPointF()
+                    self._clear_overview_rasters()
+                else:
+                    self._overhead = False
+                    self._first_person = False
+                    self._orbit_yaw = 0.0
+                    self._orbit_pitch = _CHASE_PITCH
                 self.update()
         elif key == Qt.Key.Key_R:
             if not event.isAutoRepeat():
@@ -820,14 +1145,21 @@ class MountainWindow(QWidget):
 
     def _is_transport_key(self, key: int) -> bool:
         sim = self.simulation
-        return isinstance(sim, MountainTrafficSimulation) and (
+        if isinstance(sim, MountainSimulation):
+            return key == Qt.Key.Key_P
+        return (
             sim.transport_demo and key in _TRANSPORT_KEYS
             or sim.round_trip and key in _RETURN_PREPARATION_KEYS
         )
 
     def _transport_action(self, key: Qt.Key) -> None:
         sim = self.simulation
-        if key == Qt.Key.Key_H:
+        if isinstance(sim, MountainSimulation):
+            if sim.toggle_parking_brake():
+                outcome = TransportAction.PARKED if sim.parking_brake else TransportAction.RELEASED
+            else:
+                outcome = TransportAction.MOVING
+        elif key == Qt.Key.Key_H:
             outcome = sim.handoff(self._local_truck)
             if outcome is TransportAction.HANDED_OFF:
                 self._reset_controls()
@@ -837,17 +1169,19 @@ class MountainWindow(QWidget):
                 self._clear_active_input()
         elif key == Qt.Key.Key_P:
             outcome = sim.toggle_parking_brake(self._local_truck)
-            if outcome in (TransportAction.PARKED, TransportAction.RELEASED):
-                self._pressed.difference_update(_PROPULSION_KEYS)
-                self._controls.throttle = 0.0
         else:
             outcome = sim.service_cargo(self._local_truck)
+        if outcome in (TransportAction.PARKED, TransportAction.RELEASED):
+            self._pressed.difference_update(_PROPULSION_KEYS)
+            self._controls.throttle = 0.0
         self._transport_feedback = outcome
         self.update()
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:
         if event.key() in _DRIVE_KEYS:
             if not event.isAutoRepeat():
+                if event.key() in _STEER_KEYS and self._is_tianmen and not self._coach:
+                    self._apply_timed_steering(monotonic_ns())
                 self._pressed.discard(event.key())
             event.accept()
         elif event.key() == Qt.Key.Key_Shift:
@@ -864,13 +1198,14 @@ class MountainWindow(QWidget):
 
     def _clear_active_input(self) -> None:
         self._pressed.clear()
+        self._steering_tick_ns = None
         self._cancel_shift()
         self._end_pointer_drag()
         self._controls.steering = self._controls.throttle = 0.0
 
     def _reset_controls(self) -> None:
         self._clear_active_input()
-        self._controls = _DriverControls()
+        self._controls = _DriverControls(throttle_limit_pct=40 if self._coach else 0)
         self._transport_feedback = None
         if self._shared_clock:
             self._update_driver_title()
@@ -889,13 +1224,21 @@ class MountainWindow(QWidget):
         super().closeEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
+        if self._overhead and self._tianmen_overview_points and event.button() in (
+            Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton,
+        ):
+            self._overview_drag_position = event.position()
+            self._overview_drag_button = event.button()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
         if event.button() != Qt.MouseButton.LeftButton or self._overhead:
             super().mousePressEvent(event)
             return
         if self._in_cab():
             bounds = wheel_bounds(self.width(), self.height())
             delta = event.position() - bounds.center()
-            if not self._manual_cab() or hypot(delta.x(), delta.y()) > bounds.width() / 2 + 5:
+            if self._coach or not self._manual_cab() or hypot(delta.x(), delta.y()) > bounds.width() / 2 + 5:
                 super().mousePressEvent(event)
                 return
             self._wheel_drag_x = event.position().x()
@@ -907,7 +1250,17 @@ class MountainWindow(QWidget):
         event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
-        if self._wheel_drag_x is not None:
+        if self._overview_drag_position is not None:
+            delta = event.position() - self._overview_drag_position
+            self._overview_drag_position = event.position()
+            if self._overview_drag_button == Qt.MouseButton.RightButton:
+                self._overview_yaw = remainder(self._overview_yaw - delta.x() * _ORBIT_RAD_PER_PIXEL, tau)
+                pitch = self._overview_pitch - delta.y() * _ORBIT_RAD_PER_PIXEL
+                self._overview_pitch = max(_MIN_OVERVIEW_PITCH, min(_MAX_OVERVIEW_PITCH, pitch))
+            else:
+                self._pan_overview(delta)
+            self._clear_overview_rasters()
+        elif self._wheel_drag_x is not None:
             delta_x = self._wheel_drag_x - event.position().x()
             span = max(100.0, wheel_bounds(self.width(), self.height()).width() * 1.10)
             self._controls.set_steering(self._wheel_drag_origin + delta_x / span)
@@ -924,7 +1277,10 @@ class MountainWindow(QWidget):
         event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and (
+        if self._overview_drag_position is not None and event.button() == self._overview_drag_button:
+            self._end_pointer_drag()
+            event.accept()
+        elif event.button() == Qt.MouseButton.LeftButton and (
             self._wheel_drag_x is not None or self._orbit_drag_position is not None
         ):
             self._end_pointer_drag()
@@ -933,16 +1289,76 @@ class MountainWindow(QWidget):
             super().mouseReleaseEvent(event)
 
     def _end_pointer_drag(self) -> None:
-        if self._orbit_drag_position is not None or self._wheel_drag_x is not None:
+        if (self._overview_drag_position is not None or self._orbit_drag_position is not None
+                or self._wheel_drag_x is not None):
+            if self._overview_drag_position is not None:
+                self._overview_settle_timer.start()
+            self._overview_drag_position = None
+            self._overview_drag_button = Qt.MouseButton.NoButton
             self._orbit_drag_position = None
             self._wheel_drag_x = None
             self.unsetCursor()
             self.update()
 
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._overhead and self._tianmen_overview_points:
+            steps = event.angleDelta().y() / 120 or event.pixelDelta().y() / 50
+            if steps:
+                zoom = self._overview_zoom * 1.18 ** max(-8.0, min(8.0, steps))
+                zoom = max(_MIN_OVERVIEW_ZOOM, min(_MAX_OVERVIEW_ZOOM, zoom))
+                if zoom != self._overview_zoom:
+                    self._overview_zoom = zoom
+                    self._overview_settle_timer.start()
+                    self.update()
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def _pan_overview(self, delta: QPointF) -> None:
+        camera = self._camera()
+        span = max(self._scene_span, 30.0)
+        metres_per_pixel = _OVERVIEW_DISTANCE_FACTOR * span / camera.focal_length
+        # Pan horizontally in world space while following the screen drag.
+        # A lower view angle makes the ground appear vertically compressed.
+        vertical_scale = sin(self._overview_pitch) ** 2
+        pan = self._overview_pan + QPointF(*(
+            metres_per_pixel * (-delta.x() * right + delta.y() * up / vertical_scale)
+            for right, up in zip(camera.right[:2], camera.up[:2])
+        ))
+        distance = hypot(pan.x(), pan.y())
+        self._overview_pan = pan * (span / distance) if distance > span else pan
+
     def _cab_camera(self, truck: TruckState) -> _Camera:
-        eye, target = driver_view(truck)
+        eye, target = driver_view(truck, coach=self._coach)
         camera = _Camera(eye, target, self.width(), self.height())
         camera.focal_length *= 0.94
+        # Frame more of the passenger side while preserving the truck's forward sight line.
+        camera.center_x = wheel_bounds(self.width(), self.height()).center().x()
+        return camera
+
+    def _tianmen_overview_camera(self, span: float) -> _Camera:
+        x, y, z = self._scene_center
+        distance = _OVERVIEW_DISTANCE_FACTOR * span
+        reach = distance * cos(self._overview_pitch)
+        eye = (x + reach * cos(self._overview_yaw), y + reach * sin(self._overview_yaw),
+               z + distance * sin(self._overview_pitch))
+        camera = _Camera(eye, self._scene_center, self.width(), self.height())
+        projected = [(x / z, y / z) for x, y, z in
+                     map(camera.to_camera_space, self._tianmen_overview_points) if z > camera.near_m]
+        if projected:
+            x_axis, y_axis = zip(*projected)
+            left, right = min(x_axis), max(x_axis)
+            bottom, top = min(y_axis), max(y_axis)
+            content_top, content_bottom = 104.0, self.height() - 102.0
+            camera.focal_length = self._overview_zoom * min(
+                0.80 * self.width() / max(0.05, right - left),
+                (content_bottom - content_top) / max(0.05, top - bottom),
+            )
+            camera.center_x = self.width() * 0.5 - (left + right) / 2 * camera.focal_length
+            camera.center_y = (content_top + content_bottom) / 2 + (top + bottom) / 2 * camera.focal_length
+        # Keep the framing and orientation from the orbit; translate the eye
+        # and its virtual target together to inspect any part of the map.
+        camera.eye = (eye[0] + self._overview_pan.x(), eye[1] + self._overview_pan.y(), eye[2])
         return camera
 
     def _camera(self) -> _Camera:
@@ -950,22 +1366,11 @@ class MountainWindow(QWidget):
         if self._overhead:
             x, y, z = self._scene_center
             span = max(self._scene_span, 30.0)
+            if self._tianmen_overview_points:
+                return self._tianmen_overview_camera(span)
             camera = _Camera((x + 0.12 * span, y - 0.33 * span, z + 0.78 * span),
                              self._scene_center, self.width(), self.height())
-            if self._tianmen_overview_points:
-                projected = [(x / z, y / z) for x, y, z in
-                             map(camera.to_camera_space, self._tianmen_overview_points) if z > camera.near_m]
-                x_axis, y_axis = zip(*projected)
-                left, right = min(x_axis), max(x_axis)
-                bottom, top = min(y_axis), max(y_axis)
-                content_top, content_bottom = 104.0, self.height() - 102.0
-                camera.focal_length = min(
-                    0.80 * self.width() / max(0.05, right - left),
-                    (content_bottom - content_top) / max(0.05, top - bottom),
-                )
-                camera.center_x = self.width() * 0.5 - (left + right) / 2 * camera.focal_length
-                camera.center_y = (content_top + content_bottom) / 2 + (top + bottom) / 2 * camera.focal_length
-            elif isinstance(sim, MountainTrafficSimulation) and sim.transport_demo:
+            if isinstance(sim, MountainTrafficSimulation) and sim.transport_demo:
                 # Leave both station aprons below the taller transport cards.
                 camera.focal_length *= 0.86
                 camera.center_y += 20.0
@@ -998,14 +1403,64 @@ class MountainWindow(QWidget):
         target = tuple(center + (ahead - center) * look_ahead for center, ahead in zip(pivot, forward))
         return _Camera(eye, target, self.width(), self.height())
 
+    def _clear_overview_rasters(self) -> None:
+        self._overview_image = self._overview_wide_image = None
+        self._overview_settle_timer.stop()
+
+    def _render_overview(self, camera: _Camera, *, preview: bool) -> _OverviewRaster:
+        # Keep some detail outside the viewport so wheel zoom-out has pixels immediately.
+        width, height = camera.width, camera.height
+        # Retain the complete overview down to 0.5×, including the framing offset.
+        pad_x, pad_y = min(960, width // 2 + 2), min(560, height // 2 + 2)
+        layers = (self._overview_chunks,)
+        if preview:
+            pad_x, pad_y = 0, 0
+            layers = self._overview_preview_layers
+        image = QImage(width + 2 * pad_x, height + 2 * pad_y, QImage.Format.Format_ARGB32_Premultiplied)
+        image.fill(Qt.GlobalColor.transparent)
+        with QPainter(image) as layer:
+            layer.translate(pad_x, pad_y)
+            for chunks in layers:
+                faces = _visible_world_faces(chunks, camera, pad_x, pad_y)
+                camera.draw(layer, faces, clip_screen=True, pad_x=pad_x, pad_y=pad_y)
+        raster = _OverviewRaster(image, (width, height), camera.focal_length,
+                                 camera.center_x + pad_x, camera.center_y + pad_y, preview)
+        if not preview and (
+            self._overview_wide_image is None or camera.focal_length <= self._overview_wide_image.focal_length
+        ):
+            self._overview_wide_image = raster
+        self._overview_image = raster
+        return raster
+
     def _draw_tianmen_overview(self, painter: QPainter, camera: _Camera) -> None:
-        # The overview camera is fixed, so the terrain only needs rebuilding on resize.
-        if self._overview_image is None or self._overview_image.size() != self.size():
-            self._overview_image = QImage(self.size(), QImage.Format.Format_ARGB32_Premultiplied)
-            self._overview_image.fill(Qt.GlobalColor.transparent)
-            with QPainter(self._overview_image) as layer:
-                camera.draw(layer, self._world_faces, clip_screen=True)
-        painter.drawImage(0, 0, self._overview_image)
+        raster = self._overview_image
+        if raster is not None and raster.viewport != (camera.width, camera.height):
+            self._clear_overview_rasters()
+            raster = None
+        moving = self._overview_drag_position is not None or self._overview_settle_timer.isActive()
+        if raster is None:
+            raster = self._render_overview(camera, preview=moving)
+
+        target = raster.target(camera)
+        viewport = QRectF(0, 0, camera.width, camera.height)
+        wide = self._overview_wide_image or raster
+        wide_target = wide.target(camera)
+        covered = target.contains(viewport)
+        wide_covers = wide_target.contains(viewport)
+        full_detail = (covered and not raster.preview and raster.focal_length >= camera.focal_length
+                       or wide_covers and not wide.preview and wide.focal_length >= camera.focal_length)
+        if (not covered and not wide_covers) or (not full_detail and not moving):
+            raster = self._render_overview(camera, preview=moving)
+            target = raster.target(camera)
+            covered = True
+
+        # A wheel step only changes the focal length. The cached pixels can be
+        # rescaled without changing perspective, then sharpened once the wheel stops.
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if not covered:
+            wide.draw(painter, wide_target, viewport)
+        raster.draw(painter, target, viewport)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         with QPainter(self) as painter:
@@ -1019,6 +1474,8 @@ class MountainWindow(QWidget):
                     self._draw_tianmen_overview(painter, camera)
                     faces = []
                 else:
+                    if self._driving_landscape:
+                        camera.draw(painter, self._driving_landscape, clip_screen=True)
                     radius = _TIANMEN_CAB_M if in_cab else _TIANMEN_NEARBY_M
                     faces = _nearby_world_faces(self._world_chunks, camera.eye, radius)
             elif isinstance(sim, MountainTrafficSimulation):
@@ -1038,7 +1495,9 @@ class MountainWindow(QWidget):
                     else:
                         faces.extend(truck_faces)
             else:
-                truck_faces = _truck_faces(sim.truck, small=False, loaded=sim.loaded)
+                truck_faces = coach_faces(sim.truck) if self._coach else _truck_faces(
+                    sim.truck, small=False, loaded=sim.loaded,
+                )
                 if in_cab:
                     own_exterior = truck_faces
                 else:
@@ -1052,16 +1511,29 @@ class MountainWindow(QWidget):
                 controls = self._controls
                 truck = self._viewed_truck()
                 gear = "R" if truck.reversing else controls.gear.value
+                pedal_limit = controls.throttle_limit_pct / 100
+                pedal = controls.throttle
+                if self._is_tianmen and pedal_limit:
+                    pedal /= pedal_limit
+                    pedal_limit = 1.0
+                center_x, _, depth = camera.to_camera_space(windshield_center(truck, coach=self._coach))
+                centerline_x = camera.center_x + center_x * camera.focal_length / depth
                 draw_cab(
                     painter, self.width(), self.height(), controls.steering, draggable=self._manual_cab(),
-                    throttle=controls.throttle, throttle_limit=controls.throttle_limit_pct / 100, gear=gear,
-                    speed_limit_label=self._speed_limit_label(truck),
+                    throttle=pedal, throttle_limit=pedal_limit, gear=gear, centerline_x=centerline_x,
+                    speed_limit_label=self._speed_limit_label(truck), show_wheel=not self._coach,
+                    steering_wheel_lock_deg=(
+                        _TIANMEN_STEERING_WHEEL_LOCK_DEG if self._is_tianmen else STEERING_WHEEL_LOCK_DEG
+                    ),
                 )
                 mirror_faces = faces
                 if self._world_faces:
                     mirror_faces = _nearby_world_faces(self._world_chunks, camera.eye, _TIANMEN_MIRROR_M)
                     mirror_faces.extend(faces[fixed_face_count:])
-                draw_mirrors(painter, self.width(), self.height(), sim.road, truck, mirror_faces + own_exterior, _Camera)
+                draw_mirrors(
+                    painter, self.width(), self.height(), sim.road, truck, mirror_faces + own_exterior, _Camera,
+                    coach=self._coach,
+                )
             if isinstance(sim, MountainTrafficSimulation):
                 self._draw_traffic_hud(painter, sim)
             else:
@@ -1069,13 +1541,15 @@ class MountainWindow(QWidget):
 
     def _draw_backdrop(self, painter: QPainter) -> None:
         if self._overhead:
-            painter.fillRect(self.rect(), QColor("#566e60"))
+            painter.fillRect(self.rect(), _LANDSCAPE_HAZE)
             return
         sky = QLinearGradient(0, 0, 0, self.height() * 0.72)
         sky.setColorAt(0, QColor("#8eabb3"))
         sky.setColorAt(0.56, QColor("#d3d9c6"))
         sky.setColorAt(1, QColor("#a2ad93"))
         painter.fillRect(self.rect(), sky)
+        if self._driving_landscape:
+            return
         painter.setPen(Qt.PenStyle.NoPen)
         for color, ridge in (
             ("#a1afa1", (0.43, 0.39, 0.26, 0.37, 0.3, 0.43, 0.44, 0.33, 0.26, 0.36, 0.28)),
@@ -1188,6 +1662,8 @@ class MountainWindow(QWidget):
         destination = sim.destination_status(truck_id)
         uphill = sim.is_uphill(truck_id)
         station = _STATIONS["A" if uphill else "B"][0]
+        if self._delivery and not uphill:
+            station = self._delivery.start_label
         half_length = truck.dimensions.length_m / 2
         beyond_bay = (truck.s_m - half_length > sim.road.bay_end_m if uphill
                       else truck.s_m + half_length < sim.road.bay_start_m)
@@ -1198,9 +1674,11 @@ class MountainWindow(QWidget):
         self._text(painter, 151, 49, "重载" if vehicle.loaded else "空载", 13, muted)
         self._text(painter, 38, 100, f"{truck.speed_mps * 3.6:04.1f}", 35, bold=True)
         self._text(painter, 132, 99, "km/h", 11, muted)
-        motion = (_COLLISIONS.get(vehicle.collision, "发生碰撞") if vehicle.collision
+        impact = vehicle.impact.contact if vehicle.impact is not None else None
+        contact = vehicle.collision or impact
+        motion = (_COLLISIONS.get(contact, "发生碰撞") if contact
                   else "驻车制动" if vehicle.parking_brake else _movement_status(truck))
-        self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or vehicle.collision else muted)
+        self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or contact else muted)
         self._text(painter, 125, 138, f"{truck.s_m:.1f} m", 12, muted)
 
         left = width / 2 - 148
@@ -1219,13 +1697,17 @@ class MountainWindow(QWidget):
             distance = f"整车还差 {gap}"
         self._text(painter, left + 16, 72, f"{station} · {distance}", 13)
         action, detail = self._transport_guidance(sim, vehicle, destination, phase)
-        complete = action in ("首程完成", "整轮完成", "到站待卸")
+        complete = action in ("首程完成", "整轮完成", "到站待卸", "运输完成", "已卸货", "已装货")
         self._text(painter, left + 16, 111, action, 20, green if complete else amber, bold=True)
         if detail:
             self._text(painter, left + 16, 140, detail, 12, muted)
 
         right = width - 212
         self._panel(painter, QRectF(right, 22, 190, 144))
+        if self._delivery:
+            self._draw_delivery_progress(painter, sim, right, phase)
+            self._draw_traffic_controls(painter, sim)
+            return
         header, progress = self._transport_progress(sim)
         self._text(painter, right + 16, 48, header, 15, bold=True)
         for index, (seat, (label, done)) in enumerate(zip(_STATIONS, progress)):
@@ -1237,6 +1719,32 @@ class MountainWindow(QWidget):
             encounter = 2 if sim.returning else 1
             self._text(painter, right + 16, 140, f"会车 {encounter} · {_BAY_GUIDANCE[phase][0]}", 12, muted)
         self._draw_traffic_controls(painter, sim)
+
+    def _draw_delivery_progress(
+        self, painter: QPainter, sim: MountainTrafficSimulation, left: float, phase: BayPassingPhase | None,
+    ) -> None:
+        self._text(painter, left + 16, 48, f"{self._delivery.label}进度", 15, bold=True)
+        self._text(painter, left + 128, 48, "耐久", 12, "#a7bab5")
+        for index, (seat, (_, cargo_action, _)) in enumerate(_STATIONS.items()):
+            vehicle = sim.vehicle(seat)
+            health = vehicle.health
+            if health is None:
+                continue
+            y = 72 + 30 * index
+            status = "✓" if vehicle.cargo_serviced else "×" if health == 0 else "○"
+            who = " · AI" if sim.ai_truck == seat else ""
+            color = "#d89780" if health <= 25 else _TRAFFIC_COLORS[seat]
+            action = f"已{cargo_action}" if vehicle.cargo_serviced else cargo_action
+            self._text(painter, left + 16, y, f"{status} {seat} {action}{who}", 12, color)
+            self._text(painter, left + 128, y, f"{health:.0f}%", 12, color)
+            track = QRectF(left + 16, y + 5, 158, 5)
+            painter.fillRect(track, QColor("#38494a"))
+            painter.fillRect(QRectF(track.left(), track.top(), track.width() * health / 100, track.height()), QColor(color))
+        if phase is not None and not sim.transport_complete and not sim.vehicle(self._local_truck).cargo_serviced:
+            status = _BAY_GUIDANCE[phase][0]
+            if phase is BayPassingPhase.WAITING and sim.yielding_truck is not None:
+                status = f"{sim.yielding_truck} 车先入湾"
+            self._text(painter, left + 16, 141, f"会车湾 · {status}", 12, "#a7bab5")
 
     def _transport_progress(self, sim: MountainTrafficSimulation) -> tuple[str, tuple[tuple[str, bool], ...]]:
         a, b = sim.vehicle("A"), sim.vehicle("B")
@@ -1259,6 +1767,8 @@ class MountainWindow(QWidget):
     ) -> tuple[str, str]:
         truck_id = self._local_truck
         truck = vehicle.truck
+        if self._delivery:
+            return self._delivery_guidance(sim, vehicle, destination, phase)
         if not sim.round_trip and sim.transport_complete:
             return "首程完成", ""
         if vehicle.collision:
@@ -1344,6 +1854,48 @@ class MountainWindow(QWidget):
         detail = "整车入站后停稳并驻车" if sim.returning or vehicle.cargo_serviced else "整车入站后才能装卸"
         return instruction, detail
 
+    def _delivery_guidance(
+        self, sim: MountainTrafficSimulation, vehicle: TrafficVehicle, destination: DestinationStatus,
+        phase: BayPassingPhase | None,
+    ) -> tuple[str, str]:
+        seat = self._local_truck
+        peer = "B" if seat == "A" else "A"
+        action = _STATIONS[seat][1]
+        if sim.transport_complete:
+            return "运输完成", "A 已卸货，B 已回站装货"
+        if any(sim.vehicle(truck_id).collision for truck_id in _STATIONS):
+            return "运输失败 · 按 R 重开", "车辆耐久耗尽"
+        if vehicle.cargo_serviced:
+            return f"已{action}", f"等待 {peer} 车完成站点作业"
+        if destination.ready:
+            if vehicle.truck.speed_mps > 0.0:
+                return "按空格停稳", "停稳后按 P 驻车"
+            if not vehicle.parking_brake:
+                return "按 P 驻车", f"驻车后按 L {action}"
+            return f"按 L {action}", ""
+
+        station = vehicle.truck.s_m
+        direction = "上山" if seat == "A" else "下山"
+        depart = "按 P 解除驻车" if vehicle.parking_brake else f"沿路{direction}"
+        if phase is BayPassingPhase.WAITING:
+            distance = sim.road.bay_start_m - station if seat == "A" else station - sim.road.bay_end_m
+            if distance > 45.0:
+                return depart, f"距会车湾约 {distance:.0f} 米"
+            if sim.yielding_truck is None:
+                return "接近会车湾", "先到入口的一车入湾"
+            if sim.yielding_truck == seat:
+                return "驶入谷侧会车湾", "整车入湾停稳后按 P 驻车"
+            return f"湾前等 {peer} 车入湾", "收到通行提示后再经过"
+        if phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
+            if sim.yielding_truck == seat:
+                return f"湾内等 {peer} 车通过", "等候出湾提示"
+            title = "按 P 解除驻车后通过" if vehicle.parking_brake else "沿主路低速通过"
+            return title, "车尾完全驶离湾段"
+        if phase is BayPassingPhase.READY_TO_MERGE and sim.yielding_truck == seat:
+            title = "按 P 解除驻车后出湾" if vehicle.parking_brake else "低速并回主路"
+            return title, "确认通道后驶离会车湾"
+        return depart, "整车进站后停稳并驻车"
+
     def _draw_view_keys(self, painter: QPainter, labels: tuple[str, ...]) -> None:
         for index, label in enumerate(labels):
             x = 39 + index * (self.width() - 75) / len(labels)
@@ -1354,26 +1906,32 @@ class MountainWindow(QWidget):
         truck = sim.truck
         muted, amber = "#a7bab5", "#f5c87f"
         self._panel(painter, QRectF(22, 22, 304, 117))
-        self._text(painter, 39, 49, "天门山通天大道" if self._world_faces else "盘山便道", 18, bold=True)
-        self._text(painter, 232, 49, "重载大货车" if sim.loaded else "空载大货车", 12, amber)
+        self._text(painter, 39, 49, "天门山通天大道" if self._is_tianmen else "盘山便道", 18, bold=True)
+        vehicle_label = "景区中巴" if self._coach else "重载大货车" if sim.loaded else "空载大货车"
+        self._text(painter, 232, 49, vehicle_label, 12, amber)
         self._text(painter, 39, 106, f"{truck.speed_mps * 3.6:04.1f}", 37, bold=True)
         self._text(painter, 129, 105, "km/h", 13, muted)
-        self._text(painter, 39, 126, _movement_status(truck), 12, amber if truck.reversing else muted)
-        distance = (f"{truck.s_m / 1000:.3f} / {sim.road.length_m / 1000:.2f} km" if self._world_faces else
+        parking_blocked = self._transport_feedback is TransportAction.MOVING and truck.speed_mps > 0.0
+        motion = "驻车制动" if sim.parking_brake else "停稳后按 P 驻车" if parking_blocked else _movement_status(truck)
+        self._text(painter, 39, 126, motion, 12, amber if sim.parking_brake or parking_blocked or truck.reversing else muted)
+        distance = (f"{truck.s_m / 1000:.3f} / {sim.road.length_m / 1000:.2f} km" if self._is_tianmen else
                     f"{truck.s_m:.1f} / {sim.road.length_m:g} m")
-        self._text(painter, 172 if self._world_faces else 184, 81, f"里程  {distance}", 12)
+        self._text(painter, 172 if self._is_tianmen else 184, 81, f"里程  {distance}", 12)
         self._text(painter, 184, 105, f"高程  {truck.z_m:.1f} m", 12, muted)
 
         self._panel(painter, QRectF(width - 246, 22, 224, 142))
         if self._overhead:
-            camera, camera_hint = "全局俯视", "C  返回正后方"
+            camera = "全局俯视"
+            camera_hint = "滚轮缩放   C 复位" if self._tianmen_overview_points else "C  返回正后方"
         elif self._in_cab():
             camera, camera_hint = "驾驶室", self._cab_hint()
         else:
             camera, camera_hint = "第三人称", "左键拖动环视     C  镜头回正"
         self._text(painter, width - 229, 49, camera, 16, bold=True)
-        if self._world_faces:
+        if self._is_tianmen:
             self._text(painter, width - 229, 75, f"跨溪路段  {self._stream_crossing_count} 处", 13)
+            if self._overhead:
+                self._text(painter, width - 229, 120, "左键平移   右键旋转", 12)
         else:
             if sim.oncoming is None:
                 traffic = "对向小货车  未启用"
@@ -1390,8 +1948,9 @@ class MountainWindow(QWidget):
 
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
         self._text(painter, 39, height - 63, self._pedal_hint(), 12, "#f0f1e8", bold=True)
-        self._text(painter, 39, height - 47, _STEERING_HINT, 12, muted)
-        self._draw_view_keys(painter, ("F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
+        steering_hint = "←/→ 转向   松开回正   转弯时自动降低目标车速" if self._coach else _STEERING_HINT
+        self._text(painter, 39, height - 47, steering_hint, 12, muted)
+        self._draw_view_keys(painter, ("P  驻车/解除", "F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
 
         if sim.collision or sim.finished:
             message = _COLLISIONS.get(sim.collision, "车辆发生碰撞") if sim.collision else "抵达终点"
@@ -1399,23 +1958,31 @@ class MountainWindow(QWidget):
             self._panel(painter, QRectF(left, top, 228, 84), "#f3382b25" if sim.collision else "#f3233932")
             self._text(painter, left + 23, top + 33, message, 20, amber, bold=True)
             self._text(painter, left + 23, top + 60, "按 R 重新开始", 13)
+        elif sim.road_contact_notice:
+            left, top = 22, height - 168
+            self._panel(painter, QRectF(left, top, 228, 74), "#f3382b25")
+            self._text(painter, left + 17, top + 29, _COLLISIONS[sim.road_contact_notice], 17, amber, bold=True)
+            self._text(painter, left + 17, top + 54, "已停下，可退开后继续试车", 13)
 
 
 class _TwoTruckWindows(QObject):
-    def __init__(self, simulation: MountainTrafficSimulation, *, animate: bool):
+    def __init__(
+        self, simulation: MountainTrafficSimulation, *, animate: bool,
+        tianmen: "TianmenScene | None" = None, focus_truck: TruckId = "A",
+    ):
         super().__init__()
         self.simulation = simulation
         self.windows = (
-            MountainWindow(simulation, animate=False, local_truck="A"),
-            MountainWindow(simulation, animate=False, local_truck="B"),
+            MountainWindow(simulation, animate=False, local_truck="A", tianmen=tianmen),
+            MountainWindow(simulation, animate=False, local_truck="B", tianmen=tianmen),
         )
         for window in self.windows:
             window.reset_requested.connect(self.reset)
         self._arrange()
-        # Show A last so the driver who must approach the bay starts with focus.
-        for window in reversed(self.windows):
+        focused, peer = self.windows if focus_truck == "A" else self.windows[::-1]
+        for window in (peer, focused):
             window.show()
-        self.windows[0].setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+        focused.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         self._timer = _FrameTimer(self)
         self._timer.frame_due.connect(self.advance_frame)
         if animate:
@@ -1460,8 +2027,11 @@ class _TwoTruckWindows(QObject):
         self._timer.reset_clock()
 
 
-def show_two_truck_windows(simulation: MountainTrafficSimulation, *, animate: bool = True) -> _TwoTruckWindows:
+def show_two_truck_windows(
+    simulation: MountainTrafficSimulation, *, animate: bool = True,
+    tianmen: "TianmenScene | None" = None, focus_truck: TruckId = "A",
+) -> _TwoTruckWindows:
     """Open two independently focused seats and return the owner of their shared clock."""
     if simulation.ai_truck is not None:
         raise ValueError("two driving windows require both trucks to be manual")
-    return _TwoTruckWindows(simulation, animate=animate)
+    return _TwoTruckWindows(simulation, animate=animate, tianmen=tianmen, focus_truck=focus_truck)

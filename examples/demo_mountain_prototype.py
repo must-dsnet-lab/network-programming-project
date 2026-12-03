@@ -345,10 +345,72 @@ def _show_return_check(simulation: MountainTrafficSimulation) -> int:
     return 0 if complete else 1
 
 
+def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
+    """Replay the two default driving policies through one delivery encounter."""
+    road = simulation.road
+    start_m = simulation.vehicle("A").truck.s_m
+    worksite_m = simulation.vehicle("B").truck.s_m
+    print(f"Tianmen delivery: A starts at {start_m:.1f} m; worksite at {worksite_m:.1f} m", flush=True)
+    print(f"Passing bay: {road.bay_start_m:.1f}–{road.bay_end_m:.1f} m", flush=True)
+    hold = MountainDriveInput(0.0, 1.0, 0.0)
+    phase = simulation.passing_phase
+    print(f"Passing: {phase}", flush=True)
+    time_limit_s = 180.0 + (worksite_m - start_m) / 1.6
+    for _ in range(round(time_limit_s / MAX_STEP_S)):
+        left = hold if simulation.ai_truck == "A" else simulation.delivery_controls("A")
+        right = hold if simulation.ai_truck == "B" else simulation.delivery_controls("B")
+        simulation.step(left, right, MAX_STEP_S)
+        if simulation.passing_phase != phase:
+            phase = simulation.passing_phase
+            print(f"Passing: {phase} at {simulation.elapsed_s:.1f} s", flush=True)
+        if simulation.transport_complete or phase is BayPassingPhase.ABORTED:
+            break
+
+    for truck_id in ("A", "B"):
+        vehicle = simulation.vehicle(truck_id)
+        print(f"Truck {truck_id}: station {vehicle.truck.s_m:.1f} m, "
+              f"parked={vehicle.parking_brake}, cargo_serviced={vehicle.cargo_serviced}, "
+              f"health={vehicle.health:.1f}, collision={vehicle.collision}", flush=True)
+    complete = simulation.transport_complete
+    print(f"Delivery: {'passed' if complete else 'failed'}; elapsed: {simulation.elapsed_s:.1f} s", flush=True)
+    return 0 if complete else 1
+
+
+def _run_delivery(args: argparse.Namespace) -> int:
+    from rover.core.tianmen_delivery import build_delivery
+
+    if args.check:
+        ai_truck = {"ab": None, "a": "B", "b": "A"}[args.role or "a"]
+        _, simulation = build_delivery(args.route or "short", args.difficulty or "normal", ai_truck)
+        return _show_delivery_check(simulation)
+
+    from PySide6.QtWidgets import QApplication
+
+    from rover.desktop.mountain_delivery_launch import choose_delivery
+    from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
+
+    app = QApplication(sys.argv[:1])
+    choice = choose_delivery()
+    if choice is None:
+        return 0
+    scene, simulation = build_delivery(choice.route, choice.difficulty, choice.ai_truck)
+    if choice.ai_truck is None:
+        window = show_two_truck_windows(simulation, tianmen=scene, focus_truck=choice.host_truck)
+    else:
+        window = MountainWindow(simulation, tianmen=scene)
+        window.show()
+    return app.exec()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local mountain-road driving prototype.")
     parser.add_argument("--check", action="store_true", help="run a deterministic drive without opening Qt")
     parser.add_argument("--tianmen", action="store_true", help="open the full Tianmen upper-road terrain and stream")
+    tianmen_vehicle = parser.add_mutually_exclusive_group()
+    tianmen_vehicle.add_argument("--coach", action="store_true", help="use the Tianmen scenic coach and direct steering")
+    tianmen_vehicle.add_argument(
+        "--scaled-truck", action="store_true", help="fit the Tianmen coach route to the large truck",
+    )
     parser.add_argument("--tianmen-from", type=float, metavar="METRES", help="choose the starting station on the Tianmen road")
     parser.add_argument("--solo", action="store_true", help="remove the scripted oncoming small truck")
     parser.add_argument("--empty", action="store_true", help="drive the large truck without aggregate")
@@ -372,7 +434,18 @@ def main() -> int:
     parser.add_argument(
         "--round-trip", action="store_true", help="add a station handoff and return leg to --transport-demo",
     )
+    parser.add_argument("--delivery", action="store_true", help="choose a Tianmen two-truck delivery mission")
+    parser.add_argument("--route", choices=("short", "medium", "long"), help="delivery route for --check")
+    parser.add_argument("--role", choices=("ab", "a", "b"), help="delivery seats for --check (default: a)")
+    parser.add_argument("--difficulty", choices=("easy", "normal", "hard"), help="delivery difficulty for --check")
     args = parser.parse_args()
+    if any((args.route, args.role, args.difficulty)) and not (args.delivery and args.check):
+        parser.error("--route, --role and --difficulty apply to --delivery --check")
+    if args.delivery:
+        if any((args.tianmen, args.coach, args.scaled_truck, args.tianmen_from is not None, args.solo, args.empty,
+                args.narrow, args.dual, args.ai, args.bay_practice, args.two_windows, args.transport_demo, args.round_trip)):
+            parser.error("--delivery starts its own route and role selection")
+        return _run_delivery(args)
     if args.round_trip and not args.transport_demo:
         parser.error("--round-trip requires --transport-demo")
     if args.transport_demo and (args.bay_practice or args.two_windows):
@@ -390,19 +463,21 @@ def main() -> int:
         parser.error("--solo and --empty apply only to the single-truck mode")
     if args.tianmen and (dual or args.narrow):
         parser.error("--tianmen is a single-truck scene with its own road width")
+    if args.coach and not args.tianmen:
+        parser.error("--coach requires --tianmen")
+    if args.scaled_truck and not args.tianmen:
+        parser.error("--scaled-truck requires --tianmen")
     if args.tianmen_from is not None and not args.tianmen:
         parser.error("--tianmen-from requires --tianmen")
 
     tianmen = None
     if args.tianmen:
-        from rover.core.tianmen_scene import tianmen_scene
+        from rover.core.tianmen_scene import TIANMEN_TRUCK_ALIGNMENT_SCALE, tianmen_scene
 
-        tianmen = tianmen_scene()
+        tianmen = tianmen_scene(coach=args.coach, scaled_truck=args.scaled_truck)
         road = tianmen.road
         try:
-            simulation = MountainSimulation(
-                road, small_truck=False, loaded=not args.empty, start_station_m=args.tianmen_from,
-            )
+            simulation = tianmen.driving_simulation(loaded=not args.empty, start_station_m=args.tianmen_from)
         except ValueError as error:
             parser.error(str(error))
         if args.check:
@@ -411,7 +486,12 @@ def main() -> int:
             elevations = road.at(road.length_m).z_m - road.at(0.0).z_m
             print(f"Road: {road.length_m:.1f} m; net climb: {elevations:.1f} m")
             print(f"Water crossings: {len(tianmen.stream_crossings_m)}")
-            passed = 4200 < road.length_m < 4500 and len(tianmen.stream_crossings_m) == 3 and moving
+            if args.coach or args.scaled_truck:
+                vehicle = simulation.truck.dimensions
+                label = "Coach" if args.coach else "Scaled truck"
+                print(f"{label}: {vehicle.length_m:.3f} x {vehicle.width_m:.2f} m; roadway: {road.at(0).width_m:.2f} m")
+            alignment_scale = TIANMEN_TRUCK_ALIGNMENT_SCALE if args.scaled_truck else 1.0
+            passed = 4200 < road.length_m / alignment_scale < 4500 and len(tianmen.stream_crossings_m) == 3 and moving
             print(f"Tianmen scene: {'passed' if passed else 'failed'} (geometry and initial motion)")
             return 0 if passed else 1
     else:

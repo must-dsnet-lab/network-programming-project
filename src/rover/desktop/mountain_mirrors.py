@@ -31,14 +31,19 @@ def _world(truck: TruckState, forward: float, lateral: float, height: float) -> 
     )
 
 
-def driver_view(truck: TruckState) -> tuple[Point3, Point3]:
+def driver_view(truck: TruckState, *, coach: bool = False) -> tuple[Point3, Point3]:
     """Place the driver's eye in the front left of the pitched cab model."""
-    forward = truck.dimensions.length_m * 0.36
+    forward = truck.dimensions.length_m / 2 - 0.60 if coach else truck.dimensions.length_m * 0.36
     lateral = truck.dimensions.width_m * 0.20
-    eye_height = 2.72
+    eye_height = 1.92 if coach else 2.72
     eye = _world(truck, forward, lateral, eye_height)
-    target = _world(truck, forward + 16.0, lateral, eye_height - 1.7)
+    target = _world(truck, forward + 16.0, lateral, eye_height - (1.35 if coach else 1.7))
     return eye, target
+
+
+def windshield_center(truck: TruckState, *, coach: bool = False) -> Point3:
+    """Reference point on the vehicle's centerline at the base of the windshield."""
+    return _world(truck, truck.dimensions.length_m / 2, 0.0, 1.50 if coach else 2.05)
 
 
 def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float]:
@@ -49,7 +54,9 @@ def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float
         divisions = ceil(hypot(dx, dy))
         for index in range(divisions):
             fraction = index / divisions
-            contact = road.project(start[0] + dx * fraction, start[1] + dy * fraction)
+            contact = road.project(
+                start[0] + dx * fraction, start[1] + dy * fraction, near_station_m=truck.s_m,
+            )
             right_edge, left_edge = road.bounds(contact.point.s_m)
             road_left_m = min(road_left_m, left_edge - contact.lateral_m)
             road_right_m = min(road_right_m, contact.lateral_m - right_edge)
@@ -59,12 +66,14 @@ def side_clearances(road: MountainRoad, truck: TruckState) -> tuple[float, float
     return (left_m, right_m) if same_heading else (right_m, left_m)
 
 
-def _mirror_views(truck: TruckState, side: int) -> tuple[tuple[Point3, Point3], tuple[Point3, Point3]]:
-    forward = truck.dimensions.length_m * 0.39
-    lateral = side * (truck.dimensions.width_m / 2 + 0.46)
-    main_eye = _world(truck, forward, lateral, 2.65)
+def _mirror_views(
+    truck: TruckState, side: int, *, coach: bool = False,
+) -> tuple[tuple[Point3, Point3], tuple[Point3, Point3]]:
+    forward = truck.dimensions.length_m / 2 - 0.35 if coach else truck.dimensions.length_m * 0.39
+    lateral = side * (truck.dimensions.width_m / 2 + (0.30 if coach else 0.46))
+    main_eye = _world(truck, forward, lateral, 2.08 if coach else 2.65)
     main_target = _world(truck, forward - 24.0, lateral + side * 6.2, 0.65)
-    wide_eye = _world(truck, forward, lateral, 2.40)
+    wide_eye = _world(truck, forward, lateral, 1.85 if coach else 2.40)
     wide_target = _world(truck, forward - 5.5, lateral + side * 2.8, -1.4)
     return (main_eye, main_target), (wide_eye, wide_target)
 
@@ -109,7 +118,7 @@ def _draw_glass(
 
 def draw_mirrors(
     painter: QPainter, width: int, height: int, road: MountainRoad, truck: TruckState,
-    scene_faces: Sequence[_Face], camera_factory: MirrorCamera,
+    scene_faces: Sequence[_Face], camera_factory: MirrorCamera, *, coach: bool = False,
 ) -> None:
     """Draw the main and convex-style views with a clearance readout on each side."""
     mirror_w = min(132, max(108, round(width * 0.135)))
@@ -130,7 +139,7 @@ def draw_mirrors(
         painter.setPen(QColor("#657c79"))
         painter.setBrush(QColor("#122123"))
         painter.drawRoundedRect(frame, 7, 7)
-        main_view, wide_view = _mirror_views(truck, side)
+        main_view, wide_view = _mirror_views(truck, side, coach=coach)
         _draw_glass(painter, main_glass, main_view, 46.0, rear_faces, camera_factory)
         _draw_glass(painter, wide_glass, wide_view, 90.0, nearby_faces, camera_factory)
 
