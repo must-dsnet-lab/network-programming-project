@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
 from math import isfinite
@@ -35,6 +35,7 @@ PRODUCT_SESSION_LIMIT = 6
 
 type _Reply = tuple[str, dict[str, object]]
 type _Operation = Callable[[ControlGuardState, float, float], tuple[ControlGuardState, _Reply]]
+type SessionMessageHandler = Callable[[ControlGuardState, ControlSession, dict[str, object]], _Reply]
 
 def _error(reason: str) -> _Reply:
     return "management_error", {"reason": reason}
@@ -44,10 +45,12 @@ class ExpertManagementRuntime:
     def __init__(
         self, trusted: dict[str, bytes], operation_timeout_s: float, *,
         accounts: AccountStore | None = None,
+        session_handlers: Mapping[str, SessionMessageHandler] | None = None,
     ):
         self.address: tuple[str, int]
         self._trusted = trusted
         self._accounts = accounts
+        self._session_handlers = dict(session_handlers or {})
         self._operation_timeout_s = operation_timeout_s
         capacity = PRODUCT_SESSION_LIMIT + 2 if accounts is not None else 2
         self._pending: Queue[tuple[_Operation, Future[_Reply], float]] = Queue(maxsize=capacity)
@@ -150,6 +153,11 @@ class ExpertManagementRuntime:
         return self._control.authority
 
     @property
+    def has_open_session(self) -> bool:
+        """Read on the simulation thread after processing disconnects."""
+        return bool(self._sessions)
+
+    @property
     def last_lease_expiry(self) -> AuthorityLeaseExpiry | None:
         return self._control.last_lease_expiry
 
@@ -231,7 +239,9 @@ class ExpertManagementRuntime:
                     self._session_activity[connection_id] = now_s
                     self._session_events[connection_id] = deque(["登录"], maxlen=20)
             return guard, ("session_opened", {"session_id": session.session_id})
-        if message_type not in ("query_authority", "prepare_telemetry") and message_type not in EXPERT_CONTROL_ACTIONS:
+        handler = self._session_handlers.get(message_type)
+        if (handler is None and message_type not in ("query_authority", "prepare_telemetry")
+                and message_type not in EXPERT_CONTROL_ACTIONS):
             return guard, _error("unsupported_message_type")
         session_id = message.get("session_id")
         if not isinstance(session_id, str) or not session_id:
@@ -240,6 +250,8 @@ class ExpertManagementRuntime:
             return guard, _error("invalid_session")
         if self.dynamic_telemetry:
             self._session_activity[connection_id] = now_s
+        if handler is not None:
+            return guard, handler(guard, session, message)
 
         if message_type == "query_authority":
             return guard, ("query_authority_result", self._status(guard, session, now_s, queue_wait_ms))
@@ -442,10 +454,13 @@ def expert_management_listener(
     *,
     operation_timeout_s: float = 1.0,
     accounts: AccountStore | None = None,
+    session_handlers: Mapping[str, SessionMessageHandler] | None = None,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
         raise ValueError("operation_timeout_s must be positive and finite")
-    runtime = ExpertManagementRuntime(trusted_credentials, operation_timeout_s, accounts=accounts)
+    runtime = ExpertManagementRuntime(
+        trusted_credentials, operation_timeout_s, accounts=accounts, session_handlers=session_handlers,
+    )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
     with parallel_tls_server(cert_dir, address, runtime.serve, **options) as bound_address:
         runtime.address = bound_address

@@ -200,6 +200,22 @@ class ExpertManagementClient:
                 self._invalid_reply("lifetime_s must be a finite, positive number")
         return reply
 
+    def request_delivery_snapshot(self, session_id: str) -> dict[str, object]:
+        reply = self._exchange("mountain_snapshot", "mountain_snapshot_result", session_id=session_id)
+        if not isinstance(reply.get("state"), dict) or not isinstance(reply.get("controls"), dict):
+            self._invalid_reply("invalid mountain delivery snapshot")
+        return reply
+
+    def request_delivery_action(self, session_id: str, action: str) -> dict[str, object]:
+        if action not in ("park", "cargo"):
+            raise ValueError("unknown delivery action")
+        reply = self._exchange("mountain_action", "mountain_action_result", session_id=session_id, action=action)
+        accepted = reply.get("accepted")
+        text = reply.get("outcome" if accepted else "reason")
+        if type(accepted) is not bool or not _nonblank_text(text):
+            self._invalid_reply("invalid mountain delivery action result")
+        return reply
+
     def transfer_authority(
         self, session_id: str, generation: dict[str, object], target_session_id: str
     ) -> dict[str, object]:

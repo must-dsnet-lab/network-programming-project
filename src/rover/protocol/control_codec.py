@@ -4,6 +4,7 @@ from math import isfinite
 
 from rover.core.control_target import ControlTarget
 from rover.core.driving import ControlIntent, DriveInput
+from rover.core.mountain_simulation import MountainDriveInput, MountainGear
 from rover.protocol.control_auth import (
     compute_control_mac,
     verify_control_mac,
@@ -11,6 +12,7 @@ from rover.protocol.control_auth import (
 
 MAX_CONTROL_MESSAGE_BYTES = 1200
 _DRIVE_FIELDS = {"throttle", "brake", "steering"}
+_MOUNTAIN_FIELDS = {"reverse", "gear", "forward_speed_limit_mps"}
 _TARGET_FIELDS = ("speed_mps", "heading_rad")
 
 
@@ -288,19 +290,31 @@ def _verify_windowed_control_fields(data: bytes, key: bytes, expected_version: i
 
 
 def _command_from_windowed_fields(
-    message: dict, generation: AuthorityGeneration | None = None
+    message: dict, generation: AuthorityGeneration | None = None, *, allow_mountain: bool = False,
 ) -> ControlCommand:
     window_id = message.pop("window_id")
+    driving = message.get("drive_input")
+    mountain = None
+    if allow_mountain and isinstance(driving, dict) and driving.keys() == _DRIVE_FIELDS | _MOUNTAIN_FIELDS:
+        mountain = {name: driving.pop(name) for name in _MOUNTAIN_FIELDS}
 
     # 内部适配已认证的字典，复用原来的控制字段校验。
     message["version"] = 1
     message["type"] = "control_command"
     base = decode_command(_encode_control_fields(message))
+    target = base.target
+    if mountain is not None:
+        assert isinstance(target, DriveInput)
+        target = MountainDriveInput(
+            target.throttle, target.brake, target.steering,
+            reverse=mountain["reverse"], gear=MountainGear(mountain["gear"]),
+            forward_speed_limit_mps=mountain["forward_speed_limit_mps"],
+        )
 
     return ControlCommand(
         session_id=base.session_id,
         seq=base.seq,
-        target=base.target,
+        target=target,
         window_id=window_id,
         generation=generation,
     )
@@ -324,11 +338,16 @@ def encode_expert_command(command: ControlCommand, key: bytes) -> bytes:
     _validate_generation_fields(generation.epoch, generation.number)
 
     message = _windowed_control_fields(command, 3)
+    if isinstance(command.target, MountainDriveInput):
+        target = command.target
+        message["drive_input"].update(
+            reverse=target.reverse, gear=target.gear.value, forward_speed_limit_mps=target.forward_speed_limit_mps,
+        )
     message["generation"] = {"epoch": generation.epoch, "number": generation.number}
     return _encode_signed_control_fields(message, key)
 
 
-def decode_expert_command(data: bytes, key: bytes) -> ControlCommand:
+def decode_expert_command(data: bytes, key: bytes, *, allow_mountain: bool = False) -> ControlCommand:
     message = _verify_windowed_control_fields(data, key, 3)
     generation = message.pop("generation", None)
     if not isinstance(generation, dict):
@@ -336,4 +355,6 @@ def decode_expert_command(data: bytes, key: bytes) -> ControlCommand:
 
     epoch, number = generation.get("epoch"), generation.get("number")
     _validate_generation_fields(epoch, number)
-    return _command_from_windowed_fields(message, AuthorityGeneration(epoch, number))
+    return _command_from_windowed_fields(
+        message, AuthorityGeneration(epoch, number), allow_mountain=allow_mountain,
+    )

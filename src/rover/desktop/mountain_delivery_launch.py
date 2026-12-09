@@ -109,6 +109,8 @@ class DeliveryLaunchDialog(QDialog):
         self.continue_button = QPushButton(objectName="primary")
         self.continue_button.setDefault(True)
         self.continue_button.clicked.connect(self._continue)
+        self.lan_button = QPushButton("局域网运输")
+        setup_actions.addWidget(self.lan_button)
         setup_actions.addWidget(self.room_list_button)
         setup_actions.addStretch()
         setup_actions.addWidget(cancel_button)

@@ -19,6 +19,8 @@ class DeliverySession(QObject):
         self._render_backend = render_backend
         self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         self.launcher.accepted.connect(self._start_drive)
+        self.launcher.lan_button.clicked.connect(self._open_lan)
+        self._lan = None
         self.launcher.rejected.connect(app.quit)
         self.drive = None
         self.result_dialog = None
@@ -26,6 +28,14 @@ class DeliverySession(QObject):
         self._result_timer.setInterval(100)
         self._result_timer.timeout.connect(self.show_result_if_ready)
         app.lastWindowClosed.connect(self._quit_if_drive_closed)
+
+    def _open_lan(self) -> None:
+        if self._lan is None:
+            from rover.desktop.mountain_lan_session import DeliveryLanSession
+
+            self._lan = DeliveryLanSession(self.launcher, self._render_backend)
+            self._lan.finished.connect(self.launcher.show)
+        self._lan.open()
 
     def _start_drive(self) -> None:
         choice = self.launcher.choice
@@ -99,6 +109,8 @@ class DeliverySession(QObject):
 
     def dispose(self) -> None:
         self._app.lastWindowClosed.disconnect(self._quit_if_drive_closed)
+        if self._lan is not None:
+            self._lan.close(wait=True, notify=False)
         if self.result_dialog is not None:
             self.result_dialog.finished.disconnect(self._finish_result)
             self.result_dialog.close()
