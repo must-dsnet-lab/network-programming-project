@@ -82,8 +82,11 @@ class TestMountainImpacts(unittest.TestCase):
         before, proposal = self.edge_attempt(9)
         _, states = self.resolve(before, proposal)
         held = (replace(states[0], rebound_x_mps=0.0, rebound_y_mps=0.0), states[1])
+        before, proposal = self.edge_attempt(5)
         _, repeated = self.resolve(before, proposal, held)
         self.assertEqual(repeated[0].health, states[0].health)
+        self.assertEqual(repeated[0].collision_count, states[0].collision_count)
+        self.assertEqual(repeated[0].last_collision_speed_mps, states[0].last_collision_speed_mps)
 
     def test_another_contact_after_separation_applies_damage_again(self):
         before, proposal = self.edge_attempt(9)

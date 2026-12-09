@@ -54,6 +54,8 @@ class DeliverySession(QObject):
         if result is None:
             return
         windows = self._windows()
+        if any(window.isVisible() and window.collision_feedback_active for window in windows):
+            return
         parent = next((window for window in windows if window.isActiveWindow()), None)
         if parent is None:
             parent = next((window for window in windows if window.isVisible()), None)

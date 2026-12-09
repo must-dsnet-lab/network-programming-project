@@ -7,8 +7,10 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDialog
 
-from rover.core.tianmen_delivery import build_delivery
-from rover.core.mountain_traffic import BayPassingPhase, DestinationStatus
+from rover.core.mountain_road import MountainRoad, RoadPoint
+from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point, _footprint
+from rover.core.mountain_traffic import BayPassingPhase, DestinationStatus, MountainTrafficSimulation
+from rover.core.tianmen_delivery import DeliveryRoute, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryChoice, DeliveryLaunchDialog
 from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
 from tests.qt_fixture import dispose_widget
@@ -123,6 +125,50 @@ class TestMountainDeliveryView(unittest.TestCase):
         group.advance_frame()
         self.assertAlmostEqual(sim.elapsed_s, 0.016)
         self.assertTrue(all(window._world_faces for window in group.windows))
+
+    @staticmethod
+    def _guardrail_approach(speed_mps):
+        road = MountainRoad((RoadPoint(0, 0, 0, 0, 0, 10), RoadPoint(160, 160, 0, 0, 0, 10)), 60, 100)
+        route = DeliveryRoute("test", "测试", "测试站", 20.0, 80.0, 140.0)
+        sim = MountainTrafficSimulation(road, transport_demo=True, delivery=route)
+        truck = replace(_at_road_point(road.at(28), 0.0, LARGE_TRUCK), heading_rad=-0.6, speed_mps=speed_mps)
+        lateral = -5.0 - min(y for _, y in _footprint(truck)) + 0.002
+        sim._vehicles["A"] = replace(sim.vehicle("A"), truck=replace(truck, y_m=lateral, lateral_m=lateral),
+                                     parking_brake=False)
+        return sim
+
+    def test_own_cab_camera_jolt_scales_with_collision_and_decays(self):
+        displacements = []
+        for speed_mps in (1.0, 9.0):
+            sim = self._guardrail_approach(speed_mps)
+            window = MountainWindow(sim, animate=False)
+            self.addCleanup(dispose_widget, window)
+            QTest.keyClick(window, Qt.Key.Key_F)
+            center_y = window._camera().center_y
+            with patch("rover.desktop.mountain_view.monotonic_ns", return_value=1_000_000_000) as now:
+                window.advance_frame()
+                self.assertEqual(sim.vehicle("A").impact.collision_count, 1)
+                displacements.append(abs(window._camera().center_y - center_y))
+                now.return_value += 350_000_000
+                window.advance_frame()
+                self.assertAlmostEqual(window._camera().center_y, center_y)
+        self.assertGreater(displacements[0], 0.0)
+        self.assertGreater(displacements[1], 3 * displacements[0])
+        self.assertGreater(displacements[1], 10.0)
+
+    def test_shared_clock_only_jolts_the_local_truck_window_and_retry_clears_it(self):
+        sim = self._guardrail_approach(9.0)
+        group = show_two_truck_windows(sim, animate=False)
+        self.addCleanup(group.close)
+        window_a, window_b = group.windows
+        for window in group.windows:
+            QTest.keyClick(window, Qt.Key.Key_F)
+        centers = [window._camera().center_y for window in group.windows]
+        group.advance_frame()
+        self.assertNotEqual(window_a._camera().center_y, centers[0])
+        self.assertEqual(window_b._camera().center_y, centers[1])
+        group.reset()
+        self.assertEqual(window_a._camera().center_y, centers[0])
 
     def test_station_action_and_completed_cargo_take_priority_over_bay_guidance(self):
         _, sim = build_delivery("short", ai_truck="A")

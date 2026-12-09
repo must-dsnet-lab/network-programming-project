@@ -1,12 +1,13 @@
 import unittest
 from dataclasses import replace
-from importlib.util import find_spec
+from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.mountain_simulation import _at_road_point
+from rover.desktop.mountain_delivery_session import DeliverySession
 
 
 class TestDeliverySession(unittest.TestCase):
@@ -15,10 +16,6 @@ class TestDeliverySession(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_one_shared_result_retries_and_returns_to_the_existing_lobby(self):
-        self.assertIsNotNone(find_spec("rover.desktop.mountain_delivery_session"),
-                             "Delivery needs a session owner to handle the shared result and lobby")
-        from rover.desktop.mountain_delivery_session import DeliverySession
-
         session = DeliverySession(self.app, animate=False)
         self.addCleanup(session.dispose)
         lobby = session.launcher
@@ -62,3 +59,29 @@ class TestDeliverySession(unittest.TestCase):
         self.assertIsNone(session.drive)
         self.assertTrue(lobby.isVisible())
         self.assertIsNotNone(lobby.join_room(room_id))
+
+    def test_visible_fatal_impact_finishes_before_result_opens(self):
+        session = DeliverySession(self.app, animate=False)
+        self.addCleanup(session.dispose)
+        session.launcher.show()
+        session.launcher.continue_button.click()
+        window = session.drive
+        sim = window.simulation
+        vehicle = sim.vehicle("A")
+        impact = replace(vehicle.impact, health=0.0, collision_count=1, last_collision_speed_mps=7.0)
+        sim._vehicles["A"] = replace(vehicle, collision="guardrail", impact=impact)
+        sim._settle_delivery()
+        settled = sim.delivery_result
+
+        with patch("rover.desktop.mountain_view.monotonic_ns", return_value=1_000_000_000) as now:
+            window.advance_frame()
+            self.assertTrue(window.collision_feedback_active)
+            session.show_result_if_ready()
+            self.assertIsNone(session.result_dialog)
+            now.return_value += 350_000_000
+            window.advance_frame()
+            self.assertFalse(window.collision_feedback_active)
+            session.show_result_if_ready()
+        self.assertIsNotNone(session.result_dialog)
+        self.assertIs(sim.delivery_result, settled)
+        self.assertEqual(sim.elapsed_s, settled.elapsed_s)

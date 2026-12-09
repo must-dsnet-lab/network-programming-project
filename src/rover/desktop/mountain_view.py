@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QCloseEvent, QFocusEvent, QFont, QImage, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter,
-    QPolygonF, QWheelEvent,
+    QPolygonF, QTransform, QWheelEvent,
 )
 from PySide6.QtWidgets import QWidget
 
+from rover.core.mountain_impacts import ImpactState
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import (
     PLAYER_LATERAL_M, REVERSE_SPEED_MPS, MountainDriveInput, MountainGear, MountainSimulation, TruckState,
@@ -24,6 +25,7 @@ from rover.core.mountain_traffic import (
 from rover.desktop.mountain_cab import STEERING_WHEEL_LOCK_DEG, draw_cab, wheel_bounds
 from rover.desktop.mountain_coach import coach_faces
 from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, windshield_center
+from rover.desktop.mountain_stations import delivery_station_faces
 
 if TYPE_CHECKING:
     from rover.core.tianmen_scene import TianmenScene, TianmenTerrain
@@ -99,6 +101,7 @@ _TIANMEN_CHUNK_M = 48.0
 _TIANMEN_NEARBY_M = 175.0
 _TIANMEN_CAB_M = 105.0
 _TIANMEN_MIRROR_M = 62.0
+_COLLISION_JOLT_NS = 260_000_000
 
 
 class _FrameTimer(QTimer):
@@ -168,6 +171,7 @@ class _Face:
     vertices: tuple[Point3, ...]
     color: QColor
     depth_bias: float = 0.0  # Keeps painted lines above the surface they share.
+    image: QImage | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +254,7 @@ class _Camera:
         left, right, bottom, top = self.screen_slopes(pad_x, pad_y)
         for face in faces:
             vertices = []
+            image = face.image
             for point in face.vertices:
                 if point not in transformed:
                     transformed[point] = self.to_camera_space(point)
@@ -258,6 +263,7 @@ class _Camera:
                 vertices = self.clip_near(vertices)
                 if len(vertices) < 3:
                     continue
+                image = None
             if clip_screen and (
                 all(x < z * left for x, _, z in vertices)
                 or all(x > z * right for x, _, z in vertices)
@@ -266,15 +272,33 @@ class _Camera:
             ):
                 continue
             depth = sum(vertex[2] for vertex in vertices) / len(vertices) + face.depth_bias
-            visible.append((depth, vertices, face.color))
+            visible.append((depth, vertices, face.color, image))
 
         painter.setPen(Qt.PenStyle.NoPen)
-        for _, vertices, color in sorted(visible, key=lambda item: item[0], reverse=True):
-            painter.setBrush(color)
-            painter.drawPolygon(QPolygonF([
+        for _, vertices, color, image in sorted(visible, key=lambda item: item[0], reverse=True):
+            polygon = QPolygonF([
                 QPointF(self.center_x + x * self.focal_length / z, self.center_y - y * self.focal_length / z)
                 for x, y, z in vertices
-            ]))
+            ])
+            if image is not None:
+                self._draw_face_image(painter, image, polygon)
+            else:
+                painter.setBrush(color)
+                painter.drawPolygon(polygon)
+
+    def _draw_face_image(self, painter: QPainter, image: QImage, polygon: QPolygonF) -> None:
+        # The same lettering is visible from the reverse side of the board.
+        top, side = polygon[1] - polygon[0], polygon[3] - polygon[0]
+        if top.x() * side.y() - top.y() * side.x() < 0:
+            polygon = QPolygonF([polygon[index] for index in (1, 0, 3, 2)])
+        width, height = image.width(), image.height()
+        source = QPolygonF([QPointF(0, 0), QPointF(width, 0), QPointF(width, height), QPointF(0, height)])
+        transform = QTransform.quadToQuad(source, polygon)
+        if transform is not None:
+            painter.save()
+            painter.setWorldTransform(transform, combine=True)
+            painter.drawImage(QPointF(0, 0), image)
+            painter.restore()
 
 
 def _rock_profile(point: RoadPoint, edge_m: float) -> tuple[tuple[float, float], ...]:
@@ -843,6 +867,8 @@ class MountainWindow(QWidget):
         self._overview_settle_timer.timeout.connect(self.update)
         self._controls = _DriverControls(throttle_limit_pct=40 if self._coach else 0)
         self._transport_feedback: TransportAction | None = None
+        self._last_visible_impact: ImpactState | None = None
+        self._collision_jolt_start_ns: int | None = None
         self._shift_held = QElapsedTimer()
         self._shift_hold_triggered = False
         self._shift_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
@@ -877,6 +903,8 @@ class MountainWindow(QWidget):
                 *water_faces,
                 *(face for _, section in self._sections for face in section),
             ]
+            if self._delivery is not None:
+                self._world_faces.extend(delivery_station_faces(simulation.road, self._delivery, _Face))
             self._world_chunks = _world_chunks(self._world_faces)
             # Each section begins with its full-width pavement. During drag use
             # that exact shape as a map layer over the coarse terrain, whose
@@ -931,13 +959,34 @@ class MountainWindow(QWidget):
         sim = self.simulation
         dt_s = _FRAME_MS / 1000
         if isinstance(sim, MountainTrafficSimulation):
-            if sim.delivery is not None and sim.delivery_result is not None:
-                return
-            sim.step(self._driver_input("A", sim.vehicle("A").truck),
-                     self._driver_input("B", sim.vehicle("B").truck), dt_s)
+            settled = sim.delivery_result is not None
+            if not settled:
+                sim.step(self._driver_input("A", sim.vehicle("A").truck),
+                         self._driver_input("B", sim.vehicle("B").truck), dt_s)
+            self._refresh_drive_frame(settled=settled)
         else:
             sim.step(self._driver_input("A", sim.truck), dt_s)
-        self.update()
+            self.update()
+
+    def _refresh_drive_frame(self, *, settled: bool) -> None:
+        if self._delivery is not None:
+            impact = self.simulation.vehicle(self._local_truck).impact
+            seen = self._last_visible_impact
+            if impact is not None and impact.collision_count > (seen.collision_count if seen else 0):
+                self._last_visible_impact = impact
+                self._collision_jolt_start_ns = monotonic_ns()
+        if self._collision_jolt_start_ns is not None:
+            if monotonic_ns() - self._collision_jolt_start_ns >= _COLLISION_JOLT_NS:
+                self._collision_jolt_start_ns = None
+            self.update()
+        elif not settled:
+            self.update()
+
+    @property
+    def collision_feedback_active(self) -> bool:
+        start_ns = self._collision_jolt_start_ns
+        return (start_ns is not None and not self._overhead and self._followed == self._local_truck
+                and monotonic_ns() - start_ns < _COLLISION_JOLT_NS)
 
     def _driver_input(self, truck_id: TruckId, truck: TruckState) -> MountainDriveInput:
         if truck_id != self._local_truck:
@@ -1207,6 +1256,8 @@ class MountainWindow(QWidget):
         self._clear_active_input()
         self._controls = _DriverControls(throttle_limit_pct=40 if self._coach else 0)
         self._transport_feedback = None
+        self._last_visible_impact = None
+        self._collision_jolt_start_ns = None
         if self._shared_clock:
             self._update_driver_title()
         self.update()
@@ -1342,6 +1393,24 @@ class MountainWindow(QWidget):
         camera.center_x = wheel_bounds(self.width(), self.height()).center().x()
         return camera
 
+    def _apply_collision_jolt(self, camera: _Camera, scale: float) -> _Camera:
+        impact, start_ns = self._last_visible_impact, self._collision_jolt_start_ns
+        if impact is None or start_ns is None or self._followed != self._local_truck:
+            return camera
+        progress = (monotonic_ns() - start_ns) / _COLLISION_JOLT_NS
+        if progress >= 1.0:
+            return camera
+        strength = min(1.0, impact.last_collision_speed_mps / 6.0)
+        pulse = scale * strength * (1.0 - progress)**2 * cos(tau * 1.25 * progress)
+        side = sum(axis * normal for axis, normal in zip(camera.right, impact.last_collision_normal))
+        camera.center_x += camera.width * 0.018 * side * pulse
+        camera.center_y += camera.height * 0.032 * pulse
+        roll = radians(1.4) * side * pulse
+        right, up = camera.right, camera.up
+        camera.right = tuple(x * cos(roll) + y * sin(roll) for x, y in zip(right, up))
+        camera.up = tuple(y * cos(roll) - x * sin(roll) for x, y in zip(right, up))
+        return camera
+
     def _tianmen_overview_camera(self, span: float) -> _Camera:
         x, y, z = self._scene_center
         distance = _OVERVIEW_DISTANCE_FACTOR * span
@@ -1385,7 +1454,7 @@ class MountainWindow(QWidget):
         road = sim.road
         truck = self._viewed_truck()
         if self._in_cab():
-            return self._cab_camera(truck)
+            return self._apply_collision_jolt(self._cab_camera(truck), 1.0)
         direction = 1
         if isinstance(sim, MountainTrafficSimulation):
             downhill = (self._followed == "B") != sim.vehicle(self._followed).turned_for_return
@@ -1407,7 +1476,7 @@ class MountainWindow(QWidget):
         # Keep the approaching road in view from behind, and center the truck during inspection.
         look_ahead = max(0.0, cos(self._orbit_yaw)) ** 2 * min(1.0, reach / (_CHASE_DISTANCE_M * cos(_CHASE_PITCH)))
         target = tuple(center + (ahead - center) * look_ahead for center, ahead in zip(pivot, forward))
-        return _Camera(eye, target, self.width(), self.height())
+        return self._apply_collision_jolt(_Camera(eye, target, self.width(), self.height()), 0.45)
 
     def _clear_overview_rasters(self) -> None:
         self._overview_image = self._overview_wide_image = None
@@ -2019,14 +2088,14 @@ class _TwoTruckWindows(QObject):
         if not (a.isVisible() or b.isVisible()):
             self._timer.stop()
             return
-        if self.simulation.delivery is not None and self.simulation.delivery_result is not None:
-            return
-        stopped = MountainDriveInput(0, 1, 0)
-        a_controls = a._driver_input("A", self.simulation.vehicle("A").truck) if a.isVisible() else stopped
-        b_controls = b._driver_input("B", self.simulation.vehicle("B").truck) if b.isVisible() else stopped
-        self.simulation.step(a_controls, b_controls, _FRAME_MS / 1000)
+        settled = self.simulation.delivery_result is not None
+        if not settled:
+            stopped = MountainDriveInput(0, 1, 0)
+            a_controls = a._driver_input("A", self.simulation.vehicle("A").truck) if a.isVisible() else stopped
+            b_controls = b._driver_input("B", self.simulation.vehicle("B").truck) if b.isVisible() else stopped
+            self.simulation.step(a_controls, b_controls, _FRAME_MS / 1000)
         for window in self.windows:
-            window.update()
+            window._refresh_drive_frame(settled=settled)
 
     def reset(self) -> None:
         self.simulation.reset()

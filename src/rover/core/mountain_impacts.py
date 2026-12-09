@@ -34,6 +34,8 @@ class ImpactState:
     _active_edge: str | None = None
     _active_vehicle: bool = False
     collision_count: int = 0
+    last_collision_speed_mps: float = 0.0
+    last_collision_normal: Point = (0.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -127,14 +129,17 @@ def _with_velocity(truck: TruckState, state: ImpactState, velocity: Point) -> tu
 
 
 def _impact(
-    state: ImpactState, kind: str, closing_speed: float, mass_kg: float, difficulty: Difficulty, *, repeated: bool,
+    state: ImpactState, kind: str, closing_speed: float, normal: Point, mass_kg: float,
+    difficulty: Difficulty, *, repeated: bool,
 ) -> ImpactState:
     # Normal kinetic energy drives the scale. A sideways scrape does less
     # damage than a square hit at the same vehicle speed.
     damage = 0.56 * closing_speed**2 * sqrt(mass_kg / LARGE_EMPTY_MASS_KG) * _DAMAGE_MULTIPLIER[difficulty]
     health = state.health if repeated else max(0.0, state.health - damage)
-    return replace(state, contact=kind, _notice_s=0.50, health=health,
-                   collision_count=state.collision_count + int(health < state.health))
+    if health < state.health:
+        state = replace(state, collision_count=state.collision_count + 1,
+                        last_collision_speed_mps=closing_speed, last_collision_normal=normal)
+    return replace(state, contact=kind, _notice_s=0.50, health=health)
 
 
 def _resolve_boundary(
@@ -165,7 +170,8 @@ def _resolve_boundary(
     edge_velocity = (velocity[0] - turn_rate * (py - proposal.y_m),
                      velocity[1] + turn_rate * (px - proposal.x_m))
     closing = max(0.0, -_dot(edge_velocity, boundary.normal))
-    state = _impact(state, boundary.kind, closing, mass_kg, difficulty, repeated=state._active_edge == boundary.kind)
+    state = _impact(state, boundary.kind, closing, boundary.normal, mass_kg, difficulty,
+                    repeated=state._active_edge == boundary.kind)
     state = replace(state, _active_edge=boundary.kind)
     fraction = _safe_fraction(lambda t: _road_boundary(road, _between(road, before, proposal, t)).gap_m < 0.0)
     corrected = _between(road, before, proposal, fraction)
@@ -213,8 +219,10 @@ def resolve_impacts(
     if inv_a + inv_b > 0.0:
         impulse = (1.0 + _VEHICLE_RESTITUTION) * closing / (inv_a + inv_b)
         a_delta, b_delta = impulse * inv_a, impulse * inv_b
-        state_a = _impact(state_a, "oncoming", a_delta, masses_kg[0], difficulty, repeated=state_a._active_vehicle)
-        state_b = _impact(state_b, "oncoming", b_delta, masses_kg[1], difficulty, repeated=state_b._active_vehicle)
+        state_a = _impact(state_a, "oncoming", a_delta, normal, masses_kg[0], difficulty,
+                          repeated=state_a._active_vehicle)
+        state_b = _impact(state_b, "oncoming", b_delta, (-normal[0], -normal[1]), masses_kg[1], difficulty,
+                          repeated=state_b._active_vehicle)
         a, state_a = _with_velocity(a, state_a, (va[0] + a_delta * normal[0], va[1] + a_delta * normal[1]))
         b, state_b = _with_velocity(b, state_b, (vb[0] - b_delta * normal[0], vb[1] - b_delta * normal[1]))
     return (a, b), (replace(state_a, _active_vehicle=True), replace(state_b, _active_vehicle=True))
