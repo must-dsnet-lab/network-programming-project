@@ -85,8 +85,8 @@
 .\.venv\Scripts\python.exe -m examples.demo_mountain_prototype --delivery --check --route short --role a --difficulty normal
 ```
 
-- **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」会直接打开两个本机驾驶窗口，键盘操控当前聚焦窗口的车辆。本次运行用过的双窗配置可从本机设置再次启动。 [房间与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
-- **Windows 独立包与局域网。** 解压完整 ZIP 后双击 `RoverMountainDelivery.exe`。大厅进入「局域网联机」，选择创建房间或加入队友。房主选路线和难度，队友使用邀请与公开 CA 加入，两台电脑各驾驶一辆车。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」后指定起始窗口，即可直接打开 A、B 两个窗口。键盘操控当前聚焦窗口的车辆。返回大厅后可沿用或调整本机设置。 [运输模式与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
+- **Windows 独立包与局域网。** 两台电脑各自解压完整 ZIP 并打开 `RoverMountainDelivery.exe`。房主在同一程序中开车并运行房间。创建后私发 `.rover-room` 给队友，队友在「加入队友」页导入邀请文件，也可以手动输入连接信息并选择房主的公开 CA。房主收到两个座位的有效驾驶指令后开始计时。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
 - **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 - **碰撞与耐久。** 初始耐久均为 100，简单、普通、困难的碰撞伤害倍率分别为 0.45、1.00、2.40。重撞护栏会留下局部变形。三条路线在道路里程 5,400–5,420 m 共用一处谷侧无护栏段，驶离支撑区后进入坠落，按独立规则扣耐久并在结算中标注坠落车辆。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
 
@@ -115,7 +115,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 - [ ] **第 2 轮补充 · GPU 遮挡与性能。** Windows 源码版已验证软硬件绘制对照、三种视角及四块镜面。负责人实玩确认闪烁和遮挡明显改善，后续按道路与场景几何验收。 [复测步骤与数据](docs/development-roadmap.md#mountain-gpu-acceptance)
 - [ ] **第 2 轮补充 · 道路与站点几何。** 修整站坪与行车带的边界，核对无护栏段的可见地形和路侧碰撞边界。入湾标线限定在加宽区内。装卸区横线直接划分铺装，横线中心与装卸判定边界一致。 [位置与复测步骤](docs/development-roadmap.md#mountain-road-geometry-acceptance)
 - [ ] **第 3 轮 · 独立 Windows 三维包。** 提供双击启动的 Windows x64 独立包，包含 Qt、OpenGL 和房主签发证书需要的组件。 [独立包复现](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
-- [ ] **第 4 轮 · 物理双机局域网。** 按地址创建或加入房间。真实 TLS 和签名 UDP 的本机回环已覆盖双座位、倒车、驻车、装卸与独立停车。待用两台物理电脑共同复跑。 [物理双机验收步骤](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- [ ] **第 4 轮 · 物理双机局域网。** 邀请文件和手动输入均可加入房间。此前的真实 TLS 和签名 UDP 本机回环已覆盖双座位、倒车、驻车、装卸与独立停车。邀请、结算和实际断网重连待两台物理电脑共同复跑。 [物理双机验收步骤](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
 - [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。
 - [ ] **第 6 轮 · 多会车湾。** 根据两车实际位置和行驶方向分配可达会车湾，保留谁先到湾口谁先进的规则。
 - [ ] **第 7 轮 · 观察席与受限接手。** 补齐观察入口、求助邀请和接手申请。车辆整车进会车湾、停稳并驻车后才允许交接。

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point, _footprint
@@ -73,18 +73,6 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(self.dialog.choice, DeliveryChoice("short", "easy", None, "B"))
 
-    def test_back_from_config_list_allows_changing_route_before_launch(self):
-        self._open_local()
-        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
-        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
-        self._open_local()
-        QTest.mouseClick(self.dialog.room_list_button, Qt.MouseButton.LeftButton)
-        QTest.mouseClick(self.dialog.back_button, Qt.MouseButton.LeftButton)
-        self.assertTrue(self.dialog.route_input.isVisible())
-        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
-        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
-        self.assertEqual(self.dialog.choice.route, "long")
-
     def test_lobby_starts_transport_directly_for_selected_route_and_seat(self):
         self._open_local()
         options = [
@@ -101,16 +89,28 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.dialog.continue_button.click()
         self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", "A", "B"))
 
-    def test_local_room_preserves_transport_settings_after_returning_to_setup(self):
+    def test_local_setup_reuses_current_choices_without_a_history_button(self):
         self._open_local()
         self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
         self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
+        self.dialog.host_input.setCurrentIndex(self.dialog.host_input.findData("B"))
         self.dialog.continue_button.click()
-        room_id = self.dialog.room_input.currentData()
         self.dialog.prepare_setup()
         self.assertIsNone(self.dialog.choice)
-        self.assertEqual(self.dialog.join_room(room_id), DeliveryChoice("long", "hard", None))
+
+        self._open_local()
+        self.assertEqual(self.dialog.route_input.currentData(), "long")
+        self.assertEqual(self.dialog.difficulty_input.currentData(), "hard")
+        self.assertEqual(self.dialog.role_input.currentData(), "AB")
+        self.assertEqual(self.dialog.host_input.currentData(), "B")
+        self.assertTrue(self.dialog.host_input.isVisible())
+        visible_actions = {button.text() for button in self.dialog.findChildren(QPushButton) if button.isVisible()}
+        self.assertEqual(visible_actions, {"返回模式选择", "启动同机双窗"})
+
+        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
+        self.dialog.continue_button.click()
+        self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", None, "B"))
 
 
 class TestMountainDeliveryView(unittest.TestCase):

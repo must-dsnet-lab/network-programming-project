@@ -22,8 +22,8 @@ class TestDeliverySession(unittest.TestCase):
         lobby.show()
         QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
         lobby.role_input.setCurrentIndex(lobby.role_input.findData("AB"))
+        lobby.host_input.setCurrentIndex(lobby.host_input.findData("B"))
         lobby.continue_button.click()
-        room_id = lobby.room_input.currentData()
         drive = session.drive
         self.assertEqual(len(drive.windows), 2)
         simulation = drive.simulation
@@ -60,7 +60,16 @@ class TestDeliverySession(unittest.TestCase):
         self.assertTrue(lobby.isVisible())
         self.assertTrue(lobby.lan_button.isVisible())
         self.assertFalse(lobby.route_input.isVisible())
-        self.assertIsNotNone(lobby.join_room(room_id))
+        self.assertIsNone(lobby.choice)
+
+        QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(lobby.role_input.currentData(), "AB")
+        self.assertEqual(lobby.host_input.currentData(), "B")
+        lobby.route_input.setCurrentIndex(lobby.route_input.findData("medium"))
+        lobby.continue_button.click()
+        self.assertIsNot(session.drive, drive)
+        self.assertEqual(len(session.drive.windows), 2)
+        self.assertEqual(session.drive.simulation.delivery.key, "medium")
 
     def test_closing_last_local_window_returns_to_mode_selection(self):
         session = DeliverySession(self.app, animate=False)

@@ -2,8 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
+from typing import TYPE_CHECKING
 
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
@@ -48,12 +47,6 @@ class DeliveryChoice:
         return self.ai_truck is None
 
 
-@dataclass(frozen=True)
-class ObserverSeat:
-    room_id: str
-    status: Literal["reserved"] = "reserved"
-
-
 class DeliveryLaunchDialog(QDialog):
     def __init__(self, routes: "Sequence[DeliveryRoute]") -> None:
         super().__init__()
@@ -62,7 +55,6 @@ class DeliveryLaunchDialog(QDialog):
         self.setFont(desktop_font(14))
         self.setStyleSheet(_STYLE)
         self.choice: DeliveryChoice | None = None
-        self._rooms: dict[str, DeliveryChoice] = {}
         self._routes = {route.key: route for route in routes}
 
         layout = QVBoxLayout(self)
@@ -128,43 +120,14 @@ class DeliveryLaunchDialog(QDialog):
         setup_actions = QHBoxLayout()
         self.mode_back_button = QPushButton("返回模式选择")
         self.mode_back_button.clicked.connect(self.prepare_setup)
-        self.room_list_button = QPushButton("本次双窗配置")
-        self.room_list_button.clicked.connect(self._show_rooms)
         self.continue_button = QPushButton(objectName="primary")
         self.continue_button.setDefault(True)
         self.continue_button.clicked.connect(self._continue)
         setup_actions.addWidget(self.mode_back_button)
-        setup_actions.addWidget(self.room_list_button)
         setup_actions.addStretch()
         setup_actions.addWidget(self.continue_button)
         setup_layout.addLayout(setup_actions)
         self._pages.addWidget(self._local_setup)
-
-        self._local_presets = QWidget()
-        room_layout = QVBoxLayout(self._local_presets)
-        room_layout.setContentsMargins(0, 0, 0, 0)
-        room_layout.setSpacing(13)
-        status = QLabel("本机双窗配置 · 离线")
-        status.setFont(desktop_font(17, bold=True))
-        room_layout.addWidget(status)
-        room_form = QFormLayout()
-        self.room_input = QComboBox(objectName="roomSelection")
-        self.room_input.currentIndexChanged.connect(self._update_room)
-        room_form.addRow("配置", self.room_input)
-        room_layout.addLayout(room_form)
-        self.room_details = QLabel(objectName="details", wordWrap=True)
-        room_layout.addWidget(self.room_details)
-        room_layout.addStretch(1)
-        room_actions = QHBoxLayout()
-        self.back_button = QPushButton("返回本机设置")
-        self.back_button.clicked.connect(self._show_local_setup)
-        self.join_button = QPushButton("启动同机双窗", objectName="primary")
-        self.join_button.clicked.connect(self._join)
-        room_actions.addStretch()
-        room_actions.addWidget(self.back_button)
-        room_actions.addWidget(self.join_button)
-        room_layout.addLayout(room_actions)
-        self._pages.addWidget(self._local_presets)
 
         self.route_input.currentIndexChanged.connect(self._update_route_details)
         self.role_input.currentIndexChanged.connect(self._update_role)
@@ -184,7 +147,6 @@ class DeliveryLaunchDialog(QDialog):
         self.host_input.setVisible(shared)
         self._host_label.setVisible(shared)
         self.continue_button.setText("启动同机双窗" if shared else "开始运输")
-        self.room_list_button.setVisible(shared and bool(self._rooms))
 
     def _continue(self) -> None:
         route = self.route_input.currentData()
@@ -192,41 +154,9 @@ class DeliveryLaunchDialog(QDialog):
         role = self.role_input.currentData()
         if role == "AB":
             self.choice = DeliveryChoice(route, difficulty, None, self.host_input.currentData())
-            self._remember_local_setup(self.choice)
         else:
             self.choice = DeliveryChoice(route, difficulty, "B" if role == "A" else "A", role)
         self.accept()
-
-    def _remember_local_setup(self, choice: DeliveryChoice) -> None:
-        room_id = next((key for key, remembered in self._rooms.items() if remembered == choice), None)
-        if room_id is None:
-            room_id = uuid4().hex
-            self._rooms[room_id] = choice
-            route = self._routes[choice.route]
-            self.room_input.addItem(
-                f"{route.label} · {_DIFFICULTIES[choice.difficulty]} · {choice.host_truck} 车窗口优先", room_id,
-            )
-        self.room_input.setCurrentIndex(self.room_input.findData(room_id))
-        self._update_role()
-
-    def _show_rooms(self) -> None:
-        self._pages.setCurrentWidget(self._local_presets)
-        self.join_button.setDefault(True)
-        focus = self.room_input if self.room_input.count() > 1 else self.join_button
-        focus.setFocus()
-
-    def _update_room(self) -> None:
-        room = self._rooms.get(self.room_input.currentData())
-        self.join_button.setEnabled(room is not None)
-        if room is None:
-            self.room_details.clear()
-            return
-        route = self._routes[room.route]
-        self.room_details.setText(
-            f"{route.label} · {_DIFFICULTIES[room.difficulty]}\n"
-            f"{route.start_label} 至山顶工点，约 {route.length_m / 1000:.2f} 公里\n"
-            f"在这台电脑打开 A、B 两个窗口，优先聚焦 {room.host_truck} 车。"
-        )
 
     def _show_local_setup(self) -> None:
         self._pages.setCurrentWidget(self._local_setup)
@@ -234,22 +164,8 @@ class DeliveryLaunchDialog(QDialog):
         self.route_input.setFocus()
 
     def prepare_setup(self) -> None:
-        """Return to mode selection with local setup history intact."""
+        """Return to mode selection, keeping the current local form values."""
         self.choice = None
         self._pages.setCurrentWidget(self._home)
         self.local_button.setDefault(True)
         self.local_button.setFocus()
-
-    def join_room(self, room_id: str) -> DeliveryChoice | None:
-        """Resolve the chosen local room for the same-process driving preview."""
-        return self._rooms.get(room_id)
-
-    def request_observer_join(self, room_id: str) -> ObserverSeat | None:
-        """Expose the observer entry without assigning any driving seat."""
-        return ObserverSeat(room_id) if room_id in self._rooms else None
-
-    def _join(self) -> None:
-        choice = self.join_room(self.room_input.currentData())
-        if choice is not None:
-            self.choice = choice
-            self.accept()

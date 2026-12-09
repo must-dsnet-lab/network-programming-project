@@ -1,6 +1,6 @@
 """Authenticated, two-driver server for the shared mountain-road prototype."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -30,6 +30,7 @@ CONTROL_PACKETS_PER_TICK = 16
 TELEMETRY_INTERVAL_S = 0.05
 
 type Address = tuple[str, int]
+type RoomStatusListener = Callable[[frozenset[TruckId], bool], None]
 
 
 @dataclass(frozen=True)
@@ -133,6 +134,7 @@ def _delivery_action(
 
 def _run_traffic(
     channels: dict[TruckId, _TruckChannel], stop: Event, simulation: MountainTrafficSimulation,
+    on_status: RoomStatusListener | None,
 ) -> None:
     is_delivery = simulation.delivery is not None
     driving_started = not is_delivery
@@ -170,6 +172,11 @@ def _run_traffic(
             if now_s >= next_telemetry_s:
                 channel.send_state(state)
 
+        if on_status is not None:
+            on_status(
+                frozenset(seat for seat, channel in channels.items() if channel.management.has_open_session),
+                simulation.delivery_result is not None,
+            )
         if now_s >= next_telemetry_s:
             next_telemetry_s = max(next_telemetry_s + TELEMETRY_INTERVAL_S, now_s)
         next_tick_s = max(next_tick_s + MAX_STEP_S, now_s)
@@ -186,6 +193,7 @@ def mountain_remote_server(
     bind_host: str = "127.0.0.1",
     management_ports: tuple[int, int] = (0, 0),
     control_ports: tuple[int, int] = (0, 0),
+    on_status: RoomStatusListener | None = None,
 ) -> Iterator[dict[TruckId, MountainEndpoint]]:
     """Run two authenticated control channels on one shared simulation thread."""
     if set(trusted_credentials) != set(TRUCKS):
@@ -233,7 +241,7 @@ def mountain_remote_server(
 
         def run() -> None:
             try:
-                _run_traffic(channels, stop, simulation)
+                _run_traffic(channels, stop, simulation, on_status)
             except BaseException as exc:
                 completion.set_exception(exc)
             else:

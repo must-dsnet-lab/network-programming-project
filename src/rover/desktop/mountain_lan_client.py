@@ -2,18 +2,20 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import errno
 from ipaddress import IPv4Address
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
 from time import monotonic
 import socket
+import ssl
 
 from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.mountain_traffic import TruckId
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.expert_management_client import ExpertManagementClient
-from rover.desktop.secure_connection import connect_expert_management
+from rover.desktop.secure_connection import AuthenticationRejected, connect_expert_management
 from rover.protocol.control_codec import AuthorityGeneration, ControlCommand
 from rover.transport.udp_transport import send_expert_control_command
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
@@ -24,6 +26,13 @@ DEFAULT_LAN_PORT = 19477
 _IDLE_INPUT = MountainDriveInput(0.0, 1.0, 0.0)
 _FRAME_S = 0.05
 _INPUT_STALE_S = 0.2
+_AUTHORITY_ERRORS = {
+    "authority_busy": "这个驾驶座位已有人使用，请核对邀请中的座位。",
+    "fault_latched": "本车已保护停车。重新加入时可以勾选「重连时显式复位本车」。",
+    "vehicle_stopping": "本车仍在停车，请等车停稳后重新加入。",
+    "lease_expired": "座位授权已过期，请检查局域网后重新加入。",
+    "session_disabled": "本车控制已停用，请检查局域网后重新加入。",
+}
 
 
 @dataclass(frozen=True)
@@ -34,9 +43,13 @@ class DeliveryLanConfig:
     ca_file: Path | None
     credential: str = field(repr=False)
     reset_fault: bool = False
+    ca_pem: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        address = IPv4Address(self.host)
+        try:
+            address = IPv4Address(self.host)
+        except ValueError as error:
+            raise ValueError("请输入有效的房主 IPv4 地址。") from error
         if address.is_unspecified or address.is_multicast or address.is_reserved or address.is_link_local:
             raise ValueError("请选择可用的 IPv4 地址。")
         if self.seat not in ("A", "B") or not 1024 <= self.base_port <= 65532:
@@ -61,9 +74,44 @@ class DeliveryLanHost:
     guest_credential: str = field(repr=False)
 
 
+class _LanError(ConnectionError):
+    """A room error already described in user-facing language."""
+
+
+def _room_error(error: Exception) -> str:
+    if isinstance(error, AuthenticationRejected):
+        return "登录被拒绝。请按房主邀请核对驾驶座位和座位凭据。"
+    if isinstance(error, _LanError):
+        return str(error)
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "服务器证书校验失败。请核对房主 IPv4，重新导入房主提供的邀请或公开 CA。"
+    if isinstance(error, ssl.SSLError):
+        return "TLS 连接未建立。请核对公开 CA、房间端口以及双方程序版本。"
+    if isinstance(error, FileNotFoundError):
+        return "证书文件找不到，请重新选择房主的公开 CA。"
+    if isinstance(error, TimeoutError):
+        return "连接或通信超时。请确认两台电脑在同一局域网且能互访，并核对房主的入站端口。"
+    if isinstance(error, ConnectionRefusedError):
+        return "房间未接受连接。请确认房主已经创建房间，再核对 IPv4 和基准端口。"
+    if isinstance(error, ConnectionError):
+        return "房间连接已中断。请确认房主仍在运行，并检查局域网连接。"
+    if isinstance(error, OSError):
+        codes = (error.errno, getattr(error, "winerror", None))
+        if errno.EADDRINUSE in codes or 10048 in codes:
+            return "房间端口已被占用。请关闭旧房间，或让房主选择另一组基准端口。"
+        if errno.EADDRNOTAVAIL in codes or 10049 in codes:
+            return "所选 IPv4 不在这台电脑上。请重新选择房主当前使用的局域网地址。"
+        return "局域网连接失败。请检查房主地址、房间端口和网络连接。"
+    if isinstance(error, ValueError) and any("一" <= char <= "龥" for char in str(error)):
+        return str(error)
+    return "房间启动或通信失败。请核对邀请信息、证书及双方程序版本。"
+
+
 def _require(reply: dict[str, object], label: str) -> dict[str, object]:
     if reply.get("accepted") is not True:
-        raise ConnectionError(f"{label} · {reply.get('reason', 'rejected')}")
+        reason = reply.get("reason")
+        detail = _AUTHORITY_ERRORS.get(reason) if isinstance(reason, str) else None
+        raise _LanError(detail or f"{label}。请确认房间仍在运行后重新加入。")
     return reply
 
 
@@ -102,18 +150,84 @@ class _Driver:
         self._sequence += 1
 
 
+class DeliveryLanRoom:
+    """Own the authoritative room independently of the host's driver window."""
+
+    def __init__(self, config: DeliveryLanConfig, host: DeliveryLanHost) -> None:
+        self._config = config
+        self._host = host
+        self._guest: TruckId = "B" if config.seat == "A" else "A"
+        self.ca_file: Path | None = None
+        self.error: str | None = None
+        self.ready = Event()
+        self.done = Event()
+        self._stop = Event()
+        self._terminal = Event()
+        self._detached = Event()
+        self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self, *, wait: bool = False) -> None:
+        self._stop.set()
+        if wait and self._thread.ident is not None:
+            self._thread.join(timeout=3.0)
+
+    def local_driver_left(self) -> None:
+        if self._terminal.is_set():
+            self._detached.set()
+        else:
+            self.close()
+
+    def _observe(self, connected: frozenset[TruckId], terminal: bool) -> None:
+        if terminal:
+            self._terminal.set()
+        if self._detached.is_set() and self._guest not in connected:
+            self._stop.set()
+
+    def _run(self) -> None:
+        try:
+            if self._stop.is_set():
+                return
+            config, host = self._config, self._host
+            directory = ensure_vehicle_certificate(host.certificate_store, config.host)
+            if self._stop.is_set():
+                return
+            _, simulation = build_delivery(host.route, host.difficulty, ai_truck=None)
+            trusted = {
+                config.seat: {config.seat: config.credential.encode()},
+                self._guest: {self._guest: host.guest_credential.encode()},
+            }
+            with mountain_remote_server(
+                directory, trusted, bind_host=config.host, simulation=simulation,
+                management_ports=(config.base_port, config.base_port + 1),
+                control_ports=(config.base_port + 2, config.base_port + 3), on_status=self._observe,
+            ):
+                self.ca_file = directory / "ca.pem"
+                self.ready.set()
+                self._stop.wait()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.error = _room_error(error)
+        finally:
+            self.ready.set()
+            self.done.set()
+
+
 class DeliveryLanConnection:
     """Keep sockets on one worker and share only fresh input and read-only snapshots with Qt."""
 
     def __init__(self, config: DeliveryLanConfig, host: DeliveryLanHost | None = None) -> None:
-        if host is None and config.ca_file is None:
+        if host is None and config.ca_file is None and config.ca_pem is None:
             raise ValueError("请选择房主发来的 CA 证书。")
         self.config = config
         self.host = host
+        self.room = DeliveryLanRoom(config, host) if host is not None else None
         self.ca_file = config.ca_file
         self.error: str | None = None
         self.done = Event()
         self._stop = Event()
+        self._keep_room = False
         self._drive_ready = Event()
         self._lock = Lock()
         self._input = _IDLE_INPUT
@@ -126,10 +240,22 @@ class DeliveryLanConnection:
     def start(self) -> None:
         self._worker.start()
 
-    def close(self, *, wait: bool = False) -> None:
-        self._stop.set()
-        if wait:
+    def close(self, *, wait: bool = False, keep_room: bool = False) -> None:
+        with self._lock:
+            first_close = not self._stop.is_set()
+            if first_close:
+                self._keep_room = keep_room
+                self._stop.set()
+            retain = self._keep_room
+            detach_here = first_close and retain and self.done.is_set()
+        if self.room is not None and not retain:
+            self.room.close()
+        elif self.room is not None and detach_here:
+            self.room.local_driver_left()
+        if wait and self._worker.ident is not None:
             self._worker.join(timeout=3.0)
+        if wait and self.room is not None and not retain:
+            self.room.close(wait=True)
 
     def activate_input(self) -> None:
         self._drive_ready.set()
@@ -166,27 +292,24 @@ class DeliveryLanConnection:
         try:
             with ExitStack() as resources:
                 config = self.config
-                if self.host is not None:
-                    directory = ensure_vehicle_certificate(self.host.certificate_store, config.host)
-                    if self._stop.is_set():
-                        return
-                    self.ca_file = directory / "ca.pem"
-                    _, sim = build_delivery(self.host.route, self.host.difficulty, ai_truck=None)
-                    guest = "B" if config.seat == "A" else "A"
-                    trusted = {
-                        config.seat: {config.seat: config.credential.encode()},
-                        guest: {guest: self.host.guest_credential.encode()},
-                    }
-                    resources.enter_context(mountain_remote_server(
-                        directory, trusted, None, bind_host=config.host,
-                        management_ports=(config.base_port, config.base_port + 1),
-                        control_ports=(config.base_port + 2, config.base_port + 3), simulation=sim,
-                    ))
                 if self._stop.is_set():
                     return
+                ca_pem = config.ca_pem
+                if self.room is not None:
+                    self.room.start()
+                    while not self.room.ready.wait(0.05):
+                        if self._stop.is_set():
+                            return
+                    if self._stop.is_set():
+                        return
+                    if self.room.ca_file is None:
+                        raise _LanError(self.room.error or "房间未能启动。")
+                    self.ca_file = self.room.ca_file
+                    ca_pem = None
                 client = resources.enter_context(connect_expert_management(
-                    config.management_address, ca_file=self.ca_file, server_hostname=config.host,
-                    client_id=config.seat, credential=config.credential, timeout_s=1.0,
+                    config.management_address, ca_file=self.ca_file if ca_pem is None else None,
+                    server_hostname=config.host, client_id=config.seat, credential=config.credential,
+                    timeout_s=1.0, ca_pem=ca_pem,
                 ))
                 udp = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                 session = client.open_session()
@@ -209,8 +332,14 @@ class DeliveryLanConnection:
                     with self._lock:
                         self._latest = view
                     self._stop.wait(max(0.0, _FRAME_S - (monotonic() - now)))
-        except (ConnectionError, OSError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             if not self._stop.is_set():
-                self.error = str(exc)
+                self.error = _room_error(exc)
         finally:
-            self.done.set()
+            with self._lock:
+                if self.room is not None:
+                    if self._keep_room:
+                        self.room.local_driver_left()
+                    elif self._stop.is_set() or self.room.ca_file is None:
+                        self.room.close()
+                self.done.set()

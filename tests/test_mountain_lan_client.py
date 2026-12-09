@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
 from threading import Event
@@ -8,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from rover.core.mountain_simulation import MountainDriveInput
+from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, _Driver
@@ -111,6 +112,10 @@ class TestMountainLanWindow(unittest.TestCase):
         self.assertFalse(dialog.route_input.isVisible())
         self.assertFalse(dialog.difficulty_input.isVisible())
         self.assertFalse(dialog.host_address.isVisible())
+        self.assertTrue(dialog.invite_picker.isVisible())
+        self.assertFalse(dialog.room_address.isVisible())
+        dialog.join_method.setCurrentIndex(dialog.join_method.findData("manual"))
+        self.assertFalse(dialog.invite_picker.isVisible())
         self.assertTrue(dialog.room_address.isVisible())
         self.assertTrue(dialog.credential.isVisible())
         self.assertTrue(dialog.ca.isVisible())
@@ -130,13 +135,14 @@ class TestMountainLanWindow(unittest.TestCase):
         self.addCleanup(dispose_widget, launcher)
         self.addCleanup(session.close, notify=False)
         _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.elapsed_s = 1.0
         peer = Mock()
         peer.config.seat = "B"
         peer.host = None
         peer.done = Event()
         peer.feedback = Queue()
         peer.consume_snapshot.return_value = {
-            "state": encode_delivery_snapshot(authoritative), "controls": {"A": {"connected": True}},
+            "state": encode_delivery_snapshot(authoritative), "controls": {"A": {"connected": True, "receiving": True}},
         }
         session.connection = peer
         session._poll()
@@ -151,3 +157,100 @@ class TestMountainLanWindow(unittest.TestCase):
         session._poll()
         self.assertFalse(window.simulation.vehicle("B").parking_brake)
         self.assertTrue(window.simulation.vehicle("A").parking_brake)
+
+    def test_join_failure_keeps_manual_form_open_for_retry(self):
+        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        session = DeliveryLanSession(launcher, "software")
+        self.addCleanup(dispose_widget, launcher)
+        self.addCleanup(session.close, notify=False)
+        session.open()
+        dialog = session.dialog
+        dialog.join_choice.click()
+        dialog.join_method.setCurrentIndex(dialog.join_method.findData("manual"))
+        dialog.room_address.setText("127.0.0.1")
+        dialog.credential.setText("test credential")
+        peer = Mock()
+        peer.done = Event()
+        peer.done.set()
+        peer.error = "驾驶座位或凭据不正确。"
+        peer.consume_snapshot.return_value = None
+        session.connection = peer
+        dialog.set_busy(True)
+
+        session._poll()
+
+        self.assertIs(session.dialog, dialog)
+        self.assertTrue(dialog.isVisible())
+        self.assertTrue(dialog.confirm_button.isEnabled())
+        self.assertIn("座位", dialog.error.text())
+        self.assertEqual(dialog.room_address.text(), "127.0.0.1")
+        self.assertEqual(dialog.credential.text(), "test credential")
+        peer.close.assert_called_once()
+
+    def test_only_an_active_unsettled_round_blocks_window_close(self):
+        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        session = DeliveryLanSession(launcher, "software")
+        self.addCleanup(dispose_widget, launcher)
+        self.addCleanup(session.close, notify=False)
+        _, authoritative = build_delivery("short", ai_truck=None)
+        peer = Mock(room=None, host=None, done=Event(), feedback=Queue())
+        peer.config.seat = "A"
+        peer.consume_snapshot.return_value = {
+            "state": encode_delivery_snapshot(authoritative), "controls": {"B": {"connected": False}},
+        }
+        session.connection = peer
+        session._poll()
+        window = session.window
+
+        self.assertIn("正在等待队友加入", window._delivery_guidance(window.simulation, None, None, None)[0])
+        self.assertTrue(window.can_leave_room)
+        authoritative.elapsed_s = 1.0
+        peer.consume_snapshot.return_value["state"] = encode_delivery_snapshot(authoritative)
+        session._poll()
+        self.assertFalse(window.can_leave_room)
+        self.assertFalse(window.close())
+        self.assertTrue(window.isVisible())
+        peer.close.assert_not_called()
+
+        peer.done.set()
+        peer.error = "房间连接已中断。"
+        peer.consume_snapshot.return_value = None
+        session._poll()
+        self.assertIn("连接已中断", window._delivery_guidance(window.simulation, None, None, None)[0])
+        self.assertTrue(window.close())
+
+    def test_peer_exit_keeps_settlement_open_until_local_driver_exits(self):
+        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        session = DeliveryLanSession(launcher, "software")
+        self.addCleanup(dispose_widget, launcher)
+        self.addCleanup(session.close, notify=False)
+        _, authoritative = build_delivery("short", ai_truck=None)
+        for seat, is_worksite in (("A", True), ("B", False)):
+            vehicle = authoritative.vehicle(seat)
+            end = authoritative.delivery.end_m if is_worksite else authoritative.delivery.start_m
+            truck = _at_road_point(authoritative.road.at(end), 0.0, vehicle.truck.dimensions, reverse=not is_worksite)
+            authoritative._vehicles[seat] = replace(vehicle, truck=truck, parking_brake=True)
+            authoritative.service_cargo(seat)
+
+        peer = Mock(room=None, host=None, done=Event(), feedback=Queue())
+        peer.config.seat = "B"
+        host_status = {"connected": True}
+        peer.consume_snapshot.return_value = {
+            "state": encode_delivery_snapshot(authoritative), "controls": {"A": host_status},
+        }
+        session.connection = peer
+        session._poll()
+        result = session.result
+        self.assertIsNotNone(result)
+        self.assertTrue(result.isVisible())
+        self.assertEqual(result.lobby_button.text(), "退出房间")
+
+        host_status.update(connected=False, fault_latched=True)
+        session._poll()
+        self.assertIs(session.result, result)
+        self.assertTrue(result.isVisible())
+        self.assertEqual(session._result_peer_status.text(), "队友已退出房间")
+        peer.close.assert_not_called()
+        result.lobby_button.click()
+        self.assertIsNone(session.window)
+        peer.close.assert_called_once_with(wait=False, keep_room=False)
