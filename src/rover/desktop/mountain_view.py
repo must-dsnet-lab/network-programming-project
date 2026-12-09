@@ -462,7 +462,7 @@ def _guardrail_faces(start: RoadPoint, end: RoadPoint, right: float, next_right:
 
 def _road_scene(
     road: MountainRoad, station_zones: tuple[StationZone, ...] = (),
-    *, terrain_backed: bool = False, crossings_m: tuple[float, ...] = (),
+    *, terrain_backed: bool = False, crossings_m: tuple[float, ...] = (), mark_bay_thresholds: bool = False,
 ) -> tuple[list[tuple[float, list[_Face]]], tuple[Point3, ...]]:
     # Keep road and shoulder edges on the simulation's actual collision bounds.
     zone_edges = {station for lower, upper, _ in station_zones for station in (lower, upper)}
@@ -538,6 +538,17 @@ def _road_scene(
             (near, -1), (near, 1), (far, 1), (far, -1),
         ))
         sections.append((station, [_Face(vertices, QColor("#e8c88e"), -0.12)]))
+
+    if mark_bay_thresholds:
+        # Mark the usable bay ends on the widened pavement clear of the through lanes.
+        for station in (road.bay_start_m, road.bay_end_m):
+            vertices = []
+            for s, outer in ((station - 0.19, True), (station - 0.19, False),
+                             (station + 0.19, False), (station + 0.19, True)):
+                point = road.at(s)
+                lateral = road.bounds(s)[0] + 0.42 if outer else -point.width_m / 2 - 0.42
+                vertices.append(_road_vertex(point, lateral, 0.04))
+            sections.append((station, [_Face(tuple(vertices), QColor("#f5cf8d"), -0.13)]))
 
     if road.apron_extension_m:
         sections.extend(_apron_faces(road))
@@ -703,12 +714,34 @@ def _terrain_clear_camera(terrain: "TianmenTerrain", mesh: TerrainTiles, pivot: 
     return eye
 
 
+def _left_cliff_barrier_faces(road: MountainRoad, stations: Sequence[float]) -> list[_Face]:
+    cross_sections = []
+    for station in stations:
+        point = road.at(station)
+        _, left_edge = road.bounds(station)
+        cross_sections.append(tuple(_road_vertex(point, left_edge + offset, height) for offset, height in (
+            (0.0, 0.0), (0.0, 0.74), (0.22, 0.74), (0.30, -0.10),
+        )))
+
+    road_face, cap, cliff_face = QColor("#878980"), QColor("#b8b8a7"), QColor("#777c76")
+    faces = [_Face(cross_sections[0], road_face), _Face(cross_sections[-1], road_face)]
+    for first, last in zip(cross_sections, cross_sections[1:]):
+        for i, color in enumerate((road_face, cap, cliff_face)):
+            faces.append(_Face((first[i], last[i], last[i + 1], first[i + 1]), color))
+    return faces
+
+
 def _terrain_faces(
     terrain: "TianmenTerrain", road: MountainRoad, watercourse: tuple[Point3, ...],
     crossings_m: tuple[float, ...] = (), *,
     station_terraces: tuple[tuple[float, float, int, float], ...] = (), mesh: TerrainTiles | None = None,
+    show_left_cliff_barriers: bool = False,
 ) -> list[_Face]:
     spacing = terrain.spacing_m
+    fine_count = max(1, ceil(spacing / 4.0))
+    fine_step = spacing / fine_count
+    mesh_diagonal = hypot(fine_step, fine_step)
+    terrace_transition = mesh_diagonal + 5.0
     road_tiles = defaultdict(list)
     terrace_tiles = defaultdict(list)
     gap_tiles = defaultdict(list)
@@ -731,8 +764,9 @@ def _terrain_faces(
         radius = max(abs(edge) for edge in edges)
         index_feature(road_tiles, (point, radius), point.x_m, point.y_m, radius + 11.0)
         for start, end in road.guardrail_gaps_m:
-            if start - 3.0 < point.s_m < end + 3.0:
-                strength = min(1.0, (point.s_m - start + 3.0) / 4.0, (end + 3.0 - point.s_m) / 4.0)
+            distance = max(start - point.s_m, point.s_m - end, 0.0)
+            if distance < mesh_diagonal + 4.0:
+                strength = min(1.0, (mesh_diagonal + 4.0 - distance) / 4.0)
                 gap = point, cos(point.heading_rad), sin(point.heading_rad), edges[0], strength
                 index_feature(gap_tiles, gap, point.x_m, point.y_m, radius + 13.0)
         for start, end, side, extent in station_terraces:
@@ -740,7 +774,7 @@ def _terrain_faces(
             if distance < 5.0:
                 edge = edges[0 if side < 0 else 1] * side
                 feature = point, cos(point.heading_rad), sin(point.heading_rad), side, edge, extent, 1 - distance / 5
-                index_feature(terrace_tiles, feature, point.x_m, point.y_m, radius + extent + 8.0)
+                index_feature(terrace_tiles, feature, point.x_m, point.y_m, radius + extent + terrace_transition + 1.0)
     for point in watercourse:
         index_feature(stream_tiles, point, point[0], point[1], 11.0)
 
@@ -751,7 +785,7 @@ def _terrain_faces(
             terraces = terrace_tiles.get((row, column), ())
             gaps = gap_tiles.get((row, column), ())
             stream_grade = stream_tiles.get((row, column), ())
-            count = max(1, ceil(spacing / 4.0)) if road_grade or terraces or stream_grade else 1
+            count = fine_count if road_grade or terraces or stream_grade else 1
             step = spacing / count
             tile = []
             near_road = []
@@ -766,15 +800,17 @@ def _terrain_faces(
                     original = (1.0 - fy) * (sw + (se - sw) * fx) + fy * (nw + (ne - nw) * fx)
                     fill, ceiling = original, float("inf")
                     under_deck = False
-                    # Keep the exposed side a cliff. Grading the surrounding fill up to the deck here
-                    # would create a shelf in the path of a truck crossing the unprotected edge.
+                    # Include the vertices of triangles that straddle the open edge.
+                    # Otherwise a raised under-deck vertex lifts the visible slope
+                    # above the terrain used by a falling truck just outside the road.
                     exposed = 0.0
                     for point, forward_x, forward_y, edge, strength in gaps:
                         dx, dy = x - point.x_m, y - point.y_m
                         along = abs(forward_x * dx + forward_y * dy)
                         outward = edge - (forward_x * dy - forward_y * dx)
-                        if along < 4.0 and outward > 0.0:
-                            exposed = max(exposed, strength * min(1.0, (4.0 - along) / 2.0, outward / 1.5))
+                        if along < 4.0 and outward > -mesh_diagonal - 2.0:
+                            exposed = max(exposed, strength * min(1.0, (4.0 - along) / 2.0,
+                                                                   (outward + mesh_diagonal + 2.0) / 2.0))
                     for point, radius in road_grade:
                         shoulder_distance = hypot(x - point.x_m, y - point.y_m) - radius
                         under_deck = under_deck or shoulder_distance < 2.0
@@ -789,8 +825,11 @@ def _terrain_faces(
                         dx, dy = x - point.x_m, y - point.y_m
                         along = abs(forward_x * dx + forward_y * dy)
                         outward = side * (forward_x * dy - forward_y * dx) - edge
-                        if along < 6.0 and -2.0 < outward < extent + 7.5:
-                            fade = end_blend * min(1.0, (6.0 - along) / 4.0, (extent + 7.5 - outward) / 5.0)
+                        # Cut every vertex of a triangle crossing the terrace edge
+                        # before tapering into the original upper slope.
+                        shoulder = extent + terrace_transition - outward
+                        if along < 6.0 and outward > -2.0 and shoulder > 0.0:
+                            fade = end_blend * min(1.0, (6.0 - along) / 4.0, shoulder / 5.0)
                             floor_z = point.z_m - 0.85
                             z = min(z, original + min(0.0, floor_z - original) * fade)
                     graded = z
@@ -826,14 +865,28 @@ def _terrain_faces(
         ground = _terrain_mesh_height(terrain, mesh, x, y)
         return (x, y, z - 0.75 if ground is None else min(ground - 0.16, z - 0.26))
 
-    def crosses_lower_route(vertex: Point3, station: float) -> bool:
+    def crosses_lower_surface(vertex: Point3, station: float) -> bool:
         x, y, z = vertex
         cell = location(x, y)
-        return any(
-            abs(point.s_m - station) > 25.0 and z - point.z_m > 3.0
+
+        def passes_above(point: RoadPoint) -> bool:
+            return abs(point.s_m - station) > 25.0 and z - point.z_m > 3.0
+
+        if any(
+            passes_above(point)
             and hypot(x - point.x_m, y - point.y_m) <= radius + 0.8
             for point, radius in road_tiles.get(cell, ())
-        )
+        ):
+            return True
+        # Buildings and aprons extend beyond the lower route's paved lanes.
+        for point, forward_x, forward_y, side, edge, extent, end_blend in terrace_tiles.get(cell, ()):
+            if end_blend < 0.8 or not passes_above(point):
+                continue
+            dx, dy = x - point.x_m, y - point.y_m
+            outward = side * (forward_x * dy - forward_y * dx) - edge
+            if abs(forward_x * dx + forward_y * dy) < 3.0 and -0.8 <= outward <= extent + 0.8:
+                return True
+        return False
 
     bridges = _stream_bridge_spans(road, crossings_m)
     stations = sorted({point.s_m for point in road_points} | {s for span in bridges for s in span})
@@ -843,6 +896,7 @@ def _terrain_faces(
     ]
     retaining_face = (QColor("#777667"), QColor("#8b8576"))
     deck_face = QColor("#777c77")
+    left_cliffs: list[tuple[int, int]] = []
     for index, (first, last) in enumerate(zip(edges, edges[1:])):
         start, end = stations[index:index + 2]
         if any(lower <= start and end <= upper for lower, upper in bridges):
@@ -854,10 +908,32 @@ def _terrain_faces(
                 z - stream_z > 1.5 and hypot(x - stream_x, y - stream_y) < 4.3
                 for stream_x, stream_y, stream_z in stream_tiles.get(location(x, y), ())
             )
-            if open_channel or any(crosses_lower_route(point, (start + end) / 2) for point in (a, mid, b)):
+            if open_channel or any(crosses_lower_surface(point, (start + end) / 2) for point in (a, mid, b)):
                 faces.append(_Face((a, b, (b[0], b[1], b[2] - 0.75), (a[0], a[1], a[2] - 0.75)), deck_face))
             else:
                 faces.append(_Face((a, b, support_base(b), support_base(a)), retaining_face[side]))
+
+        if not show_left_cliff_barriers:
+            continue
+        middle = (start + end) / 2
+        if any(lower <= middle <= upper and side == 1 for lower, upper, side, _ in station_terraces):
+            continue
+        point = road.at(middle)
+        _, left_edge = road.bounds(middle)
+        near_ground = _terrain_mesh_height(terrain, mesh, *point.offset_xy(left_edge + 0.4))
+        far_ground = _terrain_mesh_height(terrain, mesh, *point.offset_xy(left_edge + 3.0))
+        if (near_ground is not None and near_ground < point.z_m - 2.0
+                and far_ground is not None and far_ground < point.z_m - 4.0):
+            # The existing collision line still applies where the uphill side
+            # borders a drop instead of meeting rock. Make that edge visible.
+            if left_cliffs and left_cliffs[-1][1] == index:
+                left_cliffs[-1] = (left_cliffs[-1][0], index + 1)
+            else:
+                left_cliffs.append((index, index + 1))
+
+    for start, end in left_cliffs:
+        if stations[end] - stations[start] >= 8.0:
+            faces.extend(_left_cliff_barrier_faces(road, stations[start:end + 1]))
     for a, b in (edges[0], edges[-1]):
         faces.append(_Face((a, b, support_base(b), support_base(a)), retaining_face[0]))
     return faces
@@ -1107,6 +1183,7 @@ class MountainWindow(QWidget):
         self._sections, points = _road_scene(
             simulation.road, station_zones, terrain_backed=tianmen is not None,
             crossings_m=() if tianmen is None else tianmen.stream_crossings_m,
+            mark_bay_thresholds=self._delivery is not None,
         )
         self._world_faces = []
         self._terrain = tianmen.terrain if tianmen is not None else None
@@ -1124,6 +1201,7 @@ class MountainWindow(QWidget):
                 tianmen.terrain, simulation.road, tianmen.watercourse, tianmen.stream_crossings_m,
                 station_terraces=delivery_station_terraces(self._delivery) if self._delivery is not None else (),
                 mesh=self._terrain_tiles,
+                show_left_cliff_barriers=self._delivery is not None,
             )
             self._driving_landscape = _distant_terrain_faces(tianmen.terrain)
             water_faces = _watercourse_faces(tianmen.watercourse)

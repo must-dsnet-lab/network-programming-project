@@ -4,14 +4,14 @@ from math import hypot
 from unittest.mock import patch
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.mountain_stations import delivery_station_faces
-from rover.desktop.mountain_view import MountainWindow, _Camera, _Face, _truck_faces
+from rover.desktop.mountain_view import MountainWindow, _Camera, _Face, _road_scene, _truck_faces
 from tests.qt_fixture import dispose_widget
 
 
@@ -58,6 +58,50 @@ class TestDeliveryStationScenery(unittest.TestCase):
         with patch.object(_Camera, "_draw_face_image", record_sign):
             self.assertFalse(window.grab().isNull())
         self.assertTrue(any(box.intersects(QRectF(window.rect())) and box.width() >= 45 for box in calls))
+
+    def test_station_scenery_stays_outside_the_paved_turning_space(self):
+        for key in ("short", "medium", "long"):
+            with self.subTest(route=key):
+                _, sim = build_delivery(key)
+                road = sim.road
+                centers = sim.delivery.start_m, sim.delivery.end_m
+                deepest_m, station_m = 0.0, 0.0
+                for face in delivery_station_faces(road, sim.delivery, _Face):
+                    if face.depth_bias == -0.28:
+                        continue  # Painted pavement guides intentionally sit inside the road.
+                    near = min(centers, key=lambda s: hypot(
+                        road.at(s).x_m - face.vertices[0][0], road.at(s).y_m - face.vertices[0][1]))
+                    for first, second in zip(face.vertices, face.vertices[1:] + face.vertices[:1]):
+                        for weight in (0.0, 0.25, 0.5, 0.75):
+                            x, y, z = (a + weight * (b - a) for a, b in zip(first, second))
+                            projection = road.project(x, y, near_station_m=near)
+                            if not -0.02 < z - projection.point.z_m < 5.0:
+                                continue
+                            right, left = road.bounds(projection.point.s_m)
+                            intrusion_m = min(projection.lateral_m - right, left - projection.lateral_m)
+                            if intrusion_m > deepest_m:
+                                deepest_m, station_m = intrusion_m, projection.point.s_m
+                self.assertLessEqual(deepest_m, 0.07, f"station scenery enters the road at {station_m:.1f} m")
+
+    def test_delivery_bay_thresholds_mark_the_refuge_without_crossing_a_travel_lane(self):
+        _, sim = build_delivery("short")
+        road = sim.road
+        lower, upper = sim.delivery.station_zone(worksite=False)
+        zones = ((lower, upper, "#767052"),)
+        sections, _ = _road_scene(road, zones, terrain_backed=True, mark_bay_thresholds=True)
+        thresholds = [
+            (station, face) for station, faces in sections for face in faces
+            if face.color == QColor("#f5cf8d")
+        ]
+        self.assertEqual([station for station, _ in thresholds], [road.bay_start_m, road.bay_end_m])
+        practice_sections, _ = _road_scene(road, zones, terrain_backed=True)
+        self.assertFalse(any(face.color == QColor("#f5cf8d") for _, faces in practice_sections for face in faces))
+        for station, face in thresholds:
+            for x, y, _ in face.vertices:
+                projection = road.project(x, y, near_station_m=station)
+                right, _ = road.bounds(projection.point.s_m)
+                self.assertGreater(projection.lateral_m, right)
+                self.assertLess(projection.lateral_m, -projection.point.width_m / 2)
 
     def test_station_buildings_grow_from_supply_store_to_main_depot(self):
         for key, minimum_roof_span_m in (("short", 10.0), ("medium", 14.0), ("long", 21.0)):

@@ -92,7 +92,21 @@ def delivery_station_faces(road: "MountainRoad", route: "DeliveryRoute", face: "
             faces.append(face(section, QColor(color).darker(115)))
 
     def platform(start, end, width, depth, *, side):
-        box(start, end, .36, width, -.64, .08, "#92958c", side=side)
+        # Follow each change in the paved edge through the station widening.
+        # A single chord between the ends cuts across the turning apron.
+        segments = ceil((end - start) / 2.0)
+        stations = (start + (end - start) * i / segments for i in range(segments + 1))
+        sections = [tuple(edge_vertex(s, offset, height, side) for offset, height in (
+            (.36, .08), (width, .08), (.36, -.64), (width, -.64),
+        )) for s in stations]
+        paint = QColor("#92958c")
+        for near, far in zip(sections, sections[1:]):
+            faces.append(face((near[0], far[0], far[1], near[1]), paint.lighter(116)))
+            faces.append(face((near[2], far[2], far[0], near[0]), paint.lighter(106)))
+            faces.append(face((far[3], near[3], near[1], far[1]), paint.lighter(83)))
+        first, last = sections[0], sections[-1]
+        faces.append(face((first[3], first[2], first[0], first[1]), paint.lighter(95)))
+        faces.append(face((last[2], last[3], last[1], last[0]), paint.lighter(93)))
         for s in (start + 1.0, (start + end) / 2, end - 1.0):
             box(s - .58, s + .58, width * .65, width * .84, -depth, -.63, "#747e7c", side=side)
 
