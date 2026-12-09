@@ -65,6 +65,32 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.dialog.reject()
         self.assertIsNone(self.dialog.choice)
 
+    def test_lobby_can_start_bay_practice_in_the_selected_route_and_seat(self):
+        mode = getattr(self.dialog, "mode_input", None)
+        self.assertIsNotNone(mode, "The lobby must offer training on the Tianmen bay")
+        mode.setCurrentIndex(mode.findData(True))
+        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
+        self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
+        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("B"))
+        self.assertIn("会车湾", self.dialog.route_details.text())
+        self.assertEqual(self.dialog.continue_button.text(), "开始练习")
+        self.dialog.continue_button.click()
+        self.assertTrue(self.dialog.choice.bay_practice)
+        self.assertEqual((self.dialog.choice.route, self.dialog.choice.difficulty,
+                          self.dialog.choice.ai_truck), ("medium", "hard", "A"))
+
+    def test_local_room_preserves_practice_mode_after_returning_to_setup(self):
+        mode = getattr(self.dialog, "mode_input", None)
+        self.assertIsNotNone(mode, "The lobby must keep the practice mode in the room")
+        mode.setCurrentIndex(mode.findData(True))
+        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
+        self.dialog.continue_button.click()
+        room_id = self.dialog.room_input.currentData()
+        self.dialog.join_button.click()
+        self.dialog.prepare_setup()
+        self.assertIsNone(self.dialog.choice)
+        self.assertTrue(self.dialog.join_room(room_id).bay_practice)
+
 
 class TestMountainDeliveryView(unittest.TestCase):
     @classmethod

@@ -31,6 +31,7 @@ class ImpactState:
     _notice_s: float = 0.0
     _active_edge: str | None = None
     _active_vehicle: bool = False
+    collision_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -129,8 +130,9 @@ def _impact(
     # Normal kinetic energy drives the scale. A sideways scrape does less
     # damage than a square hit at the same vehicle speed.
     damage = 0.56 * closing_speed**2 * sqrt(mass_kg / LARGE_EMPTY_MASS_KG) * _DAMAGE_MULTIPLIER[difficulty]
-    return replace(state, contact=kind, _notice_s=0.50,
-                   health=state.health if repeated else max(0.0, state.health - damage))
+    health = state.health if repeated else max(0.0, state.health - damage)
+    return replace(state, contact=kind, _notice_s=0.50, health=health,
+                   collision_count=state.collision_count + int(health < state.health))
 
 
 def _resolve_boundary(

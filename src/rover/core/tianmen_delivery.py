@@ -43,6 +43,7 @@ DELIVERY_ROUTES = (
 
 def build_delivery(
     route: str, difficulty: str = "normal", ai_truck: TruckId | None = "B",
+    *, bay_practice: bool = False,
 ) -> tuple[TianmenScene, MountainTrafficSimulation]:
     """Open a mission while keeping the surveyed road and terrain in one coordinate system."""
     itinerary = next((option for option in DELIVERY_ROUTES if option.key == route), None)
@@ -58,7 +59,8 @@ def build_delivery(
         _bay_extra_width_m=_BAY_WIDTH_M,
     )
     return replace(scene, road=road), MountainTrafficSimulation(
-        road, ai_truck=ai_truck, transport_demo=True, delivery=itinerary, difficulty=Difficulty(difficulty),
+        road, ai_truck=ai_truck, bay_practice=bay_practice, transport_demo=True,
+        delivery=itinerary, difficulty=Difficulty(difficulty),
     )
 
 

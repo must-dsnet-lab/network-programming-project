@@ -101,6 +101,19 @@
 
 项目负责人确认本机基本流程和驾驶体验。Windows 本机自动复跑覆盖短途单人 A、单人 B、AB，以及中途和长途 AB。另验证了 A、B 分别先到湾区时的避让，以及 B 先到站时独立装货。加入引擎迁移基线导出后，Python 3.12、Qt 离屏的全量回归共 856 项通过。 [复现与测量](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission) · [引擎迁移基线](docs/mountain-engine-migration.md)
 
+<a id="mountain-pyside6-final"></a>
+
+#### PySide6 期末版分轮验收
+
+本轮沿用 PySide6 和天门山运输场景。每轮先做自动复跑，再由项目负责人亲自操作并确认，通过后进入下一轮。UE5 研究及迁移数据另行保留。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
+
+- [ ] **第 1 轮 · 会车练习与结果页。** 从当前 `--delivery` 大厅选择「会车练习」或「完整运输」，核对完成或失败结果、「重新练习」或「重开」及「返回大厅」。负责人实玩待验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
+- [ ] **第 2 轮 · 独立 Windows 三维包。** 交付双击启动的 PySide6 期末包，验证无开发环境启动和退出，实测同机双驾驶窗口的帧时间和行驶用时。
+- [ ] **第 3 轮 · 物理双机局域网。** 两台电脑各驾驶一辆车，在一台权威仿真主机上完成会车、倒车、驻车和两端装卸。验证 TLS 登录、签名 UDP 控制、分车遥测及任一端失联后的保护。
+- [ ] **第 4 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。
+- [ ] **第 5 轮 · 多会车湾。** 根据两车实际位置和行驶方向分配可达会车湾，保留谁先到湾口谁先进的规则。
+- [ ] **第 6 轮 · 观察席与受限接手。** 补齐观察入口、求助邀请和接手申请。车辆整车进会车湾、停稳并驻车后才允许交接。
+
 <a id="mountain-transport-history"></a>
 
 #### 三维开发历程与历史入口

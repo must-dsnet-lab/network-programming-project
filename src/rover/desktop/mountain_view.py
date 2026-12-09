@@ -819,6 +819,7 @@ class MountainWindow(QWidget):
         self._steering_tick_ns: int | None = None
         self._shared_clock = local_truck is not None
         self._delivery = simulation.delivery if isinstance(simulation, MountainTrafficSimulation) else None
+        self._delivery_practice = self._delivery is not None and simulation.bay_practice
         self._overhead = not self._delivery and (
             (self._is_tianmen and not self._coach)
             or (isinstance(simulation, MountainTrafficSimulation) and not self._shared_clock)
@@ -921,7 +922,10 @@ class MountainWindow(QWidget):
         name = f"{self._local_truck} 车驾驶"
         if driver and driver != self._local_truck:
             name += f" · {driver} 接班"
-        scene_name = "天门山运输" if self._delivery else "盘山便道"
+        if self._delivery_practice:
+            scene_name = "天门山会车练习"
+        else:
+            scene_name = "天门山运输" if self._delivery else "盘山便道"
         self.setWindowTitle(f"Rover · {scene_name} · {name}")
         self.setAccessibleName(f"{name}窗口")
 
@@ -931,6 +935,8 @@ class MountainWindow(QWidget):
         sim = self.simulation
         dt_s = _FRAME_MS / 1000
         if isinstance(sim, MountainTrafficSimulation):
+            if sim.delivery is not None and sim.delivery_result is not None:
+                return
             sim.step(self._driver_input("A", sim.vehicle("A").truck),
                      self._driver_input("B", sim.vehicle("B").truck), dt_s)
         else:
@@ -1130,14 +1136,12 @@ class MountainWindow(QWidget):
                     self._orbit_pitch = _CHASE_PITCH
                 self.update()
         elif key == Qt.Key.Key_R:
-            if not event.isAutoRepeat():
+            result_pending = self._delivery is not None and self.simulation.delivery_result is not None
+            if not event.isAutoRepeat() and not result_pending:
                 if self._shared_clock:
                     self.reset_requested.emit()
                 else:
-                    self.simulation.reset()
-                    self._reset_controls()
-                    if self._timer is not None:
-                        self._timer.reset_clock()
+                    self.reset()
         else:
             super().keyPressEvent(event)
             return
@@ -1146,6 +1150,8 @@ class MountainWindow(QWidget):
     def _is_transport_key(self, key: int) -> bool:
         sim = self.simulation
         if isinstance(sim, MountainSimulation):
+            return key == Qt.Key.Key_P
+        if self._delivery_practice:
             return key == Qt.Key.Key_P
         return (
             sim.transport_demo and key in _TRANSPORT_KEYS
@@ -1210,6 +1216,12 @@ class MountainWindow(QWidget):
         if self._shared_clock:
             self._update_driver_title()
         self.update()
+
+    def reset(self) -> None:
+        self.simulation.reset()
+        self._reset_controls()
+        if self._timer is not None:
+            self._timer.reset_clock()
 
     def focusOutEvent(self, event: QFocusEvent) -> None:
         self._clear_active_input()
@@ -1645,7 +1657,7 @@ class MountainWindow(QWidget):
                    _TRAFFIC_COLORS[self._local_truck], bold=True)
         self._text(painter, 39, height - 47, _STEERING_HINT, 12, "#a7bab5")
         if sim.transport_demo:
-            keys = "P 驻车/解除" if sim.returning else "P 驻车/解除   L 装卸"
+            keys = "P 驻车/解除" if sim.returning or self._delivery_practice else "P 驻车/解除   L 装卸"
             self._text(painter, width - 176, height - 47, keys, 12, "#f5c87f")
         if sim.round_trip and not sim.returning:
             keys = "H 换班   T 辅助掉头" if self._local_truck == "A" else "T 辅助掉头"
@@ -1667,7 +1679,7 @@ class MountainWindow(QWidget):
         half_length = truck.dimensions.length_m / 2
         beyond_bay = (truck.s_m - half_length > sim.road.bay_end_m if uphill
                       else truck.s_m + half_length < sim.road.bay_start_m)
-        phase = None if beyond_bay else sim.passing_phase
+        phase = None if beyond_bay and not self._delivery_practice else sim.passing_phase
 
         self._panel(painter, QRectF(22, 22, 190, 144))
         self._text(painter, 38, 49, f"本车 {truck_id}", 19, _TRAFFIC_COLORS[truck_id], bold=True)
@@ -1695,9 +1707,14 @@ class MountainWindow(QWidget):
             remaining = destination.remaining_m
             gap = "<0.1 m" if remaining < 0.1 else f"{remaining:.1f} m"
             distance = f"整车还差 {gap}"
-        self._text(painter, left + 16, 72, f"{station} · {distance}", 13)
+        destination_label = (
+            f"{self._delivery.label} · 会车练习" if self._delivery_practice else f"{station} · {distance}"
+        )
+        self._text(painter, left + 16, 72, destination_label, 13)
         action, detail = self._transport_guidance(sim, vehicle, destination, phase)
-        complete = action in ("首程完成", "整轮完成", "到站待卸", "运输完成", "已卸货", "已装货")
+        complete = action in (
+            "首程完成", "整轮完成", "到站待卸", "运输完成", "会车练习完成", "已卸货", "已装货",
+        )
         self._text(painter, left + 16, 111, action, 20, green if complete else amber, bold=True)
         if detail:
             self._text(painter, left + 16, 140, detail, 12, muted)
@@ -1723,7 +1740,8 @@ class MountainWindow(QWidget):
     def _draw_delivery_progress(
         self, painter: QPainter, sim: MountainTrafficSimulation, left: float, phase: BayPassingPhase | None,
     ) -> None:
-        self._text(painter, left + 16, 48, f"{self._delivery.label}进度", 15, bold=True)
+        header = "会车练习" if self._delivery_practice else f"{self._delivery.label}进度"
+        self._text(painter, left + 16, 48, header, 15, bold=True)
         self._text(painter, left + 128, 48, "耐久", 12, "#a7bab5")
         for index, (seat, (_, cargo_action, _)) in enumerate(_STATIONS.items()):
             vehicle = sim.vehicle(seat)
@@ -1734,7 +1752,12 @@ class MountainWindow(QWidget):
             status = "✓" if vehicle.cargo_serviced else "×" if health == 0 else "○"
             who = " · AI" if sim.ai_truck == seat else ""
             color = "#d89780" if health <= 25 else _TRAFFIC_COLORS[seat]
-            action = f"已{cargo_action}" if vehicle.cargo_serviced else cargo_action
+            if self._delivery_practice:
+                action = "接近"
+                if sim.yielding_truck is not None:
+                    action = "让行" if sim.yielding_truck == seat else "通行"
+            else:
+                action = f"已{cargo_action}" if vehicle.cargo_serviced else cargo_action
             self._text(painter, left + 16, y, f"{status} {seat} {action}{who}", 12, color)
             self._text(painter, left + 128, y, f"{health:.0f}%", 12, color)
             track = QRectF(left + 16, y + 5, 158, 5)
@@ -1861,13 +1884,16 @@ class MountainWindow(QWidget):
         seat = self._local_truck
         peer = "B" if seat == "A" else "A"
         action = _STATIONS[seat][1]
+        if self._delivery_practice and sim.delivery_result is not None and sim.delivery_result.succeeded:
+            return "会车练习完成", "两车已安全通过会车湾"
         if sim.transport_complete:
             return "运输完成", "A 已卸货，B 已回站装货"
         if any(sim.vehicle(truck_id).collision for truck_id in _STATIONS):
-            return "运输失败 · 按 R 重开", "车辆耐久耗尽"
+            mode = "练习" if self._delivery_practice else "运输"
+            return f"{mode}失败", "车辆耐久耗尽"
         if vehicle.cargo_serviced:
             return f"已{action}", f"等待 {peer} 车完成站点作业"
-        if destination.ready:
+        if destination.ready and not self._delivery_practice:
             if vehicle.truck.speed_mps > 0.0:
                 return "按空格停稳", "停稳后按 P 驻车"
             if not vehicle.parking_brake:
@@ -1879,12 +1905,16 @@ class MountainWindow(QWidget):
         depart = "按 P 解除驻车" if vehicle.parking_brake else f"沿路{direction}"
         if phase is BayPassingPhase.WAITING:
             distance = sim.road.bay_start_m - station if seat == "A" else station - sim.road.bay_end_m
+            if self._delivery_practice and vehicle.parking_brake and sim.yielding_truck is None:
+                return depart, "低速接近会车湾"
             if distance > 45.0:
                 return depart, f"距会车湾约 {distance:.0f} 米"
             if sim.yielding_truck is None:
                 return "接近会车湾", "先到入口的一车入湾"
             if sim.yielding_truck == seat:
                 return "驶入谷侧会车湾", "整车入湾停稳后按 P 驻车"
+            if self._delivery_practice and distance <= 0.0:
+                return "请退回湾前", "让行车驻车后再低速通过"
             return f"湾前等 {peer} 车入湾", "收到通行提示后再经过"
         if phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
             if sim.yielding_truck == seat:
@@ -1894,7 +1924,9 @@ class MountainWindow(QWidget):
         if phase is BayPassingPhase.READY_TO_MERGE and sim.yielding_truck == seat:
             title = "按 P 解除驻车后出湾" if vehicle.parking_brake else "低速并回主路"
             return title, "确认通道后驶离会车湾"
-        return depart, "整车进站后停稳并驻车"
+        if self._delivery_practice and phase is BayPassingPhase.READY_TO_MERGE:
+            return "已通过会车湾", f"等待 {peer} 车并回主路"
+        return depart, "沿当前车道低速接近会车湾" if self._delivery_practice else "整车进站后停稳并驻车"
 
     def _draw_view_keys(self, painter: QPainter, labels: tuple[str, ...]) -> None:
         for index, label in enumerate(labels):
@@ -2013,6 +2045,8 @@ class _TwoTruckWindows(QObject):
         if not (a.isVisible() or b.isVisible()):
             self._timer.stop()
             return
+        if self.simulation.delivery is not None and self.simulation.delivery_result is not None:
+            return
         stopped = MountainDriveInput(0, 1, 0)
         a_controls = a._driver_input("A", self.simulation.vehicle("A").truck) if a.isVisible() else stopped
         b_controls = b._driver_input("B", self.simulation.vehicle("B").truck) if b.isVisible() else stopped
@@ -2025,6 +2059,12 @@ class _TwoTruckWindows(QObject):
         for window in self.windows:
             window._reset_controls()
         self._timer.reset_clock()
+
+    def close(self) -> None:
+        self._timer.stop()
+        for window in self.windows:
+            window.close()
+            window.deleteLater()
 
 
 def show_two_truck_windows(

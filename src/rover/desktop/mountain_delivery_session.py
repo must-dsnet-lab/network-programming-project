@@ -1,0 +1,118 @@
+"""Run a Tianmen lobby and present one result for each shared simulation."""
+
+import sys
+
+from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtWidgets import QApplication
+
+from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
+from rover.desktop.mountain_delivery_result import DeliveryResultDialog
+from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
+
+
+class DeliverySession(QObject):
+    def __init__(self, app: QApplication, *, animate: bool = True) -> None:
+        super().__init__(app)
+        self._app = app
+        self._animate = animate
+        self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        self.launcher.accepted.connect(self._start_drive)
+        self.launcher.rejected.connect(app.quit)
+        self.drive = None
+        self.result_dialog = None
+        self._result_timer = QTimer(self)
+        self._result_timer.setInterval(100)
+        self._result_timer.timeout.connect(self.show_result_if_ready)
+        app.lastWindowClosed.connect(self._quit_if_drive_closed)
+
+    def _start_drive(self) -> None:
+        choice = self.launcher.choice
+        if choice is None or self.drive is not None:
+            return
+        scene, simulation = build_delivery(
+            choice.route, choice.difficulty, choice.ai_truck, bay_practice=choice.bay_practice,
+        )
+        if choice.two_windows:
+            self.drive = show_two_truck_windows(
+                simulation, tianmen=scene, focus_truck=choice.host_truck, animate=self._animate,
+            )
+        else:
+            self.drive = MountainWindow(simulation, tianmen=scene, animate=self._animate)
+            self.drive.show()
+        self._result_timer.start()
+
+    def _windows(self) -> tuple[MountainWindow, ...]:
+        if self.drive is None:
+            return ()
+        if isinstance(self.drive, MountainWindow):
+            return (self.drive,)
+        return self.drive.windows
+
+    def show_result_if_ready(self) -> None:
+        if self.drive is None or self.result_dialog is not None:
+            return
+        result = self.drive.simulation.delivery_result
+        if result is None:
+            return
+        windows = self._windows()
+        parent = next((window for window in windows if window.isActiveWindow()), None)
+        if parent is None:
+            parent = next((window for window in windows if window.isVisible()), None)
+        if parent is None:
+            return
+        self._result_timer.stop()
+        self.result_dialog = DeliveryResultDialog(result, parent)
+        self.result_dialog.finished.connect(self._finish_result)
+        self.result_dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        self.result_dialog.show()
+
+    def _finish_result(self) -> None:
+        dialog = self.result_dialog
+        self.result_dialog = None
+        dialog.deleteLater()
+        if dialog.action == "retry":
+            self.drive.reset()
+            for window in self._windows():
+                if not window.isVisible():
+                    window.show()
+            self._result_timer.start()
+        else:
+            self._close_drive()
+            self.launcher.prepare_setup()
+            self.launcher.show()
+
+    def _quit_if_drive_closed(self) -> None:
+        if self.drive is not None and not any(window.isVisible() for window in self._windows()):
+            self._app.quit()
+
+    def _close_drive(self) -> None:
+        self._result_timer.stop()
+        drive = self.drive
+        self.drive = None
+        if drive is not None:
+            drive.close()
+            drive.deleteLater()
+
+    def dispose(self) -> None:
+        self._app.lastWindowClosed.disconnect(self._quit_if_drive_closed)
+        if self.result_dialog is not None:
+            self.result_dialog.finished.disconnect(self._finish_result)
+            self.result_dialog.close()
+            self.result_dialog = None
+        self._close_drive()
+        self.launcher.rejected.disconnect(self._app.quit)
+        self.launcher.close()
+        self.launcher.deleteLater()
+        self.deleteLater()
+
+
+def run_delivery_app() -> int:
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(False)
+    session = DeliverySession(app)
+    session.launcher.show()
+    try:
+        return app.exec()
+    finally:
+        session.dispose()
