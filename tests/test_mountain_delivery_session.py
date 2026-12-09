@@ -20,10 +20,10 @@ class TestDeliverySession(unittest.TestCase):
         self.addCleanup(session.dispose)
         lobby = session.launcher
         lobby.show()
+        QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
         lobby.role_input.setCurrentIndex(lobby.role_input.findData("AB"))
         lobby.continue_button.click()
         room_id = lobby.room_input.currentData()
-        lobby.join_button.click()
         drive = session.drive
         self.assertEqual(len(drive.windows), 2)
         simulation = drive.simulation
@@ -58,12 +58,36 @@ class TestDeliverySession(unittest.TestCase):
         session.result_dialog.lobby_button.click()
         self.assertIsNone(session.drive)
         self.assertTrue(lobby.isVisible())
+        self.assertTrue(lobby.lan_button.isVisible())
+        self.assertFalse(lobby.route_input.isVisible())
         self.assertIsNotNone(lobby.join_room(room_id))
+
+    def test_closing_last_local_window_returns_to_mode_selection(self):
+        session = DeliverySession(self.app, animate=False)
+        self.addCleanup(session.dispose)
+        lobby = session.launcher
+        lobby.show()
+        QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
+        lobby.role_input.setCurrentIndex(lobby.role_input.findData("AB"))
+        QTest.mouseClick(lobby.continue_button, Qt.MouseButton.LeftButton)
+        first, second = session.drive.windows
+        self.assertIn("本机双窗", first.windowTitle())
+        first.close()
+        self.app.processEvents()
+        self.assertFalse(lobby.isVisible())
+        self.assertTrue(second.isVisible())
+
+        second.close()
+        self.app.processEvents()
+        self.assertIsNone(session.drive)
+        self.assertTrue(lobby.local_button.isVisible())
+        self.assertTrue(lobby.lan_button.isVisible())
 
     def test_visible_fatal_impact_finishes_before_result_opens(self):
         session = DeliverySession(self.app, animate=False)
         self.addCleanup(session.dispose)
         session.launcher.show()
+        QTest.mouseClick(session.launcher.local_button, Qt.MouseButton.LeftButton)
         session.launcher.continue_button.click()
         window = session.drive
         sim = window.simulation

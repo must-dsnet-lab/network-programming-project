@@ -1139,6 +1139,7 @@ def _truck_faces(
 
 class MountainWindow(QWidget):
     reset_requested = Signal()
+    closed = Signal()
 
     def __init__(
         self, simulation: MountainSimulation | MountainTrafficSimulation, *, animate: bool = True,
@@ -1296,7 +1297,10 @@ class MountainWindow(QWidget):
         if driver and driver != self._local_truck:
             name += f" · {driver} 接班"
         scene_name = "天门山运输" if self._delivery else "盘山便道"
-        self.setWindowTitle(f"Rover · {scene_name} · {name}")
+        mode = ""
+        if self._delivery:
+            mode = " · 本机双窗" if self._shared_clock else " · 本机驾驶"
+        self.setWindowTitle(f"Rover · {scene_name} · {name}{mode}")
         self.setAccessibleName(f"{name}窗口")
 
     def advance_frame(self) -> None:
@@ -1632,6 +1636,8 @@ class MountainWindow(QWidget):
             self._clear_active_input()
             self.simulation.halt(self._local_truck)
         super().closeEvent(event)
+        if event.isAccepted():
+            self.closed.emit()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if self._overhead and self._tianmen_overview_points and event.button() in (

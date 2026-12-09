@@ -12,7 +12,7 @@ from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, _Driver
-from rover.desktop.mountain_lan_session import DeliveryLanSession
+from rover.desktop.mountain_lan_session import DeliveryLanSession, _RoomDialog
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
 from tests.qt_fixture import dispose_widget
 
@@ -90,6 +90,40 @@ class TestMountainLanWindow(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_lan_host_settings_are_independent_and_hidden_for_joiners(self):
+        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        self.addCleanup(dispose_widget, launcher)
+        launcher.route_input.setCurrentIndex(launcher.route_input.findData("long"))
+        launcher.difficulty_input.setCurrentIndex(launcher.difficulty_input.findData("hard"))
+
+        dialog = _RoomDialog(launcher)
+        self.addCleanup(dispose_widget, dialog)
+        dialog.show()
+        self.assertTrue(dialog.create_choice.isChecked())
+        self.assertTrue(dialog.route_input.isVisible())
+        self.assertEqual(dialog.route_input.currentData(), "short")
+        self.assertEqual(dialog.difficulty_input.currentData(), "normal")
+        self.assertFalse(dialog.credential.isVisible())
+
+        dialog.route_input.setCurrentIndex(dialog.route_input.findData("medium"))
+        QTest.mouseClick(dialog.join_choice, Qt.MouseButton.LeftButton)
+        self.assertTrue(dialog.join_choice.isChecked())
+        self.assertFalse(dialog.route_input.isVisible())
+        self.assertFalse(dialog.difficulty_input.isVisible())
+        self.assertFalse(dialog.host_address.isVisible())
+        self.assertTrue(dialog.room_address.isVisible())
+        self.assertTrue(dialog.credential.isVisible())
+        self.assertTrue(dialog.ca.isVisible())
+
+        QTest.mouseClick(dialog.create_choice, Qt.MouseButton.LeftButton)
+        self.assertEqual(dialog.route_input.currentData(), "medium")
+        self.assertEqual(launcher.route_input.currentData(), "long")
+        dialog.host_address.setEditText("127.0.0.1")
+        QTest.mouseClick(dialog.confirm_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(dialog.config.host, "127.0.0.1")
+        self.assertEqual(dialog.host_options.route, "medium")
+        self.assertEqual(dialog.host_options.difficulty, "normal")
+
     def test_window_requests_parking_and_waits_for_host_to_change_replica(self):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         session = DeliveryLanSession(launcher, "software")
@@ -107,6 +141,7 @@ class TestMountainLanWindow(unittest.TestCase):
         session.connection = peer
         session._poll()
         window = session.window
+        self.assertIn("局域网联机", window.windowTitle())
         QTest.keyClick(window, Qt.Key.Key_P)
         peer.request_action.assert_called_once_with("park")
         self.assertTrue(window.simulation.vehicle("B").parking_brake)

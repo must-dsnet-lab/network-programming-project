@@ -32,9 +32,30 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.dialog = DeliveryLaunchDialog(_ROUTES)
         self.addCleanup(dispose_widget, self.dialog)
 
+    def test_home_separates_local_setup_from_lan_entry(self):
+        self.dialog.show()
+        self.assertTrue(self.dialog.local_button.isVisible())
+        self.assertTrue(self.dialog.lan_button.isVisible())
+        self.assertFalse(self.dialog.role_input.isVisible())
+        self.assertFalse(self.dialog.route_input.isVisible())
+
+        QTest.mouseClick(self.dialog.local_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.dialog.role_input.isVisible())
+        self.assertTrue(self.dialog.route_input.isVisible())
+        self.assertFalse(self.dialog.lan_button.isVisible())
+        QTest.mouseClick(self.dialog.mode_back_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.dialog.lan_button.isVisible())
+        self.assertFalse(self.dialog.route_input.isVisible())
+
+    def _open_local(self):
+        self.dialog.prepare_setup()
+        self.dialog.show()
+        QTest.mouseClick(self.dialog.local_button, Qt.MouseButton.LeftButton)
+
     def test_player_can_drive_either_truck_with_the_other_assigned_to_ai(self):
         for player, ai in (("A", "B"), ("B", "A")):
             with self.subTest(player=player):
+                self._open_local()
                 self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
                 self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
                 self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData(player))
@@ -42,32 +63,30 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
                 self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
                 self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", ai, player))
 
-    def test_creating_local_room_requires_other_seat_to_join(self):
+    def test_same_machine_two_windows_start_directly_without_a_join_step(self):
+        self._open_local()
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
         self.dialog.host_input.setCurrentIndex(self.dialog.host_input.findData("B"))
         self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("easy"))
-        self.dialog.continue_button.click()
-        self.assertEqual(self.dialog.result(), QDialog.DialogCode.Rejected)
-        self.assertIsNone(self.dialog.choice)
-        self.assertIn("短途", self.dialog.room_details.text())
-        self.assertIn("简单", self.dialog.room_details.text())
-        self.assertIn("B", self.dialog.room_details.text())
-        self.assertIn("A", self.dialog.join_button.text())
-        self.dialog.join_button.click()
+        self.assertEqual(self.dialog.continue_button.text(), "启动同机双窗")
+        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
         self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(self.dialog.choice, DeliveryChoice("short", "easy", None, "B"))
 
-    def test_back_from_room_allows_changing_route_before_a_new_launch(self):
+    def test_back_from_config_list_allows_changing_route_before_launch(self):
+        self._open_local()
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
-        self.dialog.continue_button.click()
-        self.dialog.back_button.click()
+        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
+        self._open_local()
+        QTest.mouseClick(self.dialog.room_list_button, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(self.dialog.back_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.dialog.route_input.isVisible())
         self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
-        self.dialog.continue_button.click()
-        self.assertIn("长途", self.dialog.room_details.text())
-        self.dialog.reject()
-        self.assertIsNone(self.dialog.choice)
+        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(self.dialog.choice.route, "long")
 
     def test_lobby_starts_transport_directly_for_selected_route_and_seat(self):
+        self._open_local()
         options = [
             combo.itemText(index)
             for combo in self.dialog.findChildren(QComboBox)
@@ -83,12 +102,12 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", "A", "B"))
 
     def test_local_room_preserves_transport_settings_after_returning_to_setup(self):
+        self._open_local()
         self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
         self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
         self.dialog.continue_button.click()
         room_id = self.dialog.room_input.currentData()
-        self.dialog.join_button.click()
         self.dialog.prepare_setup()
         self.assertIsNone(self.dialog.choice)
         self.assertEqual(self.dialog.join_room(room_id), DeliveryChoice("long", "hard", None))

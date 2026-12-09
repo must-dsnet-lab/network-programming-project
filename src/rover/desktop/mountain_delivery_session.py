@@ -27,14 +27,13 @@ class DeliverySession(QObject):
         self._result_timer = QTimer(self)
         self._result_timer.setInterval(100)
         self._result_timer.timeout.connect(self.show_result_if_ready)
-        app.lastWindowClosed.connect(self._quit_if_drive_closed)
 
     def _open_lan(self) -> None:
         if self._lan is None:
             from rover.desktop.mountain_lan_session import DeliveryLanSession
 
             self._lan = DeliveryLanSession(self.launcher, self._render_backend)
-            self._lan.finished.connect(self.launcher.show)
+            self._lan.finished.connect(self._show_lobby)
         self._lan.open()
 
     def _start_drive(self) -> None:
@@ -51,6 +50,8 @@ class DeliverySession(QObject):
             self.drive = MountainWindow(simulation, tianmen=scene, animate=self._animate,
                                         render_backend=self._render_backend)
             self.drive.show()
+        for window in self._windows():
+            window.closed.connect(self._on_drive_window_closed)
         self._result_timer.start()
 
     def _windows(self) -> tuple[MountainWindow, ...]:
@@ -92,29 +93,44 @@ class DeliverySession(QObject):
             self._result_timer.start()
         else:
             self._close_drive()
-            self.launcher.prepare_setup()
-            self.launcher.show()
+            self._show_lobby()
 
-    def _quit_if_drive_closed(self) -> None:
-        if self.drive is not None and not any(window.isVisible() for window in self._windows()):
-            self._app.quit()
+    def _show_lobby(self) -> None:
+        self.launcher.prepare_setup()
+        self.launcher.show()
+
+    def _on_drive_window_closed(self) -> None:
+        closing_drive = self.drive
+        if closing_drive is not None:
+            QTimer.singleShot(0, lambda: self._return_from_closed_drive(closing_drive))
+
+    def _return_from_closed_drive(self, closing_drive) -> None:
+        if self.drive is closing_drive and not any(window.isVisible() for window in self._windows()):
+            self._close_result()
+            self._close_drive()
+            self._show_lobby()
 
     def _close_drive(self) -> None:
         self._result_timer.stop()
         drive = self.drive
+        for window in self._windows():
+            window.closed.disconnect(self._on_drive_window_closed)
         self.drive = None
         if drive is not None:
             drive.close()
             drive.deleteLater()
 
+    def _close_result(self) -> None:
+        result, self.result_dialog = self.result_dialog, None
+        if result is not None:
+            result.finished.disconnect(self._finish_result)
+            result.close()
+            result.deleteLater()
+
     def dispose(self) -> None:
-        self._app.lastWindowClosed.disconnect(self._quit_if_drive_closed)
         if self._lan is not None:
             self._lan.close(wait=True, notify=False)
-        if self.result_dialog is not None:
-            self.result_dialog.finished.disconnect(self._finish_result)
-            self.result_dialog.close()
-            self.result_dialog = None
+        self._close_result()
         self._close_drive()
         self.launcher.rejected.disconnect(self._app.quit)
         self.launcher.close()

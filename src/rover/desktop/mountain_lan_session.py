@@ -9,14 +9,14 @@ from shutil import copyfile
 from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressDialog, QPushButton, QSpinBox, QVBoxLayout,
 )
 
 from rover.core.mountain_traffic import TransportAction
-from rover.core.tianmen_delivery import build_delivery
+from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.appearance import desktop_font
-from rover.desktop.mountain_delivery_launch import _STYLE
+from rover.desktop.mountain_delivery_launch import _DIFFICULTIES, _STYLE
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
 from rover.desktop.mountain_lan_client import DEFAULT_LAN_PORT, DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost
 from rover.desktop.mountain_view import MountainWindow, RenderBackend
@@ -26,23 +26,43 @@ from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot
 class _RoomDialog(QDialog):
     def __init__(self, parent) -> None:
         super().__init__(parent)
-        self.setWindowTitle("局域网运输")
+        self.setWindowTitle("局域网联机")
         self.setMinimumWidth(475)
         self.setFont(desktop_font(14))
-        self.setStyleSheet(_STYLE + "QLineEdit, QSpinBox { padding: 5px; }")
+        self.setStyleSheet(_STYLE + """
+QLineEdit, QSpinBox { background: #203235; color: #edf1e7; padding: 5px;
+    border: 1px solid #526660; border-radius: 5px; }
+QLineEdit:focus, QSpinBox:focus { border-color: #d6aa66; }
+QComboBox QLineEdit { border: 0; padding: 0; }
+QCheckBox { color: #e8eddf; }
+""")
         self.config = None
         self.host_options = None
-        self.mode = QComboBox()
-        self.mode.addItem("创建房间", True)
-        self.mode.addItem("按地址加入", False)
-        self.address = QComboBox()
-        self.address.setEditable(True)
-        self.address.lineEdit().setPlaceholderText("房主在局域网中的 IPv4 地址")
+        self.create_choice = QPushButton("创建房间", checkable=True)
+        self.join_choice = QPushButton("加入队友", checkable=True)
+        modes = QButtonGroup(self)
+        modes.addButton(self.create_choice)
+        modes.addButton(self.join_choice)
+        self.create_choice.setChecked(True)
+        mode_buttons = QHBoxLayout()
+        mode_buttons.addWidget(self.create_choice)
+        mode_buttons.addWidget(self.join_choice)
+
+        self.route_input = QComboBox()
+        for route in DELIVERY_ROUTES:
+            self.route_input.addItem(route.label, route.key)
+        self.difficulty_input = QComboBox()
+        for key, label in _DIFFICULTIES.items():
+            self.difficulty_input.addItem(label, key)
+        self.difficulty_input.setCurrentIndex(self.difficulty_input.findData("normal"))
+        self.host_address = QComboBox(editable=True)
+        self.host_address.lineEdit().setPlaceholderText("选择这台电脑的局域网 IPv4")
         for entry in QNetworkInterface.allAddresses():
             if entry.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol and not entry.isLoopback():
-                self.address.addItem(entry.toString())
-        if self.address.count() != 1:
-            self.address.setEditText("")
+                self.host_address.addItem(entry.toString())
+        if self.host_address.count() != 1:
+            self.host_address.setEditText("")
+        self.room_address = QLineEdit(placeholderText="填邀请中的房主 IPv4")
         self.port = QSpinBox()
         self.port.setRange(1024, 65532)
         self.port.setValue(DEFAULT_LAN_PORT)
@@ -59,39 +79,47 @@ class _RoomDialog(QDialog):
         ca_path.addWidget(browse)
         self.reset_fault = QCheckBox("重连时显式复位本车")
         self.form = QFormLayout()
-        for label, widget in (("操作", self.mode), ("房主 IPv4", self.address), ("房间基准端口", self.port),
-                              ("驾驶座位", self.seat), ("座位凭据", self.credential)):
+        for label, widget in (("路线", self.route_input), ("难度", self.difficulty_input),
+                              ("本机 IPv4", self.host_address), ("房主 IPv4", self.room_address),
+                              ("房间基准端口", self.port), ("驾驶座位", self.seat), ("座位凭据", self.credential)):
             self.form.addRow(label, widget)
         self.form.addRow("公开 CA 证书", ca_path)
         self.form.addRow("", self.reset_fault)
+        self._create_rows = (self.route_input, self.difficulty_input, self.host_address)
+        self._join_rows = (self.room_address, self.credential, ca_path, self.reset_fault)
         self.details = QLabel(objectName="details", wordWrap=True)
         self.error = QLabel(wordWrap=True)
         self.error.setStyleSheet("color: #ffc77f")
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("连接")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        self.confirm_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.confirm_button.setObjectName("primary")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("返回模式选择")
         buttons.accepted.connect(self._connect)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
-        layout.addLayout(self.form)
+        layout.addLayout(mode_buttons)
         layout.addWidget(self.details)
+        layout.addLayout(self.form)
         layout.addWidget(self.error)
         layout.addWidget(buttons)
-        self.mode.currentIndexChanged.connect(self._update_mode)
+        self.create_choice.clicked.connect(self._update_mode)
+        self.join_choice.clicked.connect(self._update_mode)
         self._update_mode()
 
     def _update_mode(self) -> None:
-        hosting = self.mode.currentData()
-        for row in (4, 5, 6):
-            self.form.setRowVisible(row, not hosting)
-        lobby = self.parent()
+        hosting = self.create_choice.isChecked()
+        for field in self._create_rows:
+            self.form.setRowVisible(field, hosting)
+        for field in self._join_rows:
+            self.form.setRowVisible(field, not hosting)
+        self.confirm_button.setText("创建房间" if hosting else "加入房间")
         if hosting:
-            self.details.setText(f"{lobby.route_input.currentText()} · {lobby.difficulty_input.currentText()}\n"
-                                 "房间建立后，向另一位驾驶员发放加入信息与公开 CA。")
+            self.details.setText("选好路线和难度，创建后把邀请信息与公开 CA 发给队友。")
         else:
-            self.address.setEditText("")
-            self.details.setText("限同一局域网。路线和难度由房主设定。")
+            self.details.setText("使用队友发来的邀请和公开 CA，路线和难度由房主设置。")
         self.error.clear()
+        self.error.hide()
+        (self.route_input if hosting else self.room_address).setFocus()
 
     def _browse_ca(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "选择房主的公开 CA", filter="证书文件 (*.pem *.crt);;所有文件 (*)")
@@ -99,13 +127,14 @@ class _RoomDialog(QDialog):
             self.ca.setText(path)
 
     def _connect(self) -> None:
-        hosting = self.mode.currentData()
+        hosting = self.create_choice.isChecked()
+        address = self.host_address.currentText() if hosting else self.room_address.text()
         try:
             ca_file = None if hosting else Path(self.ca.text().strip())
             if ca_file is not None and not ca_file.is_file():
                 raise ValueError("请选择房主发来的公开 CA 证书。")
             self.config = DeliveryLanConfig(
-                self.address.currentText().strip(), self.port.value(), self.seat.currentData(), ca_file,
+                address.strip(), self.port.value(), self.seat.currentData(), ca_file,
                 token_urlsafe(18) if hosting else self.credential.text(), not hosting and self.reset_fault.isChecked(),
             )
             if hosting:
@@ -114,23 +143,22 @@ class _RoomDialog(QDialog):
                 store = Path(configured) if configured else Path(root) / "Rover" / "Tianmen" / "certificates"
                 if not store.is_absolute():
                     raise ValueError("ROVER_TIANMEN_CERTIFICATE_STORE 请填写证书存储绝对路径。")
-                lobby = self.parent()
-                self.host_options = DeliveryLanHost(lobby.route_input.currentData(),
-                                                     lobby.difficulty_input.currentData(),
+                self.host_options = DeliveryLanHost(self.route_input.currentData(),
+                                                     self.difficulty_input.currentData(),
                                                      store,
                                                      token_urlsafe(18))
         except ValueError as exc:
             self.error.setText(str(exc))
+            self.error.show()
             return
         self.accept()
 
 
 class _RemoteWindow(MountainWindow):
-    closed = Signal()
-
     def __init__(self, connection, sim, scene, backend):
         super().__init__(sim, local_truck=connection.config.seat, tianmen=scene, render_backend=backend)
         self.connection = connection
+        self.setWindowTitle(f"Rover · 天门山运输 · 局域网联机 · {connection.config.seat} 车驾驶")
         self.reset_requested.connect(lambda: self.connection.feedback.put("请返回大厅，由房主创建下一轮。"))
 
     def _transport_action(self, key):
@@ -140,7 +168,6 @@ class _RemoteWindow(MountainWindow):
     def closeEvent(self, event):
         self.connection.close()
         super().closeEvent(event)
-        self.closed.emit()
 
 
 class DeliveryLanSession(QObject):
@@ -170,7 +197,7 @@ class DeliveryLanSession(QObject):
         finally:
             dialog.deleteLater()
         self.progress = QProgressDialog("正在连接房间并验证身份…", "取消", 0, 0, self.launcher)
-        self.progress.setWindowTitle("局域网运输")
+        self.progress.setWindowTitle("局域网联机")
         self.progress.setWindowModality(Qt.WindowModality.WindowModal)
         self.progress.setAutoClose(False)
         self.progress.setMinimumDuration(0)
@@ -232,7 +259,7 @@ class DeliveryLanSession(QObject):
                 status = "保护停车"
             if status != self._other_status:
                 self._other_status = status
-                window.setWindowTitle(f"Rover · 天门山局域网运输 · {seat} 车驾驶 · {other} 车{status}")
+                window.setWindowTitle(f"Rover · 天门山运输 · 局域网联机 · {seat} 车驾驶 · {other} 车{status}")
         try:
             feedback = connection.feedback.get_nowait()
         except Empty:
@@ -242,7 +269,7 @@ class DeliveryLanSession(QObject):
                 window._transport_feedback = TransportAction(feedback)
             except ValueError:
                 notice = "本车暂无有效控制，请检查连接。" if feedback == "control_inactive" else feedback
-                window.setWindowTitle(f"Rover · {seat} 车驾驶 · {notice}")
+                window.setWindowTitle(f"Rover · 天门山运输 · 局域网联机 · {seat} 车驾驶 · {notice}")
             window.update()
         if sim.delivery_result is None:
             connection.submit_input(window._driver_input(seat, sim.vehicle(seat).truck))
@@ -254,7 +281,8 @@ class DeliveryLanSession(QObject):
             self.result.show()
 
     def _after_window_close(self) -> None:
-        QTimer.singleShot(0, self.close)
+        connection = self.connection
+        QTimer.singleShot(0, lambda: self.close() if self.connection is connection else None)
 
     def _show_invite(self) -> None:
         connection = self.connection
