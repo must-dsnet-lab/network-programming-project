@@ -1,5 +1,6 @@
 """Host or join an authoritative Tianmen delivery room in a local network."""
 
+from dataclasses import replace
 from os import environ
 from pathlib import Path
 from queue import Empty
@@ -11,7 +12,7 @@ from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
 )
 
 from rover.core.mountain_simulation import MountainDriveInput
@@ -20,17 +21,23 @@ from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.appearance import desktop_font
 from rover.desktop.mountain_delivery_launch import _DIFFICULTIES, _STYLE
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
-from rover.desktop.mountain_lan_client import DEFAULT_LAN_PORT, DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost
+from rover.desktop.mountain_lan_client import (
+    DEFAULT_LAN_PORT, DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, DeliveryLanRoom,
+)
 from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.mountain_view import MountainWindow, RenderBackend
 from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot
 
 
 _ROOM_IDLE = MountainDriveInput(0.0, 1.0, 0.0)
+_LEAVE_TIMEOUT_S = 2.5
+_ROOM_LIST_POLL_MS = 250
+_DRIVE_POLL_MS = 16
 
 
 class _RoomDialog(QDialog):
     requested = Signal()
+    return_requested = Signal()
 
     def __init__(self, parent) -> None:
         super().__init__(parent)
@@ -56,6 +63,16 @@ QCheckBox { color: #e8eddf; }
         mode_buttons = QHBoxLayout()
         mode_buttons.addWidget(self.create_choice)
         mode_buttons.addWidget(self.join_choice)
+
+        self.return_room = QComboBox()
+        self.return_button = QPushButton("返回我的房间")
+        self.return_button.clicked.connect(self.return_requested)
+        self._return_room_choices: tuple[tuple[str, DeliveryLanRoom], ...] = ()
+        return_row = QHBoxLayout()
+        return_row.addWidget(self.return_room, 1)
+        return_row.addWidget(self.return_button)
+        self.return_room.hide()
+        self.return_button.hide()
 
         self.route_input = QComboBox()
         for route in DELIVERY_ROUTES:
@@ -113,7 +130,7 @@ QCheckBox { color: #e8eddf; }
         self.error.setStyleSheet("color: #ffc77f")
         self._busy_fields = (*self._create_rows, self.join_method, self.invite_picker, self.room_address,
                              self.port, self.seat, self.credential, self.ca, browse, self.reset_fault,
-                             self.create_choice, self.join_choice)
+                             self.create_choice, self.join_choice, self.return_room, self.return_button)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.confirm_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.confirm_button.setObjectName("primary")
@@ -122,6 +139,7 @@ QCheckBox { color: #e8eddf; }
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
         layout.addLayout(mode_buttons)
+        layout.addLayout(return_row)
         layout.addWidget(self.details)
         layout.addLayout(self.form)
         layout.addWidget(self.error)
@@ -145,6 +163,23 @@ QCheckBox { color: #e8eddf; }
             selector.addItem(f"{seat} 车", seat)
         return selector
 
+    def set_return_rooms(self, choices: tuple[tuple[str, DeliveryLanRoom], ...]) -> None:
+        if choices == self._return_room_choices:
+            return
+        self._return_room_choices = choices
+        selected = self.return_room.currentData()
+        self.return_room.clear()
+        for label, room in choices:
+            self.return_room.addItem(label, room)
+        index = self.return_room.findData(selected)
+        if index >= 0:
+            self.return_room.setCurrentIndex(index)
+        self.return_room.setVisible(bool(choices))
+        self.return_button.setVisible(bool(choices))
+        self.form.setRowVisible(self.reset_fault, bool(choices) or self.join_choice.isChecked())
+        self.layout().activate()
+        self.adjustSize()
+
     def _update_mode(self) -> None:
         hosting = self.create_choice.isChecked()
         manual = not hosting and self.join_method.currentData() == "manual"
@@ -153,7 +188,7 @@ QCheckBox { color: #e8eddf; }
         for field in self._manual_rows:
             self.form.setRowVisible(field, manual)
         self.form.setRowVisible(self.join_method, not hosting)
-        self.form.setRowVisible(self.reset_fault, not hosting)
+        self.form.setRowVisible(self.reset_fault, not hosting or bool(self._return_room_choices))
         self.form.setRowVisible(self.invite_picker, not hosting and not manual)
         self.form.setRowVisible(self.invite_summary, not hosting and not manual and self.invitation is not None)
         self.confirm_button.setText("创建房间" if hosting else "加入房间")
@@ -233,11 +268,15 @@ QCheckBox { color: #e8eddf; }
 
 
 class _RemoteWindow(MountainWindow):
+    leave_requested = Signal()
+
     def __init__(self, connection, sim, scene, backend):
         self.connection = connection
         self.waiting = "正在等待队友加入"
         self.connection_error = ""
         self.allow_close = False
+        self.leaving = False
+        self.taking_back_seat = False
         self.notice = ""
         self.notice_until = 0.0
         super().__init__(sim, local_truck=connection.config.seat, tianmen=scene, render_backend=backend)
@@ -247,7 +286,7 @@ class _RemoteWindow(MountainWindow):
 
     def _transport_action(self, key):
         self._clear_active_input()
-        if not self.waiting and not self.connection_error:
+        if not (self.waiting or self.connection_error or self.leaving or self.taking_back_seat):
             self.connection.request_action("park" if key == Qt.Key.Key_P else "cargo")
 
     def show_notice(self, message: str) -> None:
@@ -256,8 +295,12 @@ class _RemoteWindow(MountainWindow):
         self.update()
 
     def _delivery_guidance(self, sim, vehicle, destination, phase):
+        if self.leaving:
+            return "正在退出房间", "等待房主确认"
         if self.connection_error and sim.delivery_result is None:
             return "房间连接已中断", self.connection_error
+        if self.taking_back_seat:
+            return "正在交还驾驶权", "车辆停稳并驻车后接手"
         if self.waiting:
             hint = "两个座位就绪后才能驾驶 · 关窗取消等待"
             return self.waiting, hint
@@ -265,17 +308,14 @@ class _RemoteWindow(MountainWindow):
             return self.notice, ""
         return super()._delivery_guidance(sim, vehicle, destination, phase)
 
-    @property
-    def can_leave_room(self) -> bool:
-        return (self.allow_close or bool(self.connection_error) or self.simulation.elapsed_s == 0.0
-                or self.simulation.delivery_result is not None)
-
     def closeEvent(self, event):
-        if not self.can_leave_room:
-            event.ignore()
-            self.show_notice("运输结束后才能退出")
+        if (self.allow_close or self.connection_error or self.simulation.elapsed_s == 0.0
+                or self.simulation.delivery_result is not None):
+            super().closeEvent(event)
             return
-        super().closeEvent(event)
+        event.ignore()
+        if not self.leaving:
+            self.leave_requested.emit()
 
 
 class DeliveryLanSession(QObject):
@@ -294,34 +334,61 @@ class DeliveryLanSession(QObject):
         self._peer_status = ""
         self._peer_was_connected = False
         self._waiting_for_invite = False
-        self._retired_rooms = []
+        self._leave_deadline: float | None = None
+        self._retired_rooms: dict[DeliveryLanRoom, DeliveryLanConfig] = {}
         self.timer = QTimer(self)
-        self.timer.setInterval(16)
         self.timer.timeout.connect(self._poll)
 
     def open(self) -> None:
         if self.dialog is not None or self.connection is not None:
             return
-        self._retired_rooms = [room for room in self._retired_rooms if not room.done.is_set()]
         self.dialog = _RoomDialog(self.launcher)
         self.dialog.setWindowModality(Qt.WindowModality.WindowModal)
         self.dialog.requested.connect(self._connect_room)
+        self.dialog.return_requested.connect(self._return_to_room)
         self.dialog.rejected.connect(self.close)
+        self._refresh_return_rooms()
         self.dialog.show()
+        self.timer.start(_ROOM_LIST_POLL_MS)
+
+    def _refresh_return_rooms(self) -> None:
+        self._retired_rooms = {room: config for room, config in self._retired_rooms.items() if not room.done.is_set()}
+        if self.dialog is not None:
+            self.dialog.set_return_rooms(tuple(
+                (f"{config.host}:{config.base_port} · {config.seat} 车", room)
+                for room, config in self._retired_rooms.items() if room.can_resume
+            ))
+
+    def _return_to_room(self) -> None:
+        dialog = self.dialog
+        if dialog is None or self.connection is not None:
+            return
+        room = dialog.return_room.currentData()
+        config = self._retired_rooms.get(room)
+        if config is None or not room.can_resume:
+            self._refresh_return_rooms()
+            dialog.show_status("该房间的运输已结束或房间已关闭。")
+            return
+        self._start_connection(replace(config, ca_file=room.ca_file, reset_fault=dialog.reset_fault.isChecked()))
 
     def _connect_room(self) -> None:
+        dialog = self.dialog
+        if dialog is not None and dialog.config is not None:
+            self._start_connection(dialog.config, dialog.host_options)
+
+    def _start_connection(self, config: DeliveryLanConfig, host: DeliveryLanHost | None = None) -> None:
         dialog = self.dialog
         if dialog is None or self.connection is not None:
             return
         try:
-            self.connection = DeliveryLanConnection(dialog.config, dialog.host_options)
+            self.connection = DeliveryLanConnection(config, host) if host is not None else DeliveryLanConnection(config)
         except ValueError as exc:
             dialog.show_status(str(exc))
             return
-        message = "正在创建房间并准备证书…" if dialog.host_options is not None else "正在连接房间并验证身份…"
+        message = "正在创建房间并准备证书…" if host is not None else "正在连接房间并验证身份…"
         dialog.set_busy(True, message)
         self.connection.start()
-        self.timer.start()
+        self.timer.start(_DRIVE_POLL_MS)
 
     def _dismiss_form(self) -> None:
         dialog, self.dialog = self.dialog, None
@@ -337,6 +404,7 @@ class DeliveryLanSession(QObject):
             connection.close()
             if self.dialog is not None:
                 self.dialog.set_busy(False, message)
+                self.timer.start(_ROOM_LIST_POLL_MS)
             return
         window = self.window
         window._clear_active_input()
@@ -349,6 +417,14 @@ class DeliveryLanSession(QObject):
     def _poll(self) -> None:
         connection = self.connection
         if connection is None:
+            self._refresh_return_rooms()
+            return
+        if self._leave_deadline is not None:
+            if connection.left_voluntarily.is_set():
+                self.close(keep_host_room=True)
+            elif connection.done.is_set() or monotonic() >= self._leave_deadline:
+                self.close(keep_host_room=True)
+                self._show_unconfirmed_leave()
             return
         view = connection.consume_snapshot()
         try:
@@ -358,6 +434,7 @@ class DeliveryLanSession(QObject):
                 apply_delivery_snapshot(sim, state)
                 self.window = _RemoteWindow(connection, sim, scene, self.backend)
                 self.window.closed.connect(self._after_window_close)
+                self.window.leave_requested.connect(self._begin_leave)
                 self._waiting_for_invite = connection.host is not None
                 self.window.show()
                 self.launcher.hide()
@@ -377,7 +454,7 @@ class DeliveryLanSession(QObject):
             return
         sim, seat = window.simulation, connection.config.seat
         if view is not None:
-            self._update_peer(view)
+            self._update_room_status(view)
             window._refresh_drive_frame(settled=sim.delivery_result is not None)
         if connection.done.is_set():
             self._connection_failed(connection.error or "房间连接已结束，请返回大厅。")
@@ -397,18 +474,31 @@ class DeliveryLanSession(QObject):
                 window.show_notice("本车暂无有效控制，请检查连接。" if feedback == "control_inactive" else feedback)
             window.update()
         if sim.delivery_result is None:
-            controls = (_ROOM_IDLE if window.waiting
+            controls = (_ROOM_IDLE if window.waiting or window.taking_back_seat
                         else window._driver_input(seat, sim.vehicle(seat).truck))
             connection.submit_input(controls)
         self._show_result()
 
-    def _update_peer(self, view: dict) -> None:
+    def _update_room_status(self, view: dict) -> None:
         window = self.window
         seat = self.connection.config.seat
         other = "B" if seat == "A" else "A"
+        own_state = view["controls"].get(seat, {})
+        taking_back_seat = own_state.get("left") is True and window.simulation.delivery_result is None
+        if taking_back_seat != window.taking_back_seat:
+            window._clear_active_input()
+            if not taking_back_seat and window.simulation.delivery_result is None:
+                window.show_notice("驾驶权已交还，按 P 解除驻车")
+        window.taking_back_seat = taking_back_seat
         state = view["controls"].get(other, {})
         connected = state.get("connected")
-        if connected:
+        left = state.get("left") is True
+        ai = state.get("ai") is True
+        window.simulation.ai_truck = other if ai else None
+        if left:
+            status = (f"队友已退出，AI 接管 {other} 车" if ai and window.simulation.delivery_result is None
+                      else "队友已退出房间")
+        elif connected:
             status = "队友车辆已保护停车" if state.get("fault_latched") else "队友已连接"
         elif self._peer_was_connected:
             status = "队友已退出房间" if window.simulation.delivery_result is not None else "队友连接已中断"
@@ -421,7 +511,7 @@ class DeliveryLanSession(QObject):
         if window.waiting and not waiting:
             window._clear_active_input()
         window.waiting = waiting
-        peer_left = self._peer_was_connected and not connected
+        peer_left = left or (self._peer_was_connected and not connected)
         self._peer_was_connected = self._peer_was_connected or bool(connected)
         if self._peer_status != status:
             self._peer_status = status
@@ -440,11 +530,32 @@ class DeliveryLanSession(QObject):
         self.result = DeliveryResultDialog(outcome, window)
         self.result.retry_button.hide()
         self.result.lobby_button.setText("退出房间")
+        if outcome.reason == "both_left":
+            self.result.layout().insertWidget(self.result.layout().count() - 1, QLabel("失败原因：两名驾驶员均已退出房间"))
         self._result_peer_status = QLabel("房间连接已中断" if window.connection_error else self._peer_status)
         self.result.layout().insertWidget(self.result.layout().count() - 1, self._result_peer_status)
         self.result.setWindowModality(Qt.WindowModality.WindowModal)
         self.result.finished.connect(self.close)
         self.result.show()
+
+    def _begin_leave(self) -> None:
+        connection = self.connection
+        window = self.window
+        if connection is None or window is None or self._leave_deadline is not None:
+            return
+        self._leave_deadline = monotonic() + _LEAVE_TIMEOUT_S
+        window.leaving = True
+        window._clear_active_input()
+        window.setWindowTitle(f"{window.room_title} · 正在退出房间")
+        window.update()
+        connection.submit_input(_ROOM_IDLE)
+        connection.leave()
+
+    def _show_unconfirmed_leave(self) -> None:
+        warning = QMessageBox(QMessageBox.Icon.Warning, "已返回大厅", "未收到房主的退出确认。请由队友核对房间状态。",
+                              QMessageBox.StandardButton.Ok, self.launcher)
+        warning.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        warning.open()
 
     def _after_window_close(self) -> None:
         connection = self.connection
@@ -547,17 +658,19 @@ class DeliveryLanSession(QObject):
             return
         status.setText("公开 CA 已保存。")
 
-    def close(self, *, wait: bool = False, notify: bool = True) -> None:
+    def close(self, *, wait: bool = False, notify: bool = True, keep_host_room: bool = False) -> None:
         connection, self.connection = self.connection, None
         window, self.window = self.window, None
         keep_room = bool(not wait and connection is not None and connection.room is not None and window is not None
-                         and window.simulation.delivery_result is not None)
+                         and (keep_host_room or window.simulation.delivery_result is not None
+                              or (window.connection_error and window.simulation.elapsed_s > 0.0)))
         self.timer.stop()
         had_form = self.dialog is not None
         self._dismiss_form()
         self._peer_status = ""
         self._peer_was_connected = False
         self._waiting_for_invite = False
+        self._leave_deadline = None
         self._result_peer_status = None
         if self.invite is not None:
             invite, self.invite = self.invite, None
@@ -571,12 +684,13 @@ class DeliveryLanSession(QObject):
             self.result = None
         if window is not None:
             window.closed.disconnect(self._after_window_close)
+            window.leave_requested.disconnect(self._begin_leave)
             window.allow_close = True
             window.close()
             window.deleteLater()
         if connection is not None:
             if keep_room:
-                self._retired_rooms.append(connection.room)
+                self._retired_rooms[connection.room] = connection.config
             connection.close(wait=wait, keep_room=keep_room)
         if wait:
             for room in self._retired_rooms:

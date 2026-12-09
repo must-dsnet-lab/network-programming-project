@@ -144,6 +144,9 @@ def _result(value: object, route_label: str) -> DeliveryResult | None:
     fields = _object(value)
     if fields.get("route_label") != route_label:
         raise ValueError("delivery result reports a different route")
+    reason = fields.get("reason")
+    if reason not in (None, "both_left"):
+        raise ValueError("unknown delivery result reason")
     results = []
     for seat, value in zip(_SEATS, _pair(fields.get("vehicles")), strict=True):
         record = _object(value)
@@ -156,6 +159,7 @@ def _result(value: object, route_label: str) -> DeliveryResult | None:
     return DeliveryResult(
         route_label, _bool(fields.get("succeeded")), _number(fields.get("elapsed_s"), 0),
         _number(fields.get("bay_wait_s"), 0), tuple(results), _seat(fields.get("falling_truck")),
+        reason,
     )
 
 

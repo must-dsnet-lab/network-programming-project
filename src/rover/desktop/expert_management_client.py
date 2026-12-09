@@ -206,6 +206,21 @@ class ExpertManagementClient:
             self._invalid_reply("invalid mountain delivery snapshot")
         return reply
 
+    def request_delivery_leave(self, session_id: str) -> dict[str, object]:
+        reply = self._exchange("mountain_leave", "mountain_leave_result", session_id=session_id)
+        accepted = reply.get("accepted")
+        if type(accepted) is not bool or (
+            reply.get("reason") is not None if accepted else not _nonblank_text(reply.get("reason"))
+        ):
+            self._invalid_reply("invalid mountain delivery leave result")
+        return reply
+
+    def request_delivery_resume(self, session_id: str, *, reset_fault: bool) -> dict[str, object]:
+        reply = self._action("mountain_resume", session_id, reset_fault=reset_fault)
+        if reply["accepted"] and not _valid_generation(reply.get("generation")):
+            self._invalid_reply("invalid mountain delivery resume generation")
+        return reply
+
     def request_delivery_action(self, session_id: str, action: str) -> dict[str, object]:
         if action not in ("park", "cargo"):
             raise ValueError("unknown delivery action")

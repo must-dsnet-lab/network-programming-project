@@ -12,6 +12,8 @@ from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, _Driver
 from rover.desktop.secure_connection import connect_expert_management
+from rover.protocol.control_codec import ControlCommand
+from rover.transport.udp_transport import send_expert_control_command
 
 
 _HOST = "127.0.0.1"
@@ -54,6 +56,173 @@ class TestMountainLanRoom(unittest.TestCase):
         host.close(keep_room=True)
         host.room.local_driver_left.assert_called_once_with()
         host.room.close.assert_not_called()
+
+    def test_voluntary_host_exit_hands_live_pose_to_ai_and_two_exits_settle_as_failure(self):
+        scene, sim = build_delivery("short", ai_truck=None)
+        with TemporaryDirectory(prefix="rover-room-leave-") as directory, ExitStack() as resources:
+            port = _available_base_port()
+            host = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "A", None, "owner"),
+                                         DeliveryLanHost("short", "normal", Path(directory), "invite"))
+            resources.callback(host.close, wait=True)
+            with patch("rover.desktop.mountain_lan_client.build_delivery", return_value=(scene, sim)):
+                host.start()
+                self._wait_for(host, lambda _: True)
+            resources.callback(host.room.close, wait=True)
+            guest = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "B", host.ca_file, "invite"))
+            resources.callback(guest.close, wait=True)
+            guest.start()
+            original_send = host._send_input
+            former_controls = []
+
+            def capture_controls(driver, *, action_ready):
+                original_send(driver, action_ready=action_ready)
+                if not former_controls:
+                    former_controls.append(driver)
+
+            with patch.object(host, "_send_input", side_effect=capture_controls):
+                host.activate_input()
+                guest.activate_input()
+                initial = self._wait_for(guest, lambda view: all(
+                    value["receiving"] for value in view["controls"].values()))
+                host.leave()
+                self.assertTrue(host.done.wait(2.0))
+            self.assertTrue(host.left_voluntarily.is_set())
+            host.close(wait=True, keep_room=True)
+            former = former_controls[0]
+            stale = ControlCommand(
+                former.session, former._sequence, MountainDriveInput(0, 1, 0),
+                window_id=former._window_id, generation=former.generation,
+            )
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stale_udp:
+                send_expert_control_command(stale_udp, stale, former.address, key=former.key)
+            taken_over = self._wait_for(guest, lambda view: view["controls"]["A"]["ai"]
+                                        and view["state"]["vehicles"]["A"]["truck"]["speed_mps"] > 0.1)
+            self.assertTrue(taken_over["controls"]["A"]["left"])
+            self.assertFalse(taken_over["controls"]["A"]["connected"])
+            self.assertFalse(taken_over["controls"]["A"]["receiving"])
+            self.assertTrue(taken_over["controls"]["B"]["receiving"])
+            self.assertGreater(taken_over["state"]["vehicles"]["A"]["truck"]["s_m"],
+                               initial["state"]["vehicles"]["A"]["truck"]["s_m"])
+            self.assertIsNone(taken_over["state"]["result"])
+            self.assertFalse(host.room.done.is_set())
+
+            with connect_expert_management(
+                host.config.management_address, ca_file=host.ca_file, server_hostname=_HOST,
+                client_id="A", credential="owner",
+            ) as former_driver:
+                former_session = former_driver.open_session()
+                self.assertEqual(former_driver.acquire_authority(former_session)["reason"], "seat_left")
+
+            rejoin = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "A", host.ca_file, "owner"))
+            resources.callback(rejoin.close, wait=True)
+            rejoin.start()
+            self._wait_for(rejoin, lambda view: view["controls"]["A"]["left"])
+            rejoin.activate_input()
+            returned = self._wait_for(rejoin, lambda view: view["controls"]["A"]["receiving"])
+            self.assertFalse(returned["controls"]["A"]["ai"])
+            self.assertFalse(returned["controls"]["A"]["left"])
+            truck = returned["state"]["vehicles"]["A"]["truck"]
+            self.assertGreaterEqual(truck["s_m"], taken_over["state"]["vehicles"]["A"]["truck"]["s_m"])
+            self.assertEqual(truck["speed_mps"], 0.0)
+            self.assertTrue(returned["state"]["vehicles"]["A"]["parking_brake"])
+            self.assertGreaterEqual(returned["state"]["elapsed_s"], taken_over["state"]["elapsed_s"])
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stale_udp:
+                send_expert_control_command(stale_udp, stale, former.address, key=former.key)
+
+            rejoin.request_action("park")
+            self._wait_for(rejoin, lambda view: not view["state"]["vehicles"]["A"]["parking_brake"])
+            deadline = monotonic() + 2.0
+            while True:
+                rejoin.submit_input(MountainDriveInput(0.4, 0.0, 0.0, forward_speed_limit_mps=1.5))
+                if self._wait_for(rejoin, lambda _view: True)["state"]["vehicles"]["A"]["truck"]["speed_mps"] > 0.2:
+                    break
+                self.assertLess(monotonic(), deadline)
+
+            rejoin.leave()
+            self.assertTrue(rejoin.done.wait(2.0))
+            self.assertTrue(rejoin.left_voluntarily.is_set())
+
+            guest.leave()
+            self.assertTrue(guest.done.wait(2.0))
+            self.assertTrue(guest.left_voluntarily.is_set())
+            self.assertTrue(host.room.done.wait(3.0))
+            self.assertIsNotNone(sim.delivery_result)
+            self.assertEqual(sim.delivery_result.reason, "both_left")
+            self.assertFalse(sim.delivery_result.succeeded)
+            self.assertIsNone(sim.delivery_result.falling_truck)
+            self.assertTrue(all(vehicle.collision_count == 0 for vehicle in sim.delivery_result.vehicles))
+
+    def test_explicit_leave_during_udp_fault_still_allows_ai_to_unload_and_keep_completed_result(self):
+        scene, sim = build_delivery("short", ai_truck=None)
+        for seat in ("A", "B"):
+            start, end = sim.destination_zone(seat)
+            current = sim.vehicle(seat)
+            truck = _at_road_point(sim.road.at((start + end) / 2), 0, current.truck.dimensions,
+                                   reverse=seat == "B")
+            sim._vehicles[seat] = replace(current, truck=truck)
+        with TemporaryDirectory(prefix="rover-room-ai-cargo-") as directory, ExitStack() as resources:
+            port = _available_base_port()
+            host = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "A", None, "owner"),
+                                         DeliveryLanHost("short", "normal", Path(directory), "invite"))
+            resources.callback(host.close, wait=True)
+            with patch("rover.desktop.mountain_lan_client.build_delivery", return_value=(scene, sim)):
+                host.start()
+                self._wait_for(host, lambda _: True)
+            resources.callback(host.room.close, wait=True)
+            guest = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "B", host.ca_file, "invite"))
+            resources.callback(guest.close, wait=True)
+            guest.start()
+            host.activate_input()
+            guest.activate_input()
+            first = self._wait_for(guest, lambda view: all(value["receiving"] for value in view["controls"].values()))
+            self.assertFalse(first["state"]["vehicles"]["A"]["cargo_serviced"])
+
+            with patch.object(host, "_send_input", return_value=None):
+                self._wait_for(guest, lambda view: view["controls"]["A"]["fault_latched"])
+                host.leave()
+                self.assertTrue(host.done.wait(2.0))
+            self.assertTrue(host.left_voluntarily.is_set())
+            host.close(wait=True, keep_room=True)
+            unloaded = self._wait_for(guest, lambda view: view["state"]["vehicles"]["A"]["cargo_serviced"])
+            self.assertTrue(unloaded["controls"]["A"]["ai"])
+            self.assertFalse(unloaded["state"]["vehicles"]["A"]["loaded"])
+            self.assertIsNone(unloaded["state"]["result"])
+            self.assertTrue(host.room.can_resume)
+
+            config = DeliveryLanConfig(_HOST, port, "A", host.ca_file, "owner")
+            protected = DeliveryLanConnection(config)
+            resources.callback(protected.close, wait=True)
+            protected.start()
+            self._wait_for(protected, lambda view: view["controls"]["A"]["left"])
+            protected.activate_input()
+            self.assertTrue(protected.done.wait(2.0))
+            self.assertIn("保护停车", protected.error)
+            self._wait_for(guest, lambda view: view["controls"]["A"]["ai"])
+
+            returned = DeliveryLanConnection(replace(config, reset_fault=True))
+            resources.callback(returned.close, wait=True)
+            returned.start()
+            returned.activate_input()
+            reclaimed = self._wait_for(returned, lambda view: view["controls"]["A"]["receiving"])
+            self.assertFalse(reclaimed["controls"]["A"]["ai"])
+            self.assertTrue(reclaimed["state"]["vehicles"]["A"]["parking_brake"])
+            self.assertTrue(reclaimed["state"]["vehicles"]["A"]["cargo_serviced"])
+
+            guest.request_action("cargo")
+            completed = self._wait_for(returned, lambda view: view["state"]["result"] is not None)
+            self.assertTrue(completed["state"]["result"]["succeeded"])
+            completed_result = sim.delivery_result
+            self.assertIsNone(completed_result.reason)
+            self.assertFalse(host.room.can_resume)
+
+            guest.leave()
+            self.assertTrue(guest.done.wait(2.0))
+            self.assertTrue(guest.left_voluntarily.is_set())
+            self._wait_for(returned, lambda view: not view["controls"]["B"]["connected"])
+            self.assertFalse(host.room.done.is_set())
+            returned.close(wait=True)
+            self.assertTrue(host.room.done.wait(3.0))
+            self.assertIs(sim.delivery_result, completed_result)
 
     def test_terminal_host_can_leave_a_guest_its_result_and_room_stops_after_guest_leaves(self):
         scene, simulation = build_delivery("short", ai_truck=None)

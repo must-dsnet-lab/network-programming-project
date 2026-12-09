@@ -111,6 +111,7 @@ class DeliveryResult:
     bay_wait_s: float
     vehicles: tuple[DeliveryVehicleResult, ...]
     falling_truck: TruckId | None = None
+    reason: Literal["both_left"] | None = None
 
 
 @dataclass(frozen=True)
@@ -154,7 +155,7 @@ class MountainTrafficSimulation:
         if delivery is not None and (road is None or round_trip or not transport_demo):
             raise ValueError("a delivery requires an outbound transport road")
         self.road = prototype_road(turnaround_aprons=round_trip) if road is None else road
-        self.ai_truck = ai_truck
+        self._initial_ai_truck = ai_truck
         self.bay_practice = bay_practice
         self.transport_demo = transport_demo
         self.round_trip = round_trip
@@ -164,6 +165,8 @@ class MountainTrafficSimulation:
         self.reset()
 
     def reset(self) -> None:
+        self.ai_truck = self._initial_ai_truck
+        self._departed_seats: set[TruckId] = set()
         start_m = min(PLAYER_START_M, self.road.length_m / 4)
         if self._has_turnaround_aprons:
             start_m = self.road.apron_extension_m - self.road.apron_taper_m - APRON_SPAWN_CLEARANCE_M
@@ -365,10 +368,44 @@ class MountainTrafficSimulation:
             self._settle_delivery()
         return TransportAction.LOADED if loaded else TransportAction.UNLOADED
 
-    def _settle_delivery(self) -> None:
+    def seat_departed(self, vehicle_id: TruckId) -> bool:
+        return vehicle_id in self._departed_seats
+
+    def leave_delivery_seat(self, vehicle_id: TruckId) -> None:
+        """Give a voluntarily vacated seat to the delivery pilot at its current pose."""
+        if self.delivery is None or self._delivery_result is not None or self.seat_departed(vehicle_id):
+            return
+        self._departed_seats.add(vehicle_id)
+        self.halt(vehicle_id)
+        if len(self._departed_seats) == 2:
+            self.ai_truck = None
+            for seat in ("A", "B"):
+                self.halt(seat)
+            self._settle_delivery(reason="both_left")
+        else:
+            self.ai_truck = vehicle_id
+
+    def reclaim_delivery_seat(self, vehicle_id: TruckId) -> None:
+        """Park the AI truck at its current pose before returning it to a driver."""
+        if self._delivery_result is not None or not self.seat_departed(vehicle_id):
+            return
+        vehicle = self.vehicle(vehicle_id)
+        assert vehicle.impact is not None
+        self._vehicles[vehicle_id] = replace(
+            vehicle,
+            truck=replace(vehicle.truck, speed_mps=0.0),
+            impact=replace(vehicle.impact, rebound_x_mps=0.0, rebound_y_mps=0.0),
+            parking_brake=True,
+        )
+        self._departed_seats.remove(vehicle_id)
+        self.ai_truck = None
+
+    def _settle_delivery(self, *, reason: Literal["both_left"] | None = None) -> None:
         if self.delivery is None or self._delivery_result is not None:
             return
-        failed = any(vehicle.collision is not None or vehicle.health == 0.0 for vehicle in self._vehicles.values())
+        failed = reason is not None or any(
+            vehicle.collision is not None or vehicle.health == 0.0 for vehicle in self._vehicles.values()
+        )
         if not (failed or self.transport_complete):
             return
 
@@ -382,6 +419,7 @@ class MountainTrafficSimulation:
         self._delivery_result = DeliveryResult(
             self.delivery.label, not failed, self.elapsed_s, self._bay_wait_s, tuple(results),
             next((truck_id for truck_id, vehicle in self._vehicles.items() if vehicle.collision == "fall"), None),
+            reason,
         )
 
     def _return_action_blocked(self, vehicle_id: TruckId, zone: tuple[float, float]) -> TransportAction | None:

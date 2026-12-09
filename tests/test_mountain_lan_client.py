@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -187,37 +187,187 @@ class TestMountainLanWindow(unittest.TestCase):
         self.assertEqual(dialog.credential.text(), "test credential")
         peer.close.assert_called_once()
 
-    def test_only_an_active_unsettled_round_blocks_window_close(self):
+    def _room_window(self, *, elapsed_s=1.0, hosted=False):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         session = DeliveryLanSession(launcher, "software")
         self.addCleanup(dispose_widget, launcher)
         self.addCleanup(session.close, notify=False)
         _, authoritative = build_delivery("short", ai_truck=None)
-        peer = Mock(room=None, host=None, done=Event(), feedback=Queue())
-        peer.config.seat = "A"
+        authoritative.elapsed_s = elapsed_s
+        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event()) if hosted else None
+        config = DeliveryLanConfig("127.0.0.1", 19477, "A", None, "local room credential")
+        peer = Mock(room=room, host=None, config=config, done=Event(), left_voluntarily=Event(), feedback=Queue())
         peer.consume_snapshot.return_value = {
-            "state": encode_delivery_snapshot(authoritative), "controls": {"B": {"connected": False}},
+            "state": encode_delivery_snapshot(authoritative), "controls": {"B": {"connected": bool(elapsed_s)}},
         }
         session.connection = peer
         session._poll()
-        window = session.window
+        return session, peer, session.window
 
+    def test_waiting_window_can_cancel_without_handing_off_a_truck(self):
+        session, peer, window = self._room_window(elapsed_s=0.0, hosted=True)
         self.assertIn("正在等待队友加入", window._delivery_guidance(window.simulation, None, None, None)[0])
-        self.assertTrue(window.can_leave_room)
-        authoritative.elapsed_s = 1.0
-        peer.consume_snapshot.return_value["state"] = encode_delivery_snapshot(authoritative)
-        session._poll()
-        self.assertFalse(window.can_leave_room)
+        self.assertTrue(window.close())
+        self.app.processEvents()
+        self.assertIsNone(session.window)
+        peer.leave.assert_not_called()
+        peer.close.assert_called_once_with(wait=False, keep_room=False)
+
+    def test_active_host_close_waits_for_acknowledgement_and_retains_the_room(self):
+        session, peer, window = self._room_window(hosted=True)
+        returned = Mock()
+        session.finished.connect(returned)
+        peer.submit_input.reset_mock()
         self.assertFalse(window.close())
+        self.assertIn("正在退出房间", window._delivery_guidance(window.simulation, None, None, None)[0])
+        self.assertFalse(window.close())
+        peer.leave.assert_called_once_with()
+        QTest.keyClick(window, Qt.Key.Key_P)
+        peer.request_action.assert_not_called()
+        peer.submit_input.assert_called_once_with(MountainDriveInput(0, 1, 0))
+        session._poll()
         self.assertTrue(window.isVisible())
         peer.close.assert_not_called()
 
+        peer.left_voluntarily.set()
+        session._poll()
+        self.assertIsNone(session.window)
+        returned.assert_called_once_with()
+        peer.close.assert_called_once_with(wait=False, keep_room=True)
+        self.assertIn(peer.room, session._retired_rooms)
+
+    def test_host_can_return_to_the_retained_room_with_the_original_seat(self):
+        session, peer, window = self._room_window(hosted=True)
+        window.close()
+        peer.left_voluntarily.set()
+        session._poll()
+        session.open()
+        buttons = [button for button in session.dialog.findChildren(QPushButton)
+                   if button.isVisible() and button.text() == "返回我的房间"]
+        self.assertEqual(len(buttons), 1)
+        self.assertTrue(session.dialog.create_choice.isChecked())
+        self.assertTrue(session.dialog.reset_fault.isVisible())
+        session.dialog.reset_fault.setChecked(True)
+        self.assertFalse(any(peer.config.credential in label.text() for label in session.dialog.findChildren(QLabel)))
+
+        rejoined = Mock(room=None, host=None, done=Event(), left_voluntarily=Event(), feedback=Queue())
+        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=True)
+        rejoined.consume_snapshot.return_value = peer.consume_snapshot.return_value
+        with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection", return_value=rejoined) as connect:
+            buttons[0].click()
+            connect.assert_called_once_with(rejoined.config)
+            rejoined.start.assert_called_once_with()
+        session._poll()
+        self.assertIsNotNone(session.window)
+        self.assertIsNone(session.invite)
+
+        session.window.close()
+        rejoined.left_voluntarily.set()
+        session._poll()
+        self.assertIn(peer.room, session._retired_rooms)
+        peer.room.close.assert_not_called()
+        session.close(wait=True)
+        peer.room.close.assert_called_once_with(wait=True)
+
+    def test_return_to_room_disappears_after_its_task_has_ended(self):
+        session, peer, window = self._room_window(hosted=True)
+        window.close()
+        peer.left_voluntarily.set()
+        session._poll()
+        session.open()
+        button = next(button for button in session.dialog.findChildren(QPushButton) if button.text() == "返回我的房间")
+        self.assertTrue(button.isVisible())
+
+        peer.room.can_resume = False
+        session._poll()
+
+        self.assertFalse(button.isVisible())
+        peer.room.close.assert_not_called()
+
+    def test_returning_driver_waits_for_ai_to_hand_back_the_seat(self):
+        session, peer, window = self._room_window()
+        peer.consume_snapshot.return_value["controls"]["A"] = {"connected": True, "left": True, "ai": True}
+        session._poll()
+        QTest.keyClick(window, Qt.Key.Key_P)
+        peer.request_action.assert_not_called()
+        self.assertEqual(window._delivery_guidance(window.simulation, None, None, None)[0], "正在交还驾驶权")
+        self.assertEqual(peer.submit_input.call_args.args[0], MountainDriveInput(0, 1, 0))
+
+        peer.consume_snapshot.return_value["controls"]["A"].update(left=False, ai=False)
+        session._poll()
+        QTest.keyClick(window, Qt.Key.Key_P)
+        peer.request_action.assert_called_once_with("park")
+
+    def test_unconfirmed_leave_times_out_and_returns_to_lobby(self):
+        session, peer, window = self._room_window()
+        returned = Mock()
+        session.finished.connect(returned)
+        with patch("rover.desktop.mountain_lan_session.monotonic", return_value=10.0) as clock:
+            self.assertFalse(window.close())
+            clock.return_value = 20.0
+            with patch("rover.desktop.mountain_lan_session.QMessageBox") as warning:
+                session._poll()
+                warning.return_value.open.assert_called_once_with()
+        returned.assert_called_once_with()
+        peer.close.assert_called_once_with(wait=False, keep_room=False)
+        self.assertIsNone(session.window)
+
+    def test_interrupted_window_can_close_without_claiming_a_voluntary_exit(self):
+        session, peer, window = self._room_window()
         peer.done.set()
         peer.error = "房间连接已中断。"
         peer.consume_snapshot.return_value = None
         session._poll()
         self.assertIn("连接已中断", window._delivery_guidance(window.simulation, None, None, None)[0])
         self.assertTrue(window.close())
+        self.app.processEvents()
+        peer.leave.assert_not_called()
+
+    def test_interrupted_host_window_leaves_started_room_online_without_handoff(self):
+        session, peer, window = self._room_window(hosted=True)
+        peer.done.set()
+        peer.error = "房间连接已中断。"
+        peer.consume_snapshot.return_value = None
+        session._poll()
+
+        self.assertTrue(window.close())
+        self.app.processEvents()
+
+        self.assertIsNone(session.window)
+        peer.leave.assert_not_called()
+        peer.close.assert_called_once_with(wait=False, keep_room=True)
+        self.assertIn(peer.room, session._retired_rooms)
+
+    def test_peer_voluntary_exit_reports_ai_separately_from_disconnect(self):
+        session, peer, window = self._room_window()
+        control = peer.consume_snapshot.return_value["controls"]["B"]
+        control.update(connected=False, ai=False, left=False)
+        session._poll()
+        self.assertIn("连接已中断", window.windowTitle())
+        self.assertIsNone(window.simulation.ai_truck)
+
+        control.update(ai=True, left=True)
+        session._poll()
+        self.assertIn("队友已退出", window.windowTitle())
+        self.assertIn("AI 接管", window.notice)
+        self.assertEqual(window.simulation.ai_truck, "B")
+
+    def test_both_voluntary_exits_show_the_authoritative_failure_reason(self):
+        session, peer, window = self._room_window()
+        _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.leave_delivery_seat("A")
+        authoritative.leave_delivery_seat("B")
+        peer.consume_snapshot.return_value = {
+            "state": encode_delivery_snapshot(authoritative),
+            "controls": {"B": {"connected": False, "left": True, "ai": False}},
+        }
+
+        session._poll()
+
+        self.assertFalse(window.simulation.delivery_result.succeeded)
+        labels = [label.text() for label in session.result.findChildren(QLabel)]
+        self.assertIn("运输失败", labels)
+        self.assertIn("失败原因：两名驾驶员均已退出房间", labels)
 
     def test_peer_exit_keeps_settlement_open_until_local_driver_exits(self):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)

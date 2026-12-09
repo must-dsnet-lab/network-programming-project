@@ -86,7 +86,7 @@
 ```
 
 - **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」后指定起始窗口，即可直接打开 A、B 两个窗口。键盘操控当前聚焦窗口的车辆。返回大厅后可沿用或调整本机设置。 [运输模式与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
-- **Windows 独立包与局域网。** 两台电脑各自解压完整 ZIP 并打开 `RoverMountainDelivery.exe`。房主在同一程序中开车并运行房间。创建后私发 `.rover-room` 给队友，队友在「加入队友」页导入邀请文件，也可以手动输入连接信息并选择房主的公开 CA。房主收到两个座位的有效驾驶指令后开始计时。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- **Windows 独立包与局域网。** 两台电脑各自解压完整 ZIP 并打开 `RoverMountainDelivery.exe`。房主在同一程序中开车并运行房间。创建后私发 `.rover-room` 给队友，队友在「加入队友」页导入邀请文件，也可以手动输入连接信息并选择房主的公开 CA。房主收到两个座位的有效驾驶指令后开始计时。运输途中主动退出的一席交由 AI 接管。原驾驶员返回后，AI 停车并交还驻车中的车辆。两席都主动退出时判负。意外断线触发对应车辆的停车保护。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
 - **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 - **碰撞与耐久。** 初始耐久均为 100，简单、普通、困难的碰撞伤害倍率分别为 0.45、1.00、2.40。重撞护栏会留下局部变形。三条路线在道路里程 5,400–5,420 m 共用一处谷侧无护栏段，驶离支撑区后进入坠落，按独立规则扣耐久并在结算中标注坠落车辆。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
 

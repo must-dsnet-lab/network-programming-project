@@ -32,6 +32,9 @@ _AUTHORITY_ERRORS = {
     "vehicle_stopping": "本车仍在停车，请等车停稳后重新加入。",
     "lease_expired": "座位授权已过期，请检查局域网后重新加入。",
     "session_disabled": "本车控制已停用，请检查局域网后重新加入。",
+    "seat_left": "该座位暂由 AI 驾驶，请通过新连接重新接还车辆。",
+    "seat_not_left": "该座位已被另一名驾驶员接还。",
+    "wrong_seat_session": "当前连接没有该驾驶座位的退出权限。",
 }
 
 
@@ -118,15 +121,17 @@ def _require(reply: dict[str, object], label: str) -> dict[str, object]:
 class _Driver:
     def __init__(
         self, client: ExpertManagementClient, udp: socket.socket, address: tuple[str, int],
-        *, session: str | None = None, reset_fault: bool = False,
+        *, session: str | None = None, reset_fault: bool = False, resume_grant: dict[str, object] | None = None,
     ) -> None:
         self.client = client
         self.udp = udp
         self.address = address
         self.session = client.open_session() if session is None else session
-        if reset_fault and client.query_authority(self.session).get("phase") == "fault_latched":
-            _require(client.reset_control(self.session), "本车复位失败")
-        self.grant = _require(client.acquire_authority(self.session), "座位控制权申请失败")["generation"]
+        if resume_grant is None:
+            if reset_fault and client.query_authority(self.session).get("phase") == "fault_latched":
+                _require(client.reset_control(self.session), "本车复位失败")
+            resume_grant = _require(client.acquire_authority(self.session), "座位控制权申请失败")["generation"]
+        self.grant = resume_grant
         enabled = _require(client.set_authority_enabled(self.session, self.grant, True), "本车使能失败")
         self.key = bytes.fromhex(enabled["control_key"])
         self.generation = AuthorityGeneration(self.grant["epoch"], self.grant["number"])
@@ -175,15 +180,17 @@ class DeliveryLanRoom:
             self._thread.join(timeout=3.0)
 
     def local_driver_left(self) -> None:
-        if self._terminal.is_set():
-            self._detached.set()
-        else:
-            self.close()
+        self._detached.set()
+
+    @property
+    def can_resume(self) -> bool:
+        return (self.ca_file is not None and not self._stop.is_set()
+                and not self.done.is_set() and not self._terminal.is_set())
 
     def _observe(self, connected: frozenset[TruckId], terminal: bool) -> None:
         if terminal:
             self._terminal.set()
-        if self._detached.is_set() and self._guest not in connected:
+        if self._detached.is_set() and terminal and not connected:
             self._stop.set()
 
     def _run(self) -> None:
@@ -226,7 +233,9 @@ class DeliveryLanConnection:
         self.ca_file = config.ca_file
         self.error: str | None = None
         self.done = Event()
+        self.left_voluntarily = Event()
         self._stop = Event()
+        self._leave_requested = Event()
         self._keep_room = False
         self._drive_ready = Event()
         self._lock = Lock()
@@ -259,6 +268,10 @@ class DeliveryLanConnection:
 
     def activate_input(self) -> None:
         self._drive_ready.set()
+
+    def leave(self) -> None:
+        """Request intentional departure without treating a broken link as consent."""
+        self._leave_requested.set()
 
     def submit_input(self, controls: MountainDriveInput) -> None:
         with self._lock:
@@ -315,11 +328,24 @@ class DeliveryLanConnection:
                 session = client.open_session()
                 driver = None
                 receiving = False
+                seat_controls = None
+                settled = False
                 while not self._stop.is_set():
+                    if self._leave_requested.is_set():
+                        _require(client.request_delivery_leave(session), "退出房间失败")
+                        self.left_voluntarily.set()
+                        return
                     now = monotonic()
-                    if driver is None and self._drive_ready.is_set():
-                        driver = _Driver(client, udp, config.control_address, session=session,
-                                         reset_fault=config.reset_fault)
+                    if driver is None and seat_controls is not None and not settled and self._drive_ready.is_set():
+                        resume_grant = None
+                        if seat_controls.get("left") is True:
+                            resumed = client.request_delivery_resume(session, reset_fault=config.reset_fault)
+                            settled = not resumed["accepted"] and resumed["reason"] == "delivery_finished"
+                            if not settled:
+                                resume_grant = _require(resumed, "本车交还失败")["generation"]
+                        if not settled:
+                            driver = _Driver(client, udp, config.control_address, session=session,
+                                             reset_fault=config.reset_fault, resume_grant=resume_grant)
                     if driver is not None:
                         self._send_input(driver, action_ready=receiving)
                     view = client.request_delivery_snapshot(session)
@@ -329,6 +355,8 @@ class DeliveryLanConnection:
                     if not isinstance(seat_controls, dict) or type(seat_controls.get("receiving")) is not bool:
                         raise ValueError("服务器返回的驾驶控制状态无效。")
                     receiving = seat_controls["receiving"]
+                    state = view.get("state")
+                    settled = isinstance(state, dict) and state.get("result") is not None
                     with self._lock:
                         self._latest = view
                     self._stop.wait(max(0.0, _FRAME_S - (monotonic() - now)))
@@ -338,7 +366,7 @@ class DeliveryLanConnection:
         finally:
             with self._lock:
                 if self.room is not None:
-                    if self._keep_room:
+                    if self._keep_room or self.left_voluntarily.is_set():
                         self.room.local_driver_left()
                     elif self._stop.is_set() or self.room.ca_file is None:
                         self.room.close()

@@ -35,7 +35,9 @@ PRODUCT_SESSION_LIMIT = 6
 
 type _Reply = tuple[str, dict[str, object]]
 type _Operation = Callable[[ControlGuardState, float, float], tuple[ControlGuardState, _Reply]]
-type SessionMessageHandler = Callable[[ControlGuardState, ControlSession, dict[str, object]], _Reply]
+type SessionMessageHandler = Callable[
+    [ControlGuardState, ControlSession, dict[str, object], float], tuple[ControlGuardState, _Reply]
+]
 
 def _error(reason: str) -> _Reply:
     return "management_error", {"reason": reason}
@@ -46,11 +48,13 @@ class ExpertManagementRuntime:
         self, trusted: dict[str, bytes], operation_timeout_s: float, *,
         accounts: AccountStore | None = None,
         session_handlers: Mapping[str, SessionMessageHandler] | None = None,
+        control_blocked: Callable[[], bool] | None = None,
     ):
         self.address: tuple[str, int]
         self._trusted = trusted
         self._accounts = accounts
         self._session_handlers = dict(session_handlers or {})
+        self._control_blocked = control_blocked
         self._operation_timeout_s = operation_timeout_s
         capacity = PRODUCT_SESSION_LIMIT + 2 if accounts is not None else 2
         self._pending: Queue[tuple[_Operation, Future[_Reply], float]] = Queue(maxsize=capacity)
@@ -96,6 +100,8 @@ class ExpertManagementRuntime:
         return self._telemetry.destinations() if self._telemetry is not None else ()
 
     def _can_control(self, session: ControlSession) -> bool:
+        if self._control_blocked is not None and self._control_blocked():
+            return False
         return session.role == "operator" and (
             not self.dynamic_telemetry or (
                 self._telemetry is not None and self._telemetry.destination(session.session_id) is not None
@@ -163,6 +169,19 @@ class ExpertManagementRuntime:
 
     def advance_time(self, guard: ControlGuardState, now_s: float) -> ControlGuardState:
         return self._control.advance_time(guard, now_s)
+
+    def revoke_active_control(self, guard: ControlGuardState) -> ControlGuardState:
+        """Revoke the human grant when the application permanently closes its seat."""
+        grant = self.authority.grant
+        return self._control.disconnect(guard, grant.session) if grant is not None else guard
+
+    def apply_seat_control(
+        self, guard: ControlGuardState, session: ControlSession, action: str, now_s: float,
+    ) -> tuple[ControlGuardState, dict[str, object]]:
+        """Apply an already-authorized application seat transition on the simulation thread."""
+        return self._control.dispatch(
+            guard, session, {"type": action, "session_id": session.session_id}, recipient=None, now_s=now_s,
+        )
 
     def _apply_closed_connections(self, guard: ControlGuardState) -> ControlGuardState:
         with self._admission:
@@ -251,7 +270,7 @@ class ExpertManagementRuntime:
         if self.dynamic_telemetry:
             self._session_activity[connection_id] = now_s
         if handler is not None:
-            return guard, handler(guard, session, message)
+            return handler(guard, session, message, now_s)
 
         if message_type == "query_authority":
             return guard, ("query_authority_result", self._status(guard, session, now_s, queue_wait_ms))
@@ -262,6 +281,10 @@ class ExpertManagementRuntime:
             token = self._telemetry.issue(session_id, now_s=now_s, expected_ip=peer_address[0])
             return guard, ("prepare_telemetry_result", {"token": token, "port": self._registration_port})
 
+        if self._control_blocked is not None and self._control_blocked():
+            return guard, (f"{message_type}_result", {
+                "accepted": False, "reason": "seat_left", "phase": self.authority.phase.value,
+            })
         if session.role != "operator":
             return guard, (f"{message_type}_result", {
                 "accepted": False, "reason": "permission_denied", "phase": self.authority.phase.value,
@@ -455,11 +478,13 @@ def expert_management_listener(
     operation_timeout_s: float = 1.0,
     accounts: AccountStore | None = None,
     session_handlers: Mapping[str, SessionMessageHandler] | None = None,
+    control_blocked: Callable[[], bool] | None = None,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
         raise ValueError("operation_timeout_s must be positive and finite")
     runtime = ExpertManagementRuntime(
         trusted_credentials, operation_timeout_s, accounts=accounts, session_handlers=session_handlers,
+        control_blocked=control_blocked,
     )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
     with parallel_tls_server(cert_dir, address, runtime.serve, **options) as bound_address:

@@ -47,9 +47,13 @@ class _TruckChannel:
     telemetry_address: Address | None
     guard: ControlGuardState = field(default_factory=ControlGuardState)
     telemetry_failed: bool = False
+    departed_connection: str | None = None
 
-    def receive_commands(self, *, allow_mountain: bool) -> None:
+    def receive_commands(self, *, allow_mountain: bool, departed: Callable[[], bool]) -> None:
         self.guard = self.management(self.guard)
+        if departed():
+            self.guard = self.management.revoke_active_control(self.guard)
+            return
         input_type = MountainDriveInput if allow_mountain else DriveInput
         # Bound work per truck so traffic on either socket cannot delay the other
         # driver's controls or the watchdog for an entire receive backlog.
@@ -99,29 +103,34 @@ def _accepted_input(guard: ControlGuardState) -> DriveInput | None:
 
 def _delivery_snapshot(
     simulation: MountainTrafficSimulation, channels: dict[TruckId, _TruckChannel], vehicle_id: TruckId,
-    guard: ControlGuardState, _session: ControlSession, _message: dict[str, object],
-) -> tuple[str, dict[str, object]]:
+    guard: ControlGuardState, _session: ControlSession, _message: dict[str, object], _now_s: float,
+) -> tuple[ControlGuardState, tuple[str, dict[str, object]]]:
     controls = {}
     for seat, channel in channels.items():
         seat_guard = guard if seat == vehicle_id else channel.guard
+        left = simulation.seat_departed(seat)
         controls[seat] = {
             "connected": channel.management.has_open_session,
-            "enabled": seat_guard.enabled,
-            "receiving": _accepted_input(seat_guard) is not None,
-            "fault_latched": seat_guard.fault_latched,
+            "enabled": not left and seat_guard.enabled,
+            "receiving": not left and _accepted_input(seat_guard) is not None,
+            "fault_latched": not left and seat_guard.fault_latched,
+            "ai": simulation.ai_truck == seat,
+            "left": left,
         }
-    return "mountain_snapshot_result", {
+    return guard, ("mountain_snapshot_result", {
         "seat": vehicle_id, "state": encode_delivery_snapshot(simulation), "controls": controls,
-    }
+    })
 
 
 def _delivery_action(
     simulation: MountainTrafficSimulation, vehicle_id: TruckId,
-    guard: ControlGuardState, session: ControlSession, message: dict[str, object],
-) -> tuple[str, dict[str, object]]:
+    guard: ControlGuardState, session: ControlSession, message: dict[str, object], _now_s: float,
+) -> tuple[ControlGuardState, tuple[str, dict[str, object]]]:
     action = message.get("action")
     if action not in ("park", "cargo"):
         reason, outcome = "invalid_action", None
+    elif simulation.seat_departed(vehicle_id):
+        reason, outcome = "seat_left", None
     elif (session.role != "operator" or guard.session_id != session.session_id
           or _accepted_input(guard) is None):
         reason, outcome = "control_inactive", None
@@ -129,7 +138,57 @@ def _delivery_action(
         result = (simulation.toggle_parking_brake(vehicle_id) if action == "park"
                   else simulation.service_cargo(vehicle_id))
         reason, outcome = None, result.value
-    return "mountain_action_result", {"accepted": reason is None, "reason": reason, "outcome": outcome}
+    return guard, ("mountain_action_result", {"accepted": reason is None, "reason": reason, "outcome": outcome})
+
+
+def _delivery_leave(
+    simulation: MountainTrafficSimulation, channels: dict[TruckId, _TruckChannel], vehicle_id: TruckId,
+    guard: ControlGuardState, session: ControlSession, _message: dict[str, object], now_s: float,
+) -> tuple[ControlGuardState, tuple[str, dict[str, object]]]:
+    channel = channels[vehicle_id]
+    grant = channel.management.authority.grant
+    if session.role != "operator" or (grant is not None and grant.session != session):
+        return guard, ("mountain_leave_result", {"accepted": False, "reason": "wrong_seat_session"})
+    if simulation.delivery_result is None and not simulation.seat_departed(vehicle_id):
+        simulation.leave_delivery_seat(vehicle_id)
+        channel.departed_connection = session.connection_id
+        guard = channel.management.revoke_active_control(guard)
+        guard = channel.management.observe_vehicle(guard, _vehicle_state(simulation, vehicle_id), now_s=now_s)
+    return guard, ("mountain_leave_result", {"accepted": True, "reason": None})
+
+
+def _delivery_resume(
+    simulation: MountainTrafficSimulation, channels: dict[TruckId, _TruckChannel], vehicle_id: TruckId,
+    guard: ControlGuardState, session: ControlSession, message: dict[str, object], now_s: float,
+) -> tuple[ControlGuardState, tuple[str, dict[str, object]]]:
+    channel = channels[vehicle_id]
+    runtime = channel.management
+    phase = runtime.authority.phase.value
+    reset_fault = message.get("reset_fault")
+    reason = None
+    if session.role != "operator" or channel.departed_connection == session.connection_id:
+        reason = "wrong_seat_session"
+    elif simulation.delivery_result is not None:
+        reason = "delivery_finished"
+    elif not simulation.seat_departed(vehicle_id):
+        reason = "seat_not_left"
+    elif simulation.vehicle(vehicle_id).fall is not None:
+        reason = "vehicle_not_stopped"
+    elif type(reset_fault) is not bool:
+        reason = "invalid_request"
+    if reason is not None:
+        return guard, ("mountain_resume_result", {"accepted": False, "reason": reason, "phase": phase})
+
+    if guard.fault_latched and reset_fault:
+        simulation.halt(vehicle_id)
+        guard = runtime.observe_vehicle(guard, _vehicle_state(simulation, vehicle_id), now_s=now_s)
+        guard, cleared = runtime.apply_seat_control(guard, session, "reset_control", now_s)
+        if not cleared["accepted"]:
+            return guard, ("mountain_resume_result", cleared)
+    guard, grant = runtime.apply_seat_control(guard, session, "acquire_authority", now_s)
+    if grant["accepted"]:
+        simulation.reclaim_delivery_seat(vehicle_id)
+    return guard, ("mountain_resume_result", grant)
 
 
 def _run_traffic(
@@ -137,16 +196,21 @@ def _run_traffic(
     on_status: RoomStatusListener | None,
 ) -> None:
     is_delivery = simulation.delivery is not None
+    departed = {seat: partial(simulation.seat_departed, seat) for seat in channels}
     driving_started = not is_delivery
     next_tick_s = next_telemetry_s = monotonic()
     while not stop.is_set():
-        for channel in channels.values():
-            channel.receive_commands(allow_mountain=is_delivery)
+        for vehicle_id, channel in channels.items():
+            channel.receive_commands(allow_mountain=is_delivery,
+                                     departed=departed[vehicle_id])
 
         commands: dict[TruckId, DriveInput] = {}
         now_s = monotonic()
         all_drivers_active = True
         for vehicle_id, channel in channels.items():
+            if simulation.seat_departed(vehicle_id):
+                commands[vehicle_id] = STATIONARY_INPUT
+                continue
             channel.guard = channel.management.advance_time(channel.guard, now_s)
             accepted = _accepted_input(channel.guard)
             if accepted is None:
@@ -163,7 +227,8 @@ def _run_traffic(
         for vehicle_id, channel in channels.items():
             state = _vehicle_state(simulation, vehicle_id)
             channel.guard = channel.management.observe_vehicle(channel.guard, state, now_s=now_s)
-            if state.speed_mps > 0.0 and _accepted_input(channel.guard) is None:
+            if (state.speed_mps > 0.0 and not simulation.seat_departed(vehicle_id)
+                    and _accepted_input(channel.guard) is None):
                 # A TLS close can arrive after receive_commands. Report the halt
                 # on this frame, and let the authority observe the stopped pose.
                 simulation.halt(vehicle_id)
@@ -215,9 +280,12 @@ def mountain_remote_server(
             handlers = {
                 "mountain_snapshot": partial(_delivery_snapshot, simulation, channels, vehicle_id),
                 "mountain_action": partial(_delivery_action, simulation, vehicle_id),
+                "mountain_leave": partial(_delivery_leave, simulation, channels, vehicle_id),
+                "mountain_resume": partial(_delivery_resume, simulation, channels, vehicle_id),
             } if is_delivery else None
             management = resources.enter_context(expert_management_listener(
                 cert_dir, trusted_credentials[vehicle_id], (bind_host, management_port), session_handlers=handlers,
+                control_blocked=partial(simulation.seat_departed, vehicle_id) if is_delivery else None,
             ))
             control_socket = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             control_socket.bind((bind_host, control_port))
