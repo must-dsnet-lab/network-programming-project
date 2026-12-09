@@ -93,6 +93,8 @@
 
 按 `F` 切换驾驶室和第三人称，第三人称下用左键拖动绕车。按 `V` 查看全景，左键拖动平移、右键拖动旋转，滚轮缩放，`C` 恢复初始构图。驾驶室眼点在车身左侧，主镜看后方，广角近距镜看车旁路缘。 [驾驶室视角](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck)
 
+Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路、山体、车辆和四块镜面，仪表和菜单由 PySide6 绘制。OpenGL 初始化失败或仅能使用软件 OpenGL 驱动时，默认模式自动退回原绘制。可附加 `--renderer software` 启动原绘制，或用 `--renderer gpu` 显式尝试 OpenGL。 [单窗与双窗对照](docs/development-roadmap.md#mountain-gpu-acceptance)
+
 以下两张图记录三维原型的 Windows 本机短途复跑。截图时 B 已进湾，A 正沿主路通过。
 
 ![天门山运输任务的驾驶室，含左右两组后视镜、任务提示和油门仪表](reference_image/mountain/tianmen-delivery-cab.png)
@@ -109,6 +111,7 @@
 
 - [ ] **第 1 轮 · 完整运输与弯道驾驶反馈。** 负责人已在 `c92b5d1` 实测确认三档难度差异、碰撞后的离壁反弹距离和结算统计。新增的屏幕撞击反馈待实玩验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
 - [ ] **第 2 轮 · 装卸站点与场景修订。** 各站配不同体量的建筑和对应的货物，满载敞篷车显示该趟物料。实玩核对装卸、贴岩弯的遮挡、有栏段重撞和无栏段坠落。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)
+- [ ] **第 2 轮补充 · GPU 遮挡与性能。** Windows 源码版已验证软硬件绘制对照、三种视角及四块镜面。待负责人在同机双驾驶窗口实玩，通过后进入独立包验收。 [复测步骤与数据](docs/development-roadmap.md#mountain-gpu-acceptance)
 - [ ] **第 3 轮 · 独立 Windows 三维包。** 交付双击启动的 PySide6 期末包，验证无开发环境启动和退出，实测同机双驾驶窗口的帧时间和行驶用时。
 - [ ] **第 4 轮 · 物理双机局域网。** 两台电脑各驾驶一辆车，在一台权威仿真主机上完成会车、倒车、驻车和两端装卸。验证 TLS 登录、签名 UDP 控制、分车遥测及任一端失联后的保护。
 - [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。

@@ -391,7 +391,7 @@ def _run_delivery(args: argparse.Namespace) -> int:
 
     from rover.desktop.mountain_delivery_session import run_delivery_app
 
-    return run_delivery_app()
+    return run_delivery_app(render_backend=args.renderer or "auto")
 
 
 def main() -> int:
@@ -430,9 +430,12 @@ def main() -> int:
     parser.add_argument("--route", choices=("short", "medium", "long"), help="delivery route for --check")
     parser.add_argument("--role", choices=("ab", "a", "b"), help="delivery seats for --check (default: a)")
     parser.add_argument("--difficulty", choices=("easy", "normal", "hard"), help="delivery difficulty for --check")
+    parser.add_argument("--renderer", choices=("auto", "gpu", "software"), help="choose the graphical delivery renderer")
     args = parser.parse_args()
     if any((args.route, args.role, args.difficulty)) and not (args.delivery and args.check):
         parser.error("--route, --role and --difficulty apply to --delivery --check")
+    if args.renderer is not None and (not args.delivery or args.check):
+        parser.error("--renderer applies to graphical --delivery")
     if args.delivery:
         if any((args.tianmen, args.coach, args.scaled_truck, args.tianmen_from is not None, args.solo, args.empty,
                 args.narrow, args.dual, args.ai, args.bay_practice, args.two_windows, args.transport_demo, args.round_trip)):

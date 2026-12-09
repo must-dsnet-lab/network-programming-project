@@ -1,18 +1,18 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from math import atan2, ceil, copysign, cos, floor, hypot, pi, radians, remainder, sin, tan, tau
 from time import monotonic_ns
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from PySide6.QtCore import QElapsedTimer, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QCloseEvent, QFocusEvent, QFont, QImage, QKeyEvent, QLinearGradient, QMouseEvent, QPaintEvent, QPainter,
     QPolygonF, QTransform, QWheelEvent,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from rover.core.mountain_impacts import ImpactState
 from rover.core.mountain_road import MountainRoad, RoadPoint
@@ -26,14 +26,16 @@ from rover.core.mountain_traffic import (
 from rover.desktop.mountain_cab import STEERING_WHEEL_LOCK_DEG, draw_cab, wheel_bounds
 from rover.desktop.mountain_cargo import cargo_mesh
 from rover.desktop.mountain_coach import coach_faces
-from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, windshield_center
+from rover.desktop.mountain_mirrors import MirrorDraw, draw_mirrors, driver_view, windshield_center
 from rover.desktop.mountain_stations import delivery_station_faces, delivery_station_terraces
 
 if TYPE_CHECKING:
     from rover.core.tianmen_scene import TianmenScene, TianmenTerrain
+    from rover.desktop.mountain_gpu_view import MountainGpuView
 
 
 type Point3 = tuple[float, float, float]
+type RenderBackend = Literal["auto", "gpu", "software"]
 type StationZone = tuple[float, float, str]
 type TerrainTiles = dict[tuple[int, int], list[list[Point3]]]
 
@@ -904,17 +906,23 @@ def _bound_world_chunks(chunks: dict[tuple[int, int], list[_Face]]) -> list[tupl
 def _visible_world_faces(
     chunks: list[tuple[Point3, float, list[_Face]]], camera: _Camera, pad_x: int, pad_y: int,
 ) -> list[_Face]:
+    return [face for index in _visible_chunk_indices(chunks, camera, pad_x, pad_y) for face in chunks[index][2]]
+
+
+def _visible_chunk_indices(
+    chunks: list[tuple[Point3, float, list[_Face]]], camera: _Camera, pad_x: int = 0, pad_y: int = 0,
+    *, distance_limit_m: float | None = None,
+) -> Iterator[int]:
     left, right, bottom, top = camera.screen_slopes(pad_x, pad_y)
     left_scale, right_scale, bottom_scale, top_scale = (hypot(1.0, edge) for edge in (left, right, bottom, top))
-    faces = []
-    for center, radius, chunk in chunks:
+    for index, (center, radius, _) in enumerate(chunks):
         x, y, depth = camera.to_camera_space(center)
         if (depth + radius < camera.near_m
                 or x + radius * left_scale < depth * left or x - radius * right_scale > depth * right
                 or y + radius * bottom_scale < depth * bottom or y - radius * top_scale > depth * top):
             continue
-        faces.extend(chunk)
-    return faces
+        if distance_limit_m is None or hypot(x, y, depth) <= distance_limit_m + radius:
+            yield index
 
 
 def _nearby_world_faces(
@@ -1032,7 +1040,8 @@ def _truck_faces(
                 color_index = ("#303a3e", "#252c30", "#20272a")[i % 3]
                 faces.append(_Face((start, inner[end], outer[end], outer[i]), QColor(color_index)))
             faces.append(_Face(outer, QColor("#242d31")))
-            faces.append(_Face(rim(outer_y, wheel_radius * .55), QColor("#647579"), -.016))
+            hub_y = outer_y + copysign(0.010, outer_y)
+            faces.append(_Face(rim(hub_y, wheel_radius * .55), QColor("#647579"), -.016))
     for y in (-half_width * 0.71, half_width * 0.71):
         box(-half_length - 0.002, -half_length + 0.07, y - 0.12, y + 0.12,
             deck_height + 0.06, deck_height + 0.19, "#f66d52")
@@ -1047,8 +1056,10 @@ class MountainWindow(QWidget):
     def __init__(
         self, simulation: MountainSimulation | MountainTrafficSimulation, *, animate: bool = True,
         local_truck: TruckId | None = None, tianmen: "TianmenScene | None" = None,
+        render_backend: RenderBackend = "software",
     ):
         super().__init__()
+        self.gpu_view: MountainGpuView | None = None
         self.simulation = simulation
         self._is_tianmen = tianmen is not None
         self._coach = bool(getattr(tianmen, "coach", False))
@@ -1154,12 +1165,40 @@ class MountainWindow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumSize(760, 480)
         self.resize(1080, 680)
+        use_gpu = render_backend == "gpu" or (
+            render_backend == "auto" and QApplication.platformName() == "windows"
+        )
+        if use_gpu and self._delivery is not None and self._world_chunks:
+            from rover.desktop.mountain_gpu_view import MountainGpuView
+
+            self.gpu_view = MountainGpuView(self, require_hardware=render_backend == "auto")
+            self.gpu_view.failed.connect(self._use_software_renderer, Qt.ConnectionType.QueuedConnection)
+            layout = QVBoxLayout(self)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.addWidget(self.gpu_view)
         self._timer = None
         if not self._shared_clock:
             self._timer = _FrameTimer(self)
             self._timer.frame_due.connect(self.advance_frame)
             if animate:
                 self._timer.start_frames()
+
+    @property
+    def render_backend(self) -> Literal["gpu", "software"]:
+        return "gpu" if self.gpu_view is not None else "software"
+
+    def _use_software_renderer(self) -> None:
+        view = self.gpu_view
+        if view is not None:
+            self.gpu_view = None
+            view.hide()
+            view.deleteLater()
+            self.update()
+
+    def update(self, *args) -> None:
+        super().update(*args)
+        if self.gpu_view is not None:
+            self.gpu_view.update()
 
     def _update_driver_title(self) -> None:
         sim = self.simulation
@@ -1777,12 +1816,40 @@ class MountainWindow(QWidget):
         raster.draw(painter, target, viewport)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
 
+    def _vehicle_geometry(self, in_cab: bool) -> tuple[list[_Face], list[_Face]]:
+        sim = self.simulation
+        faces = []
+        own_exterior = []
+        if isinstance(sim, MountainTrafficSimulation):
+            cargo_route_key = self._delivery.key if self._delivery is not None else None
+            for truck_id, color in _TRAFFIC_COLORS.items():
+                vehicle = sim.vehicle(truck_id)
+                support_road = sim.road if cargo_route_key is not None and vehicle.fall is None else None
+                truck_faces = _truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color,
+                                           cargo_route_key=cargo_route_key, support_road=support_road)
+                if in_cab and truck_id == self._followed:
+                    own_exterior = truck_faces
+                else:
+                    faces.extend(truck_faces)
+        else:
+            truck_faces = coach_faces(sim.truck) if self._coach else _truck_faces(
+                sim.truck, small=False, loaded=sim.loaded,
+            )
+            if in_cab:
+                own_exterior = truck_faces
+            else:
+                faces.extend(truck_faces)
+            if sim.oncoming is not None:
+                faces.extend(_truck_faces(sim.oncoming, small=True, loaded=False))
+        return faces, own_exterior
+
     def paintEvent(self, event: QPaintEvent) -> None:
+        if self.gpu_view is not None:
+            return
         with QPainter(self) as painter:
             self._draw_backdrop(painter)
             sim = self.simulation
             in_cab = self._in_cab()
-            own_exterior: list[_Face] = []
             camera = self._camera()
             if self._world_faces:
                 if self._overhead:
@@ -1800,64 +1867,50 @@ class MountainWindow(QWidget):
                          if in_cab or self._overhead or self._orbit_yaw or s_m >= sim.truck.s_m - 22.0
                          for face in section]
 
+            vehicle_faces, own_exterior = self._vehicle_geometry(in_cab)
             faces = self._deform_road_faces(faces)
-            fixed_face_count = len(faces)
-            if isinstance(sim, MountainTrafficSimulation):
-                cargo_route_key = self._delivery.key if self._delivery is not None else None
-                for truck_id, color in _TRAFFIC_COLORS.items():
-                    vehicle = sim.vehicle(truck_id)
-                    support_road = sim.road if cargo_route_key is not None and vehicle.fall is None else None
-                    truck_faces = _truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color,
-                                               cargo_route_key=cargo_route_key, support_road=support_road)
-                    if in_cab and truck_id == self._followed:
-                        own_exterior = truck_faces
-                    else:
-                        faces.extend(truck_faces)
-            else:
-                truck_faces = coach_faces(sim.truck) if self._coach else _truck_faces(
-                    sim.truck, small=False, loaded=sim.loaded,
-                )
-                if in_cab:
-                    own_exterior = truck_faces
-                else:
-                    faces.extend(truck_faces)
-                if sim.oncoming is not None:
-                    faces.extend(_truck_faces(sim.oncoming, small=True, loaded=False))
-            camera.draw(painter, faces, clip_screen=bool(self._world_faces))
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            camera.draw(painter, faces + vehicle_faces, clip_screen=bool(self._world_faces))
+            mirror_faces = ()
             if in_cab:
-                controls = self._controls
-                truck = self._viewed_truck()
-                gear = "R" if truck.reversing else controls.gear.value
-                pedal_limit = controls.throttle_limit_pct / 100
-                pedal = controls.throttle
-                if self._is_tianmen and pedal_limit:
-                    pedal /= pedal_limit
-                    pedal_limit = 1.0
-                center_x, _, depth = camera.to_camera_space(windshield_center(truck, coach=self._coach))
-                centerline_x = camera.center_x + center_x * camera.focal_length / depth
-                draw_cab(
-                    painter, self.width(), self.height(), controls.steering, draggable=self._manual_cab(),
-                    throttle=pedal, throttle_limit=pedal_limit, gear=gear, centerline_x=centerline_x,
-                    speed_limit_label=self._speed_limit_label(truck), show_wheel=not self._coach,
-                    steering_wheel_lock_deg=(
-                        _TIANMEN_STEERING_WHEEL_LOCK_DEG if self._is_tianmen else STEERING_WHEEL_LOCK_DEG
-                    ),
-                )
-                mirror_faces = faces
+                surroundings = faces
                 if self._world_faces:
-                    mirror_faces = _nearby_world_faces(self._world_chunks, camera.eye, _TIANMEN_MIRROR_M)
-                    mirror_faces = self._deform_road_faces(mirror_faces)
-                    mirror_faces.extend(faces[fixed_face_count:])
-                draw_mirrors(
-                    painter, self.width(), self.height(), sim.road, truck, mirror_faces + own_exterior, _Camera,
-                    coach=self._coach,
-                )
-            if isinstance(sim, MountainTrafficSimulation):
-                self._draw_traffic_hud(painter, sim)
-            else:
-                self._draw_hud(painter, sim)
+                    surroundings = _nearby_world_faces(self._world_chunks, camera.eye, _TIANMEN_MIRROR_M)
+                    surroundings = self._deform_road_faces(surroundings)
+                mirror_faces = surroundings + vehicle_faces + own_exterior
+            self._paint_overlays(painter, camera, in_cab, mirror_faces)
+
+    def _paint_overlays(
+        self, painter: QPainter, camera: _Camera, in_cab: bool, mirror_faces: Sequence[_Face] = (),
+        *, draw_mirror: MirrorDraw | None = None,
+    ) -> None:
+        sim = self.simulation
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        if in_cab:
+            controls = self._controls
+            truck = self._viewed_truck()
+            gear = "R" if truck.reversing else controls.gear.value
+            pedal_limit = controls.throttle_limit_pct / 100
+            pedal = controls.throttle
+            if self._is_tianmen and pedal_limit:
+                pedal /= pedal_limit
+                pedal_limit = 1.0
+            center_x, _, depth = camera.to_camera_space(windshield_center(truck, coach=self._coach))
+            centerline_x = camera.center_x + center_x * camera.focal_length / depth
+            draw_cab(
+                painter, self.width(), self.height(), controls.steering, draggable=self._manual_cab(),
+                throttle=pedal, throttle_limit=pedal_limit, gear=gear, centerline_x=centerline_x,
+                speed_limit_label=self._speed_limit_label(truck), show_wheel=not self._coach,
+                steering_wheel_lock_deg=(
+                    _TIANMEN_STEERING_WHEEL_LOCK_DEG if self._is_tianmen else STEERING_WHEEL_LOCK_DEG
+                ),
+            )
+            draw_mirrors(painter, self.width(), self.height(), sim.road, truck, mirror_faces, _Camera,
+                         coach=self._coach, draw_scene=draw_mirror)
+        if isinstance(sim, MountainTrafficSimulation):
+            self._draw_traffic_hud(painter, sim)
+        else:
+            self._draw_hud(painter, sim)
 
     def _draw_backdrop(self, painter: QPainter) -> None:
         if self._overhead:
@@ -2295,12 +2348,13 @@ class _TwoTruckWindows(QObject):
     def __init__(
         self, simulation: MountainTrafficSimulation, *, animate: bool,
         tianmen: "TianmenScene | None" = None, focus_truck: TruckId = "A",
+        render_backend: RenderBackend = "software",
     ):
         super().__init__()
         self.simulation = simulation
-        self.windows = (
-            MountainWindow(simulation, animate=False, local_truck="A", tianmen=tianmen),
-            MountainWindow(simulation, animate=False, local_truck="B", tianmen=tianmen),
+        self.windows = tuple(
+            MountainWindow(simulation, animate=False, local_truck=seat, tianmen=tianmen,
+                           render_backend=render_backend) for seat in ("A", "B")
         )
         for window in self.windows:
             window.reset_requested.connect(self.reset)
@@ -2364,8 +2418,10 @@ class _TwoTruckWindows(QObject):
 def show_two_truck_windows(
     simulation: MountainTrafficSimulation, *, animate: bool = True,
     tianmen: "TianmenScene | None" = None, focus_truck: TruckId = "A",
+    render_backend: RenderBackend = "software",
 ) -> _TwoTruckWindows:
     """Open two independently focused seats and return the owner of their shared clock."""
     if simulation.ai_truck is not None:
         raise ValueError("two driving windows require both trucks to be manual")
-    return _TwoTruckWindows(simulation, animate=animate, tianmen=tianmen, focus_truck=focus_truck)
+    return _TwoTruckWindows(simulation, animate=animate, tianmen=tianmen, focus_truck=focus_truck,
+                            render_backend=render_backend)

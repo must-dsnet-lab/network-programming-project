@@ -2,20 +2,21 @@
 
 import sys
 
-from PySide6.QtCore import QObject, QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
-from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
+from rover.desktop.mountain_view import MountainWindow, RenderBackend, show_two_truck_windows
 
 
 class DeliverySession(QObject):
-    def __init__(self, app: QApplication, *, animate: bool = True) -> None:
+    def __init__(self, app: QApplication, *, animate: bool = True, render_backend: RenderBackend = "software") -> None:
         super().__init__(app)
         self._app = app
         self._animate = animate
+        self._render_backend = render_backend
         self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         self.launcher.accepted.connect(self._start_drive)
         self.launcher.rejected.connect(app.quit)
@@ -34,9 +35,11 @@ class DeliverySession(QObject):
         if choice.two_windows:
             self.drive = show_two_truck_windows(
                 simulation, tianmen=scene, focus_truck=choice.host_truck, animate=self._animate,
+                render_backend=self._render_backend,
             )
         else:
-            self.drive = MountainWindow(simulation, tianmen=scene, animate=self._animate)
+            self.drive = MountainWindow(simulation, tianmen=scene, animate=self._animate,
+                                        render_backend=self._render_backend)
             self.drive.show()
         self._result_timer.start()
 
@@ -107,12 +110,14 @@ class DeliverySession(QObject):
         self.deleteLater()
 
 
-def run_delivery_app() -> int:
+def run_delivery_app(*, render_backend: RenderBackend = "auto") -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    session = DeliverySession(app)
+    session = DeliverySession(app, render_backend=render_backend)
     session.launcher.show()
     try:
         return app.exec()
     finally:
         session.dispose()
+        # Destroy the OpenGL widgets while QApplication still owns their contexts.
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
