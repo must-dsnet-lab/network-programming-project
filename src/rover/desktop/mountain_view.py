@@ -1,5 +1,6 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
@@ -466,14 +467,19 @@ def _road_scene(
 ) -> tuple[list[tuple[float, list[_Face]]], tuple[Point3, ...]]:
     # Keep road and shoulder edges on the simulation's actual collision bounds.
     zone_edges = {station for lower, upper, _ in station_zones for station in (lower, upper)}
+    half_stripe_m = 0.35
+    station_lines = tuple((max(0.0, s - half_stripe_m), min(road.length_m, s + half_stripe_m))
+                          for s in sorted(zone_edges))
     crossings = _stream_bridge_spans(road, crossings_m)
     crossing_edges = {s for a, b in crossings for s in (a, b)}
     rail_edges = {station for gap in road.guardrail_gaps_m for station in gap}
-    stations = sorted({*range(0, int(road.length_m), 2), road.length_m} | zone_edges | crossing_edges | rail_edges)
+    road_stations = sorted({*range(0, int(road.length_m), 2), road.length_m} | zone_edges | crossing_edges | rail_edges)
+    stations = sorted(set(road_stations) | {s for line in station_lines for s in line})
     points = [road.at(s_m) for s_m in stations]
     edges = [road.bounds(s_m) for s_m in stations]
     sections = []
     for index, (start, end) in enumerate(zip(points, points[1:])):
+        road_index = bisect_right(road_stations, start.s_m) - 1
         right, left = edges[index]
         next_right, next_left = edges[index + 1]
         faces = []
@@ -492,12 +498,25 @@ def _road_scene(
             (color for lower, upper, color in station_zones if lower <= start.s_m and end.s_m <= upper),
             "#444b50",
         )
-        strip(surface, (road_right, left), (next_road_right, next_left), pavement=True)
+        station_line = any(a <= start.s_m and end.s_m <= b for a, b in station_lines)
+        if station_line:
+            # The stripe occupies the middle of the paved cross-section. The
+            # three parts meet on shared edges with no road beneath the stripe.
+            margin = 0.20
+            for paint, near, far in (
+                (surface, (road_right, road_right + margin), (next_road_right, next_road_right + margin)),
+                ("#e8c88e", (road_right + margin, left - margin), (next_road_right + margin, next_left - margin)),
+                (surface, (left - margin, left), (next_left - margin, next_left)),
+            ):
+                strip(paint, near, far, pavement=True)
+        else:
+            strip(surface, (road_right, left), (next_road_right, next_left), pavement=True)
         if right < road_right or next_right < next_road_right:
             strip("#546666", (right, road_right), (next_right, next_road_right), pavement=True)
         strip("#eee3c7", (left - 0.15, left - 0.08), (next_left - 0.15, next_left - 0.08), 0.018, -0.07)
         strip("#eee3c7", (right + 0.08, right + 0.15), (next_right + 0.08, next_right + 0.15), 0.018, -0.07)
-        if index % 3 == 0 and (not road.apron_extension_m or surface == "#444b50"):
+        if (not station_line and road_index % 3 == 0
+                and (not road.apron_extension_m or surface == "#444b50")):
             strip("#d4d3be", (-0.045, 0.045), (-0.045, 0.045), 0.018, -0.07)
             if right < road_right or next_right < next_road_right:
                 strip("#deb77d", (road_right - 0.04, road_right + 0.04),
@@ -510,7 +529,7 @@ def _road_scene(
                  ("#645c50", "#726f55", "#627952", "#526e59", "#577979")),
             ):
                 for level, color in enumerate(colors):
-                    shade = QColor(color).lighter(100 + round(8 * sin(index * 1.6 + level * 0.5)))
+                    shade = QColor(color).lighter(100 + round(8 * sin(road_index * 1.6 + level * 0.5)))
                     boundary = (first[level], first[level + 1], last[level + 1], last[level])
                     faces.append(_Face(boundary, shade))
 
@@ -527,17 +546,9 @@ def _road_scene(
             ), QColor("#bbc0b4")))
 
         if road.has_guardrail((start.s_m + end.s_m) / 2):
-            post = index % 2 == 0 or start.s_m in rail_edges
+            post = (road_index % 2 == 0 and start.s_m == road_stations[road_index]) or start.s_m in rail_edges
             faces.extend(_guardrail_faces(start, end, right, next_right, post=post))
         sections.append((start.s_m, faces))
-
-    # A transverse line marks the exact station boundary used for service eligibility.
-    for station in sorted(zone_edges):
-        near, far = road.at(station - 0.18), road.at(station + 0.18)
-        vertices = tuple(_road_vertex(point, side * (point.width_m / 2 - 0.20), 0.024) for point, side in (
-            (near, -1), (near, 1), (far, 1), (far, -1),
-        ))
-        sections.append((station, [_Face(vertices, QColor("#e8c88e"), -0.12)]))
 
     if mark_bay_thresholds:
         # Mark the usable bay ends on the widened pavement clear of the through lanes.
@@ -1213,11 +1224,11 @@ class MountainWindow(QWidget):
             if self._delivery is not None:
                 self._world_faces.extend(delivery_station_faces(simulation.road, self._delivery, _Face))
             self._world_chunks = _world_chunks(self._world_faces)
-            # Each section begins with its full-width pavement. During drag use
-            # that exact shape as a map layer over the coarse terrain, whose
-            # triangles can otherwise hide sections of the route.
+            # Keep the full paved surface, including the station stripes, in the
+            # simplified view over coarse terrain while the map is moving.
             preview_landscape = self._driving_landscape or terrain_faces
-            preview_route = [*water_faces, *(section[0] for _, section in self._sections)]
+            preview_route = [*water_faces, *(face for _, section in self._sections
+                                             for face in section if face.pavement or face is section[0])]
             self._overview_preview_layers = tuple(
                 _bound_world_chunks(_world_chunks(faces)) for faces in (preview_landscape, preview_route)
             )

@@ -1,6 +1,6 @@
 import unittest
 from dataclasses import replace
-from math import hypot
+from math import cos, hypot, radians, sin
 from unittest.mock import patch
 
 from PySide6.QtCore import QRectF, Qt
@@ -102,6 +102,26 @@ class TestDeliveryStationScenery(unittest.TestCase):
                 right, _ = road.bounds(projection.point.s_m)
                 self.assertGreater(projection.lateral_m, right)
                 self.assertLess(projection.lateral_m, -projection.point.width_m / 2)
+
+    def test_moving_camera_keeps_station_boundary_visible_against_the_road(self):
+        scene, sim = build_delivery("short")
+        for worksite in (False, True):
+            near, far = sim.delivery.station_zone(worksite=worksite)
+            sections, _ = _road_scene(scene.road, ((near, far, "#767052"),), terrain_backed=True)
+            for station in (near, far):
+                point = scene.road.at(station)
+                x, y = point.offset_xy(2.0)
+                faces = [face for s, section in sections if abs(s - station) < 6 for face in section]
+                for yaw in (-55.0, 0.0, 55.0, 145.0, 180.0, 245.0):
+                    with self.subTest(station=station, yaw=yaw):
+                        heading = point.heading_rad + radians(yaw)
+                        eye = (x - 3.0 * cos(heading), y - 3.0 * sin(heading), point.z_m + 2.7)
+                        camera = _Camera(eye, (x, y, point.z_m), 800, 480)
+                        image = QImage(800, 480, QImage.Format.Format_RGB32)
+                        image.fill(0)
+                        with QPainter(image) as painter:
+                            camera.draw(painter, faces, clip_screen=True)
+                        self.assertEqual(image.pixelColor(400, 240), QColor("#e8c88e"))
 
     def test_station_buildings_grow_from_supply_store_to_main_depot(self):
         for key, minimum_roof_span_m in (("short", 10.0), ("medium", 14.0), ("long", 21.0)):

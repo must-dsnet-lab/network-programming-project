@@ -1,4 +1,5 @@
 import unittest
+from math import cos, sin
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
@@ -78,6 +79,32 @@ class MountainGpuRendererTests(unittest.TestCase):
             self.renderer.set_static({"chunk": faces})
             self.renderer.draw(_camera(), (0, 0, 64, 64), clear_color=(0, 0, 0, 1))
             self.assertColor(32, 32, "#ff0000")
+
+    def test_pickup_threshold_stays_visible_on_downhill_approach(self):
+        from rover.core.tianmen_delivery import build_delivery
+        from rover.desktop.mountain_view import _Camera, _road_scene
+
+        frame = QOpenGLFramebufferObject(800, 480, QOpenGLFramebufferObject.Attachment.Depth)
+        self.assertTrue(frame.bind())
+        try:
+            for route in ("short", "long"):
+                scene, simulation = build_delivery(route)
+                near, far = simulation.delivery.station_zone(worksite=False)
+                sections, _ = _road_scene(scene.road, ((near, far, "#767052"),), terrain_backed=True)
+                for station in (near, far):
+                    point = scene.road.at(station)
+                    x, y = point.offset_xy(2.0)
+                    eye = (x + 18.0 * cos(point.heading_rad), y + 18.0 * sin(point.heading_rad), point.z_m + 2.7)
+                    camera = _Camera(eye, (x, y, point.z_m), 800, 480)
+                    faces = [face for s, section in sections if abs(s - station) < 6 for face in section]
+                    self.renderer.set_static({"road": faces})
+                    for pixel_offset in (0.0, 0.5):
+                        with self.subTest(route=route, station=station, pixel_offset=pixel_offset):
+                            camera.center_y = 240.0 + pixel_offset
+                            self.renderer.draw(camera, (0, 0, 800, 480), clear_color=(0, 0, 0, 1))
+                            self.assertEqual(frame.toImage().pixelColor(400, 240).rgb(), QColor("#e8c88e").rgb())
+        finally:
+            frame.release()
 
     def test_scissor_and_optional_selected_batches_preserve_neighboring_pixels(self):
         self.renderer.set_static({"near": (_rect(2, "#ff0000"),), "far": (_rect(4, "#00ff00"),)})
