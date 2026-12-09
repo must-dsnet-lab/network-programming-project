@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog
 
 from rover.core.tianmen_delivery import build_delivery
 from rover.core.mountain_traffic import BayPassingPhase, DestinationStatus
@@ -65,31 +65,31 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.dialog.reject()
         self.assertIsNone(self.dialog.choice)
 
-    def test_lobby_can_start_bay_practice_in_the_selected_route_and_seat(self):
-        mode = getattr(self.dialog, "mode_input", None)
-        self.assertIsNotNone(mode, "The lobby must offer training on the Tianmen bay")
-        mode.setCurrentIndex(mode.findData(True))
+    def test_lobby_starts_transport_directly_for_selected_route_and_seat(self):
+        options = [
+            combo.itemText(index)
+            for combo in self.dialog.findChildren(QComboBox)
+            for index in range(combo.count())
+        ]
+        self.assertNotIn("会车练习", options)
         self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
         self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("B"))
-        self.assertIn("会车湾", self.dialog.route_details.text())
-        self.assertEqual(self.dialog.continue_button.text(), "开始练习")
+        self.assertIn("山腰中站 至山顶工点", self.dialog.route_details.text())
+        self.assertEqual(self.dialog.continue_button.text(), "开始运输")
         self.dialog.continue_button.click()
-        self.assertTrue(self.dialog.choice.bay_practice)
-        self.assertEqual((self.dialog.choice.route, self.dialog.choice.difficulty,
-                          self.dialog.choice.ai_truck), ("medium", "hard", "A"))
+        self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", "A", "B"))
 
-    def test_local_room_preserves_practice_mode_after_returning_to_setup(self):
-        mode = getattr(self.dialog, "mode_input", None)
-        self.assertIsNotNone(mode, "The lobby must keep the practice mode in the room")
-        mode.setCurrentIndex(mode.findData(True))
+    def test_local_room_preserves_transport_settings_after_returning_to_setup(self):
+        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
+        self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
         self.dialog.continue_button.click()
         room_id = self.dialog.room_input.currentData()
         self.dialog.join_button.click()
         self.dialog.prepare_setup()
         self.assertIsNone(self.dialog.choice)
-        self.assertTrue(self.dialog.join_room(room_id).bay_practice)
+        self.assertEqual(self.dialog.join_room(room_id), DeliveryChoice("long", "hard", None))
 
 
 class TestMountainDeliveryView(unittest.TestCase):

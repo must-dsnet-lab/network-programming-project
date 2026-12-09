@@ -54,7 +54,6 @@ APRON_SPAWN_CLEARANCE_M = 10.0
 RETURN_LANE_TOLERANCE_M = 1.0
 RETURN_HEADING_MIN_COS = cos(radians(15.0))
 _DELIVERY_BAY_APPROACH_M = 20.0
-_PRACTICE_START_FROM_BAY_M = 40.0
 
 
 class BayPassingPhase(StrEnum):
@@ -104,7 +103,6 @@ class DeliveryVehicleResult:
 @dataclass(frozen=True)
 class DeliveryResult:
     route_label: str
-    practice: bool
     succeeded: bool
     elapsed_s: float
     bay_wait_s: float
@@ -165,9 +163,6 @@ class MountainTrafficSimulation:
             b_station_m = min(b_station_m, self.road.bay_end_m + 20.0)
         if self.delivery is not None:
             a_station_m, b_station_m = self.delivery.start_m, self.delivery.end_m
-            if self.bay_practice:
-                a_station_m = self.road.bay_start_m - _PRACTICE_START_FROM_BAY_M
-                b_station_m = self.road.bay_end_m + _PRACTICE_START_FROM_BAY_M
         lateral_m = PLAYER_LATERAL_M if self.delivery is None else 0.0
         impact = ImpactState() if self.delivery is not None else None
         self._vehicles = {
@@ -317,8 +312,6 @@ class MountainTrafficSimulation:
         return TransportAction.PARKED if engaged else TransportAction.RELEASED
 
     def service_cargo(self, vehicle_id: TruckId) -> TransportAction:
-        if self.delivery is not None and self.bay_practice:
-            return TransportAction.INACTIVE
         vehicle = self.vehicle(vehicle_id)
         blocked = self._transport_action_blocked(vehicle)
         if blocked is not None:
@@ -343,8 +336,7 @@ class MountainTrafficSimulation:
         if self.delivery is None or self._delivery_result is not None:
             return
         failed = any(vehicle.collision is not None or vehicle.health == 0.0 for vehicle in self._vehicles.values())
-        complete = self.passing_phase is BayPassingPhase.COMPLETE if self.bay_practice else self.transport_complete
-        if not (failed or complete):
+        if not (failed or self.transport_complete):
             return
 
         results = []
@@ -355,7 +347,7 @@ class MountainTrafficSimulation:
                 truck_id, vehicle.cargo_serviced, vehicle.impact.collision_count, vehicle.impact.health,
             ))
         self._delivery_result = DeliveryResult(
-            self.delivery.label, self.bay_practice, not failed, self.elapsed_s, self._bay_wait_s, tuple(results),
+            self.delivery.label, not failed, self.elapsed_s, self._bay_wait_s, tuple(results),
         )
 
     def _return_action_blocked(self, vehicle_id: TruckId, zone: tuple[float, float]) -> TransportAction | None:
@@ -609,8 +601,7 @@ class MountainTrafficSimulation:
         uphill = vehicle_id == "A"
         direction = 1.0 if uphill else -1.0
         mission_stop = self.delivery.end_m if uphill else self.delivery.start_m
-        if (not self.bay_practice and self._transport_action_blocked(vehicle) is None
-                and self.in_destination(vehicle_id)):
+        if self._transport_action_blocked(vehicle) is None and self.in_destination(vehicle_id):
             if not vehicle.parking_brake:
                 self.toggle_parking_brake(vehicle_id)
             self.service_cargo(vehicle_id)
@@ -697,11 +688,6 @@ class MountainTrafficSimulation:
             return remaining_m / progress_m
         return None
 
-    def _delivery_tail_clear(self, stations: list[float], *, uphill: bool) -> bool:
-        if uphill:
-            return min(stations) > self.road.bay_end_m
-        return max(stations) < self.road.bay_start_m
-
     def _update_delivery_passing(self, previous: tuple[TruckState, TruckState]) -> None:
         phase = self.passing_phase
         if phase is None or phase in (BayPassingPhase.COMPLETE, BayPassingPhase.ABORTED):
@@ -710,8 +696,7 @@ class MountainTrafficSimulation:
         if a.collision or b.collision:
             self.passing_phase = BayPassingPhase.ABORTED
             return
-        if (not self.bay_practice and phase is BayPassingPhase.WAITING
-                and a.truck.s_m - b.truck.s_m > LARGE_TRUCK.length_m):
+        if phase is BayPassingPhase.WAITING and a.truck.s_m - b.truck.s_m > LARGE_TRUCK.length_m:
             a_tail = min(corner.point.s_m for corner in self._project_corners(a.truck))
             b_tail = max(corner.point.s_m for corner in self._project_corners(b.truck))
             if a_tail > b_tail + 1.0:
@@ -736,13 +721,6 @@ class MountainTrafficSimulation:
         yielding_uphill = self.yielding_truck == "A"
         sheltered, passing = (a, b) if yielding_uphill else (b, a)
         if phase is BayPassingPhase.READY_TO_MERGE:
-            if self.bay_practice:
-                stations = [corner.point.s_m for corner in self._project_corners(passing.truck)]
-                if not self._delivery_tail_clear(stations, uphill=not yielding_uphill):
-                    self.passing_phase = BayPassingPhase.PASSING
-                    return
-                if sheltered.truck.reversing:
-                    return
             previous_station_m = previous[0 if yielding_uphill else 1].s_m
             advance_m = (sheltered.truck.s_m - previous_station_m) * (1.0 if yielding_uphill else -1.0)
             if advance_m > 0.0 and all(abs(corner.lateral_m) <= corner.point.width_m / 2
@@ -750,22 +728,20 @@ class MountainTrafficSimulation:
                 self.passing_phase = BayPassingPhase.COMPLETE
             return
 
-        if (self.bay_practice and not sheltered.parking_brake) or (
-            phase is not BayPassingPhase.PASSING and (
-                self._transport_action_blocked(sheltered) is not None
-                or self._parked_min_station(sheltered.truck, passing_uphill=not yielding_uphill) is None
-            )
+        if phase is not BayPassingPhase.PASSING and (
+            self._transport_action_blocked(sheltered) is not None
+            or self._parked_min_station(sheltered.truck, passing_uphill=not yielding_uphill) is None
         ):
             self.passing_phase = BayPassingPhase.WAITING
             return
 
         stations = [corner.point.s_m for corner in self._project_corners(passing.truck)]
-        if self._delivery_tail_clear(stations, uphill=not yielding_uphill):
-            if not self.bay_practice or phase is BayPassingPhase.PASSING:
-                self.passing_phase = BayPassingPhase.READY_TO_MERGE
+        clear = (max(stations) < self.road.bay_start_m if yielding_uphill
+                 else min(stations) > self.road.bay_end_m)
+        if clear:
+            self.passing_phase = BayPassingPhase.READY_TO_MERGE
         elif min(stations) <= self.road.bay_end_m and max(stations) >= self.road.bay_start_m:
-            if not self.bay_practice or phase in (BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING):
-                self.passing_phase = BayPassingPhase.PASSING
+            self.passing_phase = BayPassingPhase.PASSING
         else:
             self.passing_phase = BayPassingPhase.READY_TO_PASS
 

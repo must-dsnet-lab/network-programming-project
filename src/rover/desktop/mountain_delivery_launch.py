@@ -39,7 +39,6 @@ class DeliveryChoice:
     difficulty: str
     ai_truck: TruckId | None
     host_truck: TruckId = "A"
-    bay_practice: bool = False
 
     @property
     def two_windows(self) -> bool:
@@ -82,10 +81,6 @@ class DeliveryLaunchDialog(QDialog):
         for route in routes:
             self.route_input.addItem(route.label, route.key)
         form.addRow("路线", self.route_input)
-        self.mode_input = QComboBox()
-        self.mode_input.addItem("完整运输", False)
-        self.mode_input.addItem("会车练习", True)
-        form.addRow("玩法", self.mode_input)
         self.difficulty_input = QComboBox()
         for key, label in _DIFFICULTIES.items():
             self.difficulty_input.addItem(label, key)
@@ -148,8 +143,6 @@ class DeliveryLaunchDialog(QDialog):
         self._pages.addWidget(room)
 
         self.route_input.currentIndexChanged.connect(self._update_route_details)
-        self.mode_input.currentIndexChanged.connect(self._update_route_details)
-        self.mode_input.currentIndexChanged.connect(self._update_role)
         self.role_input.currentIndexChanged.connect(self._update_role)
         self._update_route_details()
         self._update_role()
@@ -157,11 +150,6 @@ class DeliveryLaunchDialog(QDialog):
 
     def _update_route_details(self) -> None:
         route = self._routes[self.route_input.currentData()]
-        if self.mode_input.currentData():
-            self.route_details.setText(
-                f"{route.label}会车湾\n两车从湾口两端出发，让行车并回主路后完成练习。"
-            )
-            return
         bay = "会在固定会车湾让行。" if route.bay_center_m is not None else "可在可通行路段交错。"
         self.route_details.setText(
             f"{route.start_label} 至山顶工点   ·   约 {route.length_m / 1000:.2f} 公里\nA 上山，B 下山。{bay}"
@@ -171,25 +159,22 @@ class DeliveryLaunchDialog(QDialog):
         shared = self.role_input.currentData() == "AB"
         self.host_input.setVisible(shared)
         self._host_label.setVisible(shared)
-        start_label = "开始练习" if self.mode_input.currentData() else "开始运输"
-        self.continue_button.setText("创建房间" if shared else start_label)
+        self.continue_button.setText("创建房间" if shared else "开始运输")
         self.room_list_button.setVisible(shared and bool(self._rooms))
 
     def _continue(self) -> None:
         route = self.route_input.currentData()
         difficulty = self.difficulty_input.currentData()
         role = self.role_input.currentData()
-        bay_practice = self.mode_input.currentData()
         if role != "AB":
-            self.choice = DeliveryChoice(route, difficulty, "B" if role == "A" else "A", role, bay_practice)
+            self.choice = DeliveryChoice(route, difficulty, "B" if role == "A" else "A", role)
             self.accept()
             return
         host = self.host_input.currentData()
         room_id = uuid4().hex
-        self._rooms[room_id] = DeliveryChoice(route, difficulty, None, host, bay_practice)
-        mode_label = " · 会车练习" if bay_practice else ""
+        self._rooms[room_id] = DeliveryChoice(route, difficulty, None, host)
         self.room_input.addItem(
-            f"房间 {len(self._rooms):02d} · {self._routes[route].label} · {_DIFFICULTIES[difficulty]}{mode_label}", room_id,
+            f"房间 {len(self._rooms):02d} · {self._routes[route].label} · {_DIFFICULTIES[difficulty]}", room_id,
         )
         self.room_input.setCurrentIndex(self.room_input.count() - 1)
         self._update_role()
@@ -209,12 +194,9 @@ class DeliveryLaunchDialog(QDialog):
             return
         guest = "B" if room.host_truck == "A" else "A"
         route = self._routes[room.route]
-        description = ("从会车湾两端出发，完成让行和出湾。"
-                       if room.bay_practice else
-                       f"{route.start_label} 至山顶工点，约 {route.length_m / 1000:.2f} 公里")
         self.room_details.setText(
             f"{route.label} · {_DIFFICULTIES[room.difficulty]}\n"
-            f"{description}\n"
+            f"{route.start_label} 至山顶工点，约 {route.length_m / 1000:.2f} 公里\n"
             f"房主驾驶 {room.host_truck} 车，{guest} 车等待加入。\n观察席预留"
         )
         self.join_button.setText(f"以 {guest} 车加入")

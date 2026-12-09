@@ -350,8 +350,7 @@ def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
     road = simulation.road
     start_m = simulation.vehicle("A").truck.s_m
     b_start_m = simulation.vehicle("B").truck.s_m
-    purpose = "bay practice" if simulation.bay_practice else "delivery"
-    print(f"Tianmen {purpose}: A starts at {start_m:.1f} m; B starts at {b_start_m:.1f} m", flush=True)
+    print(f"Tianmen delivery: A starts at {start_m:.1f} m; B starts at {b_start_m:.1f} m", flush=True)
     print(f"Passing bay: {road.bay_start_m:.1f}–{road.bay_end_m:.1f} m", flush=True)
     hold = MountainDriveInput(0.0, 1.0, 0.0)
     phase = simulation.passing_phase
@@ -374,8 +373,7 @@ def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
               f"health={vehicle.health:.1f}, collision={vehicle.collision}", flush=True)
     result = simulation.delivery_result
     complete = result is not None and result.succeeded
-    label = "Bay practice" if simulation.bay_practice else "Delivery"
-    print(f"{label}: {'passed' if complete else 'failed'}; elapsed: {simulation.elapsed_s:.1f} s", flush=True)
+    print(f"Delivery: {'passed' if complete else 'failed'}; elapsed: {simulation.elapsed_s:.1f} s", flush=True)
     if result is not None:
         print(f"Parked bay wait: {result.bay_wait_s:.1f} s", flush=True)
         for vehicle in result.vehicles:
@@ -388,9 +386,7 @@ def _run_delivery(args: argparse.Namespace) -> int:
         from rover.core.tianmen_delivery import build_delivery
 
         ai_truck = {"ab": None, "a": "B", "b": "A"}[args.role or "a"]
-        _, simulation = build_delivery(
-            args.route or "short", args.difficulty or "normal", ai_truck, bay_practice=args.bay_practice,
-        )
+        _, simulation = build_delivery(args.route or "short", args.difficulty or "normal", ai_truck)
         return _show_delivery_check(simulation)
 
     from rover.desktop.mountain_delivery_session import run_delivery_app
@@ -417,7 +413,7 @@ def main() -> int:
     parser.add_argument("--ai", choices=("A", "B"), help="assign one truck to AI in dual mode")
     parser.add_argument(
         "--bay-practice", action="store_true",
-        help="start near the passing bay (choose the Tianmen route with --delivery --check)",
+        help="start near the passing bay with a human driving A and AI driving B",
     )
     parser.add_argument(
         "--two-windows", action="store_true",
@@ -439,8 +435,7 @@ def main() -> int:
         parser.error("--route, --role and --difficulty apply to --delivery --check")
     if args.delivery:
         if any((args.tianmen, args.coach, args.scaled_truck, args.tianmen_from is not None, args.solo, args.empty,
-                args.narrow, args.dual, args.ai, args.two_windows, args.transport_demo, args.round_trip,
-                args.bay_practice and not args.check)):
+                args.narrow, args.dual, args.ai, args.bay_practice, args.two_windows, args.transport_demo, args.round_trip)):
             parser.error("--delivery starts its own route and role selection")
         return _run_delivery(args)
     if args.round_trip and not args.transport_demo:

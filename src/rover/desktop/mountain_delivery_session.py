@@ -30,9 +30,7 @@ class DeliverySession(QObject):
         choice = self.launcher.choice
         if choice is None or self.drive is not None:
             return
-        scene, simulation = build_delivery(
-            choice.route, choice.difficulty, choice.ai_truck, bay_practice=choice.bay_practice,
-        )
+        scene, simulation = build_delivery(choice.route, choice.difficulty, choice.ai_truck)
         if choice.two_windows:
             self.drive = show_two_truck_windows(
                 simulation, tianmen=scene, focus_truck=choice.host_truck, animate=self._animate,

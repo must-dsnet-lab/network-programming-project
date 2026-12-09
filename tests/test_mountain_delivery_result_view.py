@@ -1,10 +1,10 @@
 import unittest
-from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
+from rover.core.mountain_traffic import DeliveryResult, DeliveryVehicleResult
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
 from tests.qt_fixture import dispose_widget
 
@@ -14,16 +14,15 @@ class TestMountainDeliveryResultView(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def make_dialog(self, *, practice=False, succeeded=True):
-        result = SimpleNamespace(
+    def make_dialog(self, *, succeeded=True):
+        result = DeliveryResult(
             route_label="短途",
-            practice=practice,
             succeeded=succeeded,
             elapsed_s=82.4,
             bay_wait_s=12.7,
             vehicles=(
-                SimpleNamespace(truck_id="A", cargo_serviced=True, collision_count=1, health=92.5),
-                SimpleNamespace(
+                DeliveryVehicleResult(truck_id="A", cargo_serviced=True, collision_count=1, health=92.5),
+                DeliveryVehicleResult(
                     truck_id="B", cargo_serviced=succeeded, collision_count=3,
                     health=77.0 if succeeded else 0.0,
                 ),
@@ -55,22 +54,10 @@ class TestMountainDeliveryResultView(unittest.TestCase):
         self.assertIn("装货待完成", text)
         self.assertIn("0.0%", text)
 
-    def test_practice_shows_outcome_and_vehicle_metrics_without_cargo(self):
-        for succeeded, outcome in ((True, "练习完成"), (False, "练习失败")):
-            with self.subTest(succeeded=succeeded):
-                dialog = self.make_dialog(practice=True, succeeded=succeeded)
-                text = self.label_text(dialog)
-                self.assertIn(outcome, text)
-                self.assertIn("会车停等", text)
-                self.assertIn("剩余耐久", text)
-                self.assertNotIn("卸货", text)
-                self.assertNotIn("装货", text)
-                self.assertEqual(dialog.retry_button.text(), "重新练习")
-
     def test_result_buttons_finish_the_open_dialog_with_the_selected_action(self):
         for button_name, action in (("retry_button", "retry"), ("lobby_button", "lobby")):
             with self.subTest(action=action):
-                dialog = self.make_dialog(practice=True, succeeded=False)
+                dialog = self.make_dialog(succeeded=False)
                 finished_actions = []
                 dialog.finished.connect(lambda _code: finished_actions.append(dialog.action))
                 dialog.open()

@@ -15,8 +15,10 @@ class Difficulty(StrEnum):
     HARD = "hard"
 
 
-_DAMAGE_MULTIPLIER = {Difficulty.EASY: 0.65, Difficulty.NORMAL: 1.0, Difficulty.HARD: 1.45}
-_WALL_RESTITUTION = 0.30
+_DAMAGE_MULTIPLIER = {Difficulty.EASY: 0.45, Difficulty.NORMAL: 1.0, Difficulty.HARD: 2.40}
+_WALL_RESTITUTION = 0.55
+_WALL_SLIP_DECAY_PER_S = 3.0
+_SLIP_DECAY_PER_S = 5.0
 _VEHICLE_RESTITUTION = 0.25
 _RELEASE_GAP_M = 0.12
 _TRUCK_HEIGHT_M = 3.25
@@ -140,7 +142,8 @@ def _resolve_boundary(
     dt_s: float, mass_kg: float, difficulty: Difficulty,
 ) -> tuple[TruckState, ImpactState, Point]:
     notice = max(0.0, state._notice_s - dt_s)
-    decay = exp(-5.0 * dt_s)
+    wall_recoil = notice > 0.0 and state.contact in ("guardrail", "rock_wall")
+    decay = exp(-(_WALL_SLIP_DECAY_PER_S if wall_recoil else _SLIP_DECAY_PER_S) * dt_s)
     slip = (state.rebound_x_mps * decay, state.rebound_y_mps * decay)
     slip = (0.0, 0.0) if hypot(*slip) < 0.02 else slip
     state = replace(state, rebound_x_mps=slip[0], rebound_y_mps=slip[1],
@@ -166,9 +169,13 @@ def _resolve_boundary(
     state = replace(state, _active_edge=boundary.kind)
     fraction = _safe_fraction(lambda t: _road_boundary(road, _between(road, before, proposal, t)).gap_m < 0.0)
     corrected = _between(road, before, proposal, fraction)
-    normal_impulse = (1.0 + _WALL_RESTITUTION) * closing
-    reflected = (0.90 * velocity[0] + normal_impulse * boundary.normal[0],
-                 0.90 * velocity[1] + normal_impulse * boundary.normal[1])
+    # Hard hits scrub more speed along the wall. A shallow scrape can keep rolling.
+    tangent_retention = 0.94 - 0.28 * min(closing / 6.0, 1.0)
+    normal_speed = _dot(velocity, boundary.normal)
+    rebound_speed = max(0.0, normal_speed + (1.0 + _WALL_RESTITUTION) * closing)
+    normal_correction = rebound_speed - tangent_retention * normal_speed
+    reflected = (tangent_retention * velocity[0] + normal_correction * boundary.normal[0],
+                 tangent_retention * velocity[1] + normal_correction * boundary.normal[1])
     # Rotation can push the nose into the wall. Limit the energy assigned
     # to the linear model by that corner's actual approach velocity.
     limit = max(hypot(*velocity), hypot(*edge_velocity))
