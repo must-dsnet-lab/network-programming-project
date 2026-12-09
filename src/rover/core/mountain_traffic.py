@@ -8,7 +8,7 @@ from math import atan, atan2, ceil, cos, hypot, isfinite, radians, remainder, si
 from typing import TYPE_CHECKING, Literal
 
 from rover.core.driving import DriveInput
-from rover.core.mountain_impacts import Difficulty, ImpactState, resolve_impacts
+from rover.core.mountain_impacts import Difficulty, FallFloor, FallState, ImpactState, resolve_impacts
 from rover.core.mountain_road import MountainRoad, RoadProjection, _ramp, prototype_road
 from rover.core.mountain_simulation import (
     AGGREGATE_MASS_KG,
@@ -54,6 +54,9 @@ APRON_SPAWN_CLEARANCE_M = 10.0
 RETURN_LANE_TOLERANCE_M = 1.0
 RETURN_HEADING_MIN_COS = cos(radians(15.0))
 _DELIVERY_BAY_APPROACH_M = 20.0
+_GUARDRAIL_DEFORMATION_SPACING_M = 2.0
+_GUARDRAIL_DEFORMATION_RADIUS_M = 4.5
+_GUARDRAIL_YIELD_SPEED_MPS = 3.5
 
 
 class BayPassingPhase(StrEnum):
@@ -107,6 +110,7 @@ class DeliveryResult:
     elapsed_s: float
     bay_wait_s: float
     vehicles: tuple[DeliveryVehicleResult, ...]
+    falling_truck: TruckId | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +129,10 @@ class TrafficVehicle:
         return self.impact.health if self.impact is not None else None
 
     @property
+    def fall(self) -> FallState | None:
+        return self.impact.fall if self.impact is not None else None
+
+    @property
     def stopped_by_scene(self) -> bool:
         return self.collision is not None or self.finished
 
@@ -137,6 +145,7 @@ class MountainTrafficSimulation:
         ai_truck: TruckId | None = None, bay_practice: bool = False,
         transport_demo: bool = False, round_trip: bool = False,
         delivery: DeliveryRoute | None = None, difficulty: Difficulty = Difficulty.NORMAL,
+        fall_floor_at: FallFloor | None = None,
     ) -> None:
         if ai_truck not in (None, "A", "B"):
             raise ValueError("ai_truck must be A, B, or None")
@@ -151,6 +160,7 @@ class MountainTrafficSimulation:
         self.round_trip = round_trip
         self.delivery = delivery
         self.difficulty = difficulty
+        self._fall_floor_at = fall_floor_at
         self.reset()
 
     def reset(self) -> None:
@@ -201,6 +211,29 @@ class MountainTrafficSimulation:
         self.yielding_truck: TruckId | None = None
         self._checked_parked_truck: TruckState | None = None
         self._parked_min_station_m: float | None = None
+        self._guardrail_deformations_m: dict[float, float] = {}
+        self.guardrail_revision = 0
+
+    @property
+    def has_guardrail_deformation(self) -> bool:
+        return bool(self._guardrail_deformations_m)
+
+    def guardrail_deflection_m(self, station_m: float) -> float:
+        """Outside deflection of the affected rail near this station."""
+        return max((
+            amount_m * (1.0 - _ramp(abs(station_m - centre_m), 0.0, _GUARDRAIL_DEFORMATION_RADIUS_M))
+            for centre_m, amount_m in self._guardrail_deformations_m.items()
+        ), default=0.0)
+
+    def _deform_guardrail(self, station_m: float, closing_speed_mps: float, mass_kg: float) -> None:
+        excess = closing_speed_mps - _GUARDRAIL_YIELD_SPEED_MPS
+        if excess <= 0.0:
+            return
+        centre_m = round(station_m / _GUARDRAIL_DEFORMATION_SPACING_M) * _GUARDRAIL_DEFORMATION_SPACING_M
+        amount_m = min(0.68, 0.12 * excess * sqrt(mass_kg / LARGE_EMPTY_MASS_KG))
+        if amount_m > self._guardrail_deformations_m.get(centre_m, 0.0):
+            self._guardrail_deformations_m[centre_m] = amount_m
+            self.guardrail_revision += 1
 
     def vehicle(self, vehicle_id: TruckId) -> TrafficVehicle:
         return self._vehicles[vehicle_id]
@@ -285,7 +318,7 @@ class MountainTrafficSimulation:
     def _transport_action_blocked(self, vehicle: TrafficVehicle) -> TransportAction | None:
         if not self.transport_demo:
             return TransportAction.INACTIVE
-        if vehicle.collision is not None:
+        if vehicle.collision is not None or vehicle.fall is not None:
             return TransportAction.COLLISION
         if vehicle.truck.speed_mps != 0.0:
             return TransportAction.MOVING
@@ -348,6 +381,7 @@ class MountainTrafficSimulation:
             ))
         self._delivery_result = DeliveryResult(
             self.delivery.label, not failed, self.elapsed_s, self._bay_wait_s, tuple(results),
+            next((truck_id for truck_id, vehicle in self._vehicles.items() if vehicle.collision == "fall"), None),
         )
 
     def _return_action_blocked(self, vehicle_id: TruckId, zone: tuple[float, float]) -> TransportAction | None:
@@ -594,7 +628,7 @@ class MountainTrafficSimulation:
             raise ValueError("delivery pilot requires an active delivery")
         vehicle = self.vehicle(vehicle_id)
         stopped = MountainDriveInput(0.0, 1.0, 0.0)
-        if vehicle.stopped_by_scene:
+        if vehicle.stopped_by_scene or vehicle.fall is not None:
             return stopped
 
         truck = vehicle.truck
@@ -765,7 +799,7 @@ class MountainTrafficSimulation:
         a, b = self.vehicle("A"), self.vehicle("B")
         assert a.impact is not None and b.impact is not None
         proposals = tuple(
-            vehicle.truck if vehicle.stopped_by_scene or vehicle.parking_brake else _drive_truck(
+            vehicle.truck if vehicle.stopped_by_scene or vehicle.parking_brake or vehicle.fall is not None else _drive_truck(
                 self.road, vehicle.truck, controls, dt_s, loaded=vehicle.loaded,
                 turn_radius_m=TIANMEN_TRUCK_TURN_RADIUS_M, wheelbase_m=TIANMEN_TRUCK_WHEELBASE_M,
                 rear_axle_to_center_m=TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M, automatic_low_range=True,
@@ -776,20 +810,24 @@ class MountainTrafficSimulation:
         trucks, impacts = resolve_impacts(
             self.road, (a.truck, b.truck), proposals, (a.impact, b.impact), dt_s,
             difficulty=self.difficulty, masses_kg=masses,
+            on_guardrail_impact=self._deform_guardrail, fall_floor_at=self._fall_floor_at,
         )
         for vehicle_id, vehicle, truck, impact in zip(("A", "B"), (a, b), trucks, impacts):
             moving = truck.speed_mps > 0.02 or hypot(impact.rebound_x_mps, impact.rebound_y_mps) > 0.02
-            collision = vehicle.collision if impact.health else (vehicle.collision or impact.contact)
+            ended_fall = impact.fall is not None and impact.fall.landed
+            collision = vehicle.collision or (impact.contact if ended_fall or not impact.health else None)
             self._vehicles[vehicle_id] = replace(
                 vehicle, truck=truck, impact=impact, collision=collision,
-                parking_brake=vehicle.parking_brake and not moving,
+                parking_brake=vehicle.parking_brake and not moving and impact.fall is None,
             )
         next_a, next_b = self.vehicle("A"), self.vehicle("B")
-        if abs(next_a.truck.z_m - next_b.truck.z_m) < 4.0:
+        both_on_road = next_a.fall is None and next_b.fall is None
+        if both_on_road and abs(next_a.truck.z_m - next_b.truck.z_m) < 4.0:
             clearance = _vehicle_clearance(_footprint(next_a.truck), _footprint(next_b.truck))
             if self.closest_clearance_m is None or clearance < self.closest_clearance_m:
                 self.closest_clearance_m = clearance
-        self._update_delivery_passing((a.truck, b.truck))
+        if both_on_road or next_a.collision is not None or next_b.collision is not None:
+            self._update_delivery_passing((a.truck, b.truck))
         self.elapsed_s += dt_s
         self._settle_delivery()
 

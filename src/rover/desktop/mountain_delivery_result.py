@@ -34,6 +34,8 @@ class DeliveryResultDialog(QDialog):
         course.addRow("路线", route)
         course.addRow("本轮用时", QLabel(f"{result.elapsed_s:.1f} 秒"))
         course.addRow("会车停等", QLabel(f"{result.bay_wait_s:.1f} 秒"))
+        if result.falling_truck is not None:
+            course.addRow("失败原因", QLabel(f"{result.falling_truck} 车坠落"))
         layout.addLayout(course)
 
         vehicles = QHBoxLayout()

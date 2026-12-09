@@ -14,7 +14,7 @@ class TestMountainDeliveryResultView(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def make_dialog(self, *, succeeded=True):
+    def make_dialog(self, *, succeeded=True, falling_truck=None):
         result = DeliveryResult(
             route_label="短途",
             succeeded=succeeded,
@@ -27,6 +27,7 @@ class TestMountainDeliveryResultView(unittest.TestCase):
                     health=77.0 if succeeded else 0.0,
                 ),
             ),
+            falling_truck=falling_truck,
         )
         dialog = DeliveryResultDialog(result)
         self.addCleanup(dispose_widget, dialog)
@@ -53,6 +54,12 @@ class TestMountainDeliveryResultView(unittest.TestCase):
         self.assertIn("卸货已完成", text)
         self.assertIn("装货待完成", text)
         self.assertIn("0.0%", text)
+
+    def test_fall_failure_names_the_truck_in_the_result(self):
+        dialog = self.make_dialog(succeeded=False, falling_truck="B")
+        text = self.label_text(dialog)
+        self.assertIn("运输失败", text)
+        self.assertIn("B 车坠落", text)
 
     def test_result_buttons_finish_the_open_dialog_with_the_selected_action(self):
         for button_name, action in (("retry_button", "retry"), ("lobby_button", "lobby")):

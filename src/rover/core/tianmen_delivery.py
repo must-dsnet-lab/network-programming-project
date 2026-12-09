@@ -1,11 +1,13 @@
 """Selectable mountain haul legs on the scaled Tianmen alignment."""
 
 from dataclasses import dataclass, replace
+from functools import partial
+from math import floor
 
 from rover.core.mountain_impacts import Difficulty
 from rover.core.mountain_road import RoadPoint
 from rover.core.mountain_traffic import MountainTrafficSimulation, TruckId
-from rover.core.tianmen_scene import TianmenScene, tianmen_scene
+from rover.core.tianmen_scene import TianmenScene, TianmenTerrain, tianmen_scene
 
 
 _STATION_HALF_LENGTH_M = 14.0
@@ -14,6 +16,7 @@ _STATION_WIDTH_M = 18.0
 _BAY_HALF_LENGTH_M = 17.0
 _BAY_TAPER_M = 12.0
 _BAY_WIDTH_M = 4.4
+_VALLEY_GUARDRAIL_GAPS_M = ((5400.0, 5420.0),)
 
 
 @dataclass(frozen=True)
@@ -56,9 +59,11 @@ def build_delivery(
         bay_end_m=itinerary.bay_center_m + _BAY_HALF_LENGTH_M,
         _bay_taper_m=_BAY_TAPER_M,
         _bay_extra_width_m=_BAY_WIDTH_M,
+        guardrail_gaps_m=_VALLEY_GUARDRAIL_GAPS_M,
     )
     return replace(scene, road=road), MountainTrafficSimulation(
         road, ai_truck=ai_truck, transport_demo=True, delivery=itinerary, difficulty=Difficulty(difficulty),
+        fall_floor_at=partial(_terrain_height_at, scene.terrain),
     )
 
 
@@ -67,3 +72,16 @@ def _widen_station(point: RoadPoint, station_m: float) -> RoadPoint:
     weight = max(0.0, min(1.0, 1.0 - distance / _STATION_TAPER_M))
     blend = weight * weight * (3.0 - 2.0 * weight)
     return replace(point, width_m=point.width_m + max(0.0, _STATION_WIDTH_M - point.width_m) * blend)
+
+
+def _terrain_height_at(terrain: TianmenTerrain, x_m: float, y_m: float) -> float | None:
+    col = (x_m - terrain.x0_m) / terrain.spacing_m
+    row = (y_m - terrain.y0_m) / terrain.spacing_m
+    i, j = floor(col), floor(row)
+    grid = terrain.heights_m
+    if not (0 <= i < len(grid[0]) - 1 and 0 <= j < len(grid) - 1):
+        return None
+    tx, ty = col - i, row - j
+    south = grid[j][i] * (1.0 - tx) + grid[j][i + 1] * tx
+    north = grid[j + 1][i] * (1.0 - tx) + grid[j + 1][i + 1] * tx
+    return south * (1.0 - ty) + north * ty

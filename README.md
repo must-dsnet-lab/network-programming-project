@@ -72,7 +72,7 @@
 
 ### 期末三维盘山运输
 
-在天门山比例场景运行双车运输。A 满载碎石上山，在工程站卸货。B 空载下山，在 A 的出发站装货。短途 **775 m**、中途 **1,875 m**、长途 **5,900 m**，各有一个固定会车湾。 [站点与路线](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
+在天门山比例场景运行双车运输。A 满载上山，在工程站卸货。B 空载下山，在 A 的出发站装货。短途 **775 m** 运袋装水泥，中途 **1,875 m** 运成捆钢管，长途 **5,900 m** 运碎石，各有一个固定会车湾。 [站点与路线](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 
 <a id="mountain-transport-current"></a>
 
@@ -87,13 +87,13 @@
 
 - **选择角色。** 单人可开 A 或 B，另一辆由 AI 驾驶。AB 本机模式可创建多个房间，每个房间保存路线、难度和房主座位。选定房间后，另一座位加入并打开两个驾驶窗口，键盘操控当前聚焦窗口的车辆。 [房间与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
 - **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
-- **碰撞与耐久。** 三档使用相同的道路和车辆操控，初始耐久均为 100，简单、普通、困难的伤害倍率分别为 0.45、1.00、2.40。轻擦后仍可修正方向，重撞岩壁或护栏会明显降速并向路内侧回弹。持续贴住同一侧路缘只结算一次，耐久归零后可从失败结算页重开。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
+- **碰撞与耐久。** 初始耐久均为 100，简单、普通、困难的碰撞伤害倍率分别为 0.45、1.00、2.40。重撞护栏会留下局部变形。三条路线在道路里程 5,400–5,420 m 共用一处谷侧无护栏段，驶离支撑区后进入坠落，按独立规则扣耐久并在结算中标注坠落车辆。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
 
 货车默认 D 挡，油门上限从 0% 起步。点按 `Shift` 每次升一档，六个上限位置的前进限速为 0、6、14、24、36、48 km/h。长按 `Shift` 0.5 秒先降一档，之后每 0.3 秒再降一档。`W/S` 前进或倒车，`空格` 制动。行驶中按反向键会先减速，停稳后转为反向行驶，同时按 `W` 和 `S` 则保持制动。`↑+←` / `↑+→` 逐步转向，只按住 `↑` 保舵，松开后平滑回中。`X` 立即回中。 [驾驶键位与限速](docs/final-mountain-transport-scenario.md#油门档位与车速)
 
 按 `F` 切换驾驶室和第三人称，第三人称下用左键拖动绕车。按 `V` 查看全景，左键拖动平移、右键拖动旋转，滚轮缩放，`C` 恢复初始构图。驾驶室眼点在车身左侧，主镜看后方，广角近距镜看车旁路缘。 [驾驶室视角](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck)
 
-以下两张图取自 Windows 本机短途脚本复跑，截图时 B 已进湾，A 正沿主路通过。
+以下两张图记录三维原型的 Windows 本机短途复跑。截图时 B 已进湾，A 正沿主路通过。
 
 ![天门山运输任务的驾驶室，含左右两组后视镜、任务提示和油门仪表](reference_image/mountain/tianmen-delivery-cab.png)
 
@@ -108,7 +108,7 @@
 本轮沿用 PySide6 和天门山运输场景。每轮先做自动复跑，再由项目负责人亲自操作并确认，通过后进入下一轮。UE5 研究及迁移数据另行保留。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
 
 - [ ] **第 1 轮 · 完整运输与弯道驾驶反馈。** 负责人已在 `c92b5d1` 实测确认三档难度差异、碰撞后的离壁反弹距离和结算统计。新增的屏幕撞击反馈待实玩验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
-- [ ] **第 2 轮 · 装卸站点布景。** 三条路线的取货站与共用山顶工点已配站牌、导向标线和装卸道具。取货与卸料区用不同颜色区分。驾驶室进站、掉头和停车装卸待实玩验收。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)
+- [ ] **第 2 轮 · 装卸站点与场景修订。** 各站配不同体量的建筑和对应的货物，满载敞篷车显示该趟物料。实玩核对装卸、贴岩弯的遮挡、有栏段重撞和无栏段坠落。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)
 - [ ] **第 3 轮 · 独立 Windows 三维包。** 交付双击启动的 PySide6 期末包，验证无开发环境启动和退出，实测同机双驾驶窗口的帧时间和行驶用时。
 - [ ] **第 4 轮 · 物理双机局域网。** 两台电脑各驾驶一辆车，在一台权威仿真主机上完成会车、倒车、驻车和两端装卸。验证 TLS 登录、签名 UDP 控制、分车遥测及任一端失联后的保护。
 - [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。

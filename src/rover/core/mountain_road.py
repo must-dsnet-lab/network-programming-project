@@ -48,6 +48,7 @@ class MountainRoad:
     _bay_extra_width_m: float = 2.0
     apron_extension_m: float = 0.0
     apron_taper_m: float = 0.0
+    guardrail_gaps_m: tuple[tuple[float, float], ...] = ()
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
     _projection_blocks: tuple[tuple[float, float, float, float, tuple[tuple[RoadPoint, RoadPoint], ...]], ...] = field(
         init=False, repr=False,
@@ -141,6 +142,10 @@ class MountainRoad:
         widening = _ramp(point.s_m, self.bay_start_m - self._bay_taper_m, self.bay_start_m)
         widening -= _ramp(point.s_m, self.bay_end_m, self.bay_end_m + self._bay_taper_m)
         return -half_width_m - self._bay_extra_width_m * widening, half_width_m
+
+    def has_guardrail(self, s_m: float) -> bool:
+        """Return whether the valley-side edge is protected at this station."""
+        return not any(start <= s_m <= end for start, end in self.guardrail_gaps_m)
 
 
 _BEND = (20.0, 28.0, 64.0, 72.0)

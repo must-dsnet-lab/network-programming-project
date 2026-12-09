@@ -8,6 +8,7 @@ from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter
 
 from rover.desktop.appearance import desktop_font
+from rover.desktop.mountain_cargo import cargo_mesh, cargo_name
 
 if TYPE_CHECKING:
     from rover.core.mountain_road import MountainRoad
@@ -15,8 +16,23 @@ if TYPE_CHECKING:
     from rover.desktop.mountain_view import _Face
 
 
+_PICKUP_TERRACES = {
+    "short": (-16.0, 17.0, 1, 8.7),
+    "medium": (-17.0, 16.0, 1, 11.5),
+    "long": (-23.0, 24.0, 1, 14.0),
+}
+
+
+def delivery_station_terraces(route: "DeliveryRoute") -> tuple[tuple[float, float, int, float], ...]:
+    before, after, side, width = _PICKUP_TERRACES.get(route.key, _PICKUP_TERRACES["short"])
+    return (
+        (route.start_m + before, route.start_m + after, side, width),
+        (route.end_m - 19.0, route.end_m + 18.0, 1, 11.0),
+    )
+
+
 @cache
-def _station_sign(label: str, worksite: bool) -> QImage:
+def _station_sign(label: str, material: str, worksite: bool) -> QImage:
     image = QImage(504, 180, QImage.Format.Format_RGB32)
     image.fill(QColor("#234745" if worksite else "#423822"))
     ink = QColor("#abd9c9" if worksite else "#f7ce87")
@@ -33,7 +49,7 @@ def _station_sign(label: str, worksite: bool) -> QImage:
         painter.drawText(QRectF(115, 30, 365, 67), Qt.AlignmentFlag.AlignVCenter, label)
         painter.setPen(ink)
         painter.setFont(desktop_font(29))
-        caption = "工程卸料区" if worksite else "碎石装车区"
+        caption = f"{material}卸料区" if worksite else f"{material}装车区"
         painter.drawText(QRectF(118, 102, 362, 40), Qt.AlignmentFlag.AlignVCenter, caption)
     return image
 
@@ -53,23 +69,41 @@ def delivery_station_faces(road: "MountainRoad", route: "DeliveryRoute", face: "
     def ground_marking(vertices, color):
         faces.append(face(tuple(road_vertex(s, lateral, 0.045) for s, lateral in vertices), QColor(color), -0.28))
 
-    def box(start, end, inner, outer, bottom, top, color, *, side=1):
+    def box(start, end, inner, outer, bottom, top, color, *, side=1, road_wall=True):
         corners = ((start, inner), (end, inner), (end, outer), (start, outer))
         base = [edge_vertex(s, offset, bottom, side) for s, offset in corners]
         cover = [edge_vertex(s, offset, top, side) for s, offset in corners]
         paint = QColor(color)
         faces.append(face(tuple(cover), paint.lighter(116)))
         for i, shade in enumerate((106, 93, 83, 95)):
+            if i == 0 and not road_wall:
+                continue
             j = (i + 1) % 4
             faces.append(face((base[i], base[j], cover[j], cover[i]), paint.lighter(shade)))
 
-    def aggregate(station):
-        corners = ((station - 1.9, 0.76), (station + 1.7, 0.70), (station + 2.0, 2.72),
-                   (station - 0.6, 3.28), (station - 2.1, 2.12))
-        footprint = [edge_vertex(s, q, 0.16) for s, q in corners]
-        tip = edge_vertex(station + 0.35, 1.98, 1.68)
-        for i, color in enumerate(("#a49e8a", "#8d8979", "#9f9885", "#c2b69d", "#b4ab95")):
-            faces.append(face((footprint[i], footprint[(i + 1) % 5], tip), QColor(color)))
+    def roof(start, end, inner, outer, eaves, peak, color, *, side):
+        ridge = (inner + outer) / 2
+        corners = [edge_vertex(s, q, eaves, side) for s, q in
+                   ((start, inner), (end, inner), (end, outer), (start, outer))]
+        a, b = (edge_vertex(s, ridge, peak, side) for s in (start, end))
+        faces.append(face((corners[0], corners[1], b, a), QColor(color).lighter(117)))
+        faces.append(face((a, b, corners[2], corners[3]), QColor(color)))
+        for section in ((corners[3], a, corners[0]), (corners[1], b, corners[2])):
+            faces.append(face(section, QColor(color).darker(115)))
+
+    def platform(start, end, width, depth, *, side):
+        box(start, end, .36, width, -.64, .08, "#92958c", side=side)
+        for s in (start + 1.0, (start + end) / 2, end - 1.0):
+            box(s - .58, s + .58, width * .65, width * .84, -depth, -.63, "#747e7c", side=side)
+
+    def shipment(station, center, length, width, height, *, side):
+        if route.key != "long":
+            box(station - length * .5, station + length * .5, center - width * .5, center + width * .5,
+                .10, .21, "#927657", side=side)
+        for polygon, color in cargo_mesh(route.key):
+            vertices = tuple(edge_vertex(station + x * length, center + y * width, .21 + z * height, side)
+                             for x, y, z in polygon)
+            faces.append(face(vertices, QColor(color)))
 
     for worksite, center, label in ((False, route.start_m, route.start_label), (True, route.end_m, "山顶工点")):
         paint = "#8bc9ba" if worksite else "#f4c779"
@@ -102,25 +136,74 @@ def delivery_station_faces(road: "MountainRoad", route: "DeliveryRoute", face: "
             bottom_right = edge_vertex(sign, 0.41, bottom, direction)
             bottom_left = edge_vertex(sign, outer, bottom, direction)
             faces.append(face((top_left, top_right, bottom_right, bottom_left), QColor("#2c3f38"),
-                              -0.13, _station_sign(label, worksite)))
+                              -0.13, _station_sign(label, cargo_name(route.key), worksite)))
 
-        # Loading shed or field office, on a short platform cut into the roadside.
-        shed_length = {"short": 5.0, "medium": 7.0, "long": 9.0}[route.key] if not worksite else 6.6
-        start, end = center - 4.0, center - 4.0 + shed_length
-        box(start - 0.28, end + 0.28, 0.26, 3.82, -2.4, 0.16, "#828378")
-        box(start, end, 0.48, 3.54, 0.16, 2.86, "#9eab9f" if worksite else "#9c8061")
-        box(start - 0.21, end + 0.21, 0.33, 3.68, 2.86, 3.04, "#344443")
         if worksite:
-            box(start + 0.64, end - 2.0, 0.42, 0.48, 1.36, 2.29, "#466c6c")
-            for i in range(3):
-                barrier = center + 6.0 + 0.86 * i
-                box(barrier, barrier + 0.65, 0.54, 0.86, 0.16, 0.80, "#f1a958" if i != 1 else "#eee1bc")
+            # A field office and open receiving yard share the same engineered terrace.
+            platform(center - 18.0, center + 16.0, 9.6, 6.0, side=1)
+            box(center - 13.5, center + 1.5, 3.0, 8.7, .08, 4.8, "#a3b7aa")
+            box(center - 13.8, center + 1.8, 2.7, 9.0, 4.8, 5.04, "#345659")
+            for start, end in ((-12.1, -9.0), (-7.4, -4.6), (-2.5, .2)):
+                box(center + start, center + end, 2.94, 3.01, 2.2, 3.72, "#526b71")
+            box(center - 4.1, center - 2.7, 2.91, 3.01, .08, 2.99, "#4b7471")
+            for offset in (3.9, 6.7, 9.5):
+                barrier = center + offset
+                box(barrier, barrier + 1.22, .70, 1.03, .08, .79, "#d6a35e")
+                box(barrier + .17, barrier + .63, .66, .71, .24, .64, "#eee1bc")
+            shipment(center + 9.7, 4.7, 6.0, 3.1, 2.2, side=1)
+            shipment(center + 11.3, 7.6, 5.7, 2.5, 2.0, side=1)
+        elif route.key == "medium":
+            # A high, open-sided transfer shed leaves the tube stacks visible from the road.
+            platform(center - 16.0, center + 15.5, 10.3, 6.0, side=1)
+            start, end = center - 13.5, center + 5.0
+            for s in (start, start + 4.6, start + 9.2, start + 13.8, end):
+                for outward in (1.15, 8.85):
+                    box(s - .14, s + .14, outward - .16, outward + .16, .08, 6.10, "#48716e")
+                    box(s - .23, s + .23, outward - .25, outward + .25, .08, .86, "#c3a15b")
+                box(s - .13, s + .13, 1.12, 8.90, 5.78, 6.09, "#45615e")
+            roof(start - .45, end + .45, .76, 9.31, 6.07, 7.35, "#477477", side=1)
+            box(start, end, 8.83, 9.10, .08, 2.4, "#7f897d")
+            shipment(center - 8.1, 3.50, 6.8, 3.5, 2.1, side=1)
+            shipment(center - 1.0, 5.80, 6.8, 3.5, 2.1, side=1)
+            shipment(center + 10.4, 5.28, 7.2, 3.8, 2.1, side=1)
+        elif route.key == "long":
+            # The main depot has three tall loading doors and a separate open aggregate yard.
+            platform(center - 22.0, center + 22.0, 12.8, 8.0, side=1)
+            start, end = center - 14.0, center + 12.6
+            siding = "#aa926d"
+            box(start, end, 3.12, 11.65, .08, 6.7, siding, road_wall=False)
+            roof(start - .42, end + .42, 2.68, 12.1, 6.70, 8.68, "#4d5250", side=1)
+            next_wall = start
+            for offset in (-9.6, -.75, 8.0):
+                door = center + offset
+                box(next_wall, door - 2.2, 3.12, 3.22, .08, 6.70, siding)
+                box(door - 2.2, door + 2.2, 3.12, 3.22, 4.96, 6.70, siding)
+                box(door - 2.2, door + 2.2, 3.11, 3.21, .09, 4.96, "#514c45")
+                for slat in (.88, 1.52, 2.16, 2.80, 3.44, 4.08):
+                    box(door - 2.04, door + 2.04, 3.06, 3.10, slat, slat + .07, "#968976")
+                box(door - 2.58, door + 2.58, 1.32, 3.08, 4.91, 5.24, "#6d6859")
+                next_wall = door + 2.2
+            box(next_wall, end, 3.12, 3.22, .08, 6.70, siding)
+            for offset, outward in ((-17.6, 5.18), (17.4, 3.36), (18.0, 8.48)):
+                shipment(center + offset, outward, 6.0, 3.7, 2.55, side=1)
+            for offset in (-21.4, -13.5, 14.2, 21.3):
+                box(center + offset, center + offset + .27, 1.24, 11.6, .08, 1.02, "#a6a792")
         else:
-            box(start + 0.58, end - 0.58, 0.40, 0.48, 0.16, 2.32, "#454742")
-            for height in (0.52, 1.03, 1.54, 2.05):
-                box(start + 0.60, end - 0.60, 0.37, 0.40, height, height + 0.037, "#8f8b79")
-
-        pile = center - 7.4 if worksite else center + 7.2
-        box(pile - 2.4, pile + 2.3, 0.34, 3.6, -2.0, 0.16, "#7a7a6b")
-        aggregate(pile)
+            # The upper supply store has a pitched roof and a covered pallet loading porch.
+            platform(center - 15.2, center + 15.4, 7.7, 5.0, side=1)
+            start, end = center - 9.3, center + 3.3
+            wall = "#c2af87"
+            box(start, end, 2.32, 6.98, .08, 4.2, wall, road_wall=False)
+            roof(start - .39, end + .39, 1.90, 7.31, 4.21, 5.74, "#3c6555", side=1)
+            box(start, start + 1.5, 2.32, 2.43, .08, 4.2, wall)
+            box(start + 1.5, start + 5.9, 2.32, 2.43, 3.4, 4.2, wall)
+            box(start + 5.9, end - 4.65, 2.32, 2.43, .08, 4.2, wall)
+            box(end - 4.65, end - 1.2, 2.32, 2.43, .08, 1.9, wall)
+            box(end - 4.65, end - 1.2, 2.32, 2.43, 3.32, 4.2, wall)
+            box(end - 1.2, end, 2.32, 2.43, .08, 4.2, wall)
+            box(start + 1.5, start + 5.9, 2.29, 2.43, .08, 3.4, "#62574a")
+            box(end - 4.65, end - 1.2, 2.30, 2.43, 1.9, 3.32, "#819da1")
+            box(start + .8, start + 6.5, .96, 2.42, 3.25, 3.53, "#5b795f")
+            for offset in (6.4, 10.1, 13.1):
+                shipment(center + offset, 3.15, 2.05, 2.28, 1.62, side=1)
     return faces

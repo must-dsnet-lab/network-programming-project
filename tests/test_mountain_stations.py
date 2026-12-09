@@ -1,14 +1,17 @@
 import unittest
 from dataclasses import replace
+from math import hypot
 from unittest.mock import patch
 
 from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
-from rover.desktop.mountain_view import MountainWindow, _Camera
+from rover.desktop.mountain_stations import delivery_station_faces
+from rover.desktop.mountain_view import MountainWindow, _Camera, _Face, _truck_faces
 from tests.qt_fixture import dispose_widget
 
 
@@ -55,3 +58,56 @@ class TestDeliveryStationScenery(unittest.TestCase):
         with patch.object(_Camera, "_draw_face_image", record_sign):
             self.assertFalse(window.grab().isNull())
         self.assertTrue(any(box.intersects(QRectF(window.rect())) and box.width() >= 45 for box in calls))
+
+    def test_station_buildings_grow_from_supply_store_to_main_depot(self):
+        for key, minimum_roof_span_m in (("short", 10.0), ("medium", 14.0), ("long", 21.0)):
+            with self.subTest(route=key):
+                _, sim = build_delivery(key)
+                station = sim.road.at(sim.delivery.start_m)
+                faces = delivery_station_faces(sim.road, sim.delivery, _Face)
+                roofs = [face for face in faces if all(vertex[2] >= station.z_m + 3.0
+                         and hypot(vertex[0] - station.x_m, vertex[1] - station.y_m) < 45
+                         for vertex in face.vertices)]
+                span = max((hypot(a[0] - b[0], a[1] - b[1]) for face in roofs
+                            for a in face.vertices for b in face.vertices), default=0.0)
+                self.assertGreaterEqual(span, minimum_roof_span_m)
+
+    def test_each_delivery_load_has_its_own_visible_geometry_and_an_open_bed(self):
+        _, sim = build_delivery("short")
+        truck = replace(_at_road_point(sim.road.at(sim.delivery.start_m), 0.0, LARGE_TRUCK),
+                        x_m=0.0, y_m=0.0, z_m=0.0, heading_rad=0.0, pitch_rad=0.0)
+        samples = set()
+        for material in ("short", "medium", "long"):
+            with self.subTest(material=material):
+                kwargs = dict(small=False, cargo_route_key=material)
+                empty = _truck_faces(truck, loaded=False, **kwargs)
+                loaded = _truck_faces(truck, loaded=True, **kwargs)
+                added = [face for face in loaded if face not in empty]
+                self.assertGreaterEqual(len(added), 12)
+                samples.add(tuple((face.vertices, face.color.name()) for face in added))
+                for face in empty:
+                    x, y, z = zip(*face.vertices)
+                    self.assertFalse(min(x) < -2.0 and max(x) > 0.0
+                                     and min(y) < -0.8 and max(y) > 0.8 and min(z) > 1.4)
+        self.assertEqual(len(samples), 3)
+
+    def test_near_box_wall_occludes_cement_bags_from_an_oblique_view(self):
+        _, sim = build_delivery("short")
+        truck = replace(sim.vehicle("A").truck, x_m=0, y_m=0, z_m=0, heading_rad=0, pitch_rad=0)
+        camera = _Camera((-8.0, 10.0, 5.1), (-0.75, 0.0, 1.5), 720, 420)
+        frames = []
+        for loaded in (False, True):
+            image = QImage(720, 420, QImage.Format.Format_RGB32)
+            image.fill(0)
+            with QPainter(image) as painter:
+                camera.draw(painter, _truck_faces(truck, small=False, loaded=loaded, cargo_route_key="short"))
+            frames.append(image)
+
+        # The same outer-wall points should look identical whether the load behind them is present or absent.
+        for index in range(46):
+            for row in range(12):
+                point = (-4.4 + index * .10, truck.dimensions.width_m / 2, 1.36 + row * .045)
+                x, y, depth = camera.to_camera_space(point)
+                pixel = (round(camera.center_x + x * camera.focal_length / depth),
+                         round(camera.center_y - y * camera.focal_length / depth))
+                self.assertEqual(frames[0].pixel(*pixel), frames[1].pixel(*pixel), pixel)

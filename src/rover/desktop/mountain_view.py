@@ -1,7 +1,8 @@
 """A keyboard-driven 3D view of the local mountain-road simulation."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from math import atan2, ceil, copysign, cos, floor, hypot, pi, radians, remainder, sin, tan, tau
 from time import monotonic_ns
 from typing import TYPE_CHECKING
@@ -23,9 +24,10 @@ from rover.core.mountain_traffic import (
     BayPassingPhase, DestinationStatus, MountainTrafficSimulation, TrafficVehicle, TransportAction, TruckId,
 )
 from rover.desktop.mountain_cab import STEERING_WHEEL_LOCK_DEG, draw_cab, wheel_bounds
+from rover.desktop.mountain_cargo import cargo_mesh
 from rover.desktop.mountain_coach import coach_faces
 from rover.desktop.mountain_mirrors import draw_mirrors, driver_view, windshield_center
-from rover.desktop.mountain_stations import delivery_station_faces
+from rover.desktop.mountain_stations import delivery_station_faces, delivery_station_terraces
 
 if TYPE_CHECKING:
     from rover.core.tianmen_scene import TianmenScene, TianmenTerrain
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
 type Point3 = tuple[float, float, float]
 type StationZone = tuple[float, float, str]
+type TerrainTiles = dict[tuple[int, int], list[list[Point3]]]
 
 _FRAME_MS = 16
 _FRAME_NS = _FRAME_MS * 1_000_000
@@ -73,7 +76,7 @@ _PEDAL_PRESS_PER_S = 1.4
 _MIN_SPEED_STEERING_FACTOR = 0.32
 _STEERING_HINT = "↑+←/→ 转动   按住 ↑ 保舵   松开 ↑ 回中   X 立即回中"
 _TRAFFIC_COLORS: dict[TruckId, str] = {"A": "#d9aa58", "B": "#6eb5b1"}
-_COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞"}
+_COLLISIONS = {"rock_wall": "擦碰岩壁", "guardrail": "撞到护栏", "oncoming": "两车碰撞", "fall": "车辆坠落"}
 _BAY_GUIDANCE = {
     BayPassingPhase.WAITING: ("等待让行", "减速驶入会车湾", "停车等 A 车让行"),
     BayPassingPhase.READY_TO_PASS: ("可以通过", "保持停稳，等 B 车通过", "沿主路低速通过"),
@@ -172,6 +175,8 @@ class _Face:
     color: QColor
     depth_bias: float = 0.0  # Keeps painted lines above the surface they share.
     image: QImage | None = None
+    guardrail_stations_m: tuple[float, ...] = ()
+    pavement: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,34 +250,72 @@ class _Camera:
             (self.center_y + pad_y) / self.focal_length,
         )
 
+    @staticmethod
+    def _clip_frame(vertices: list[Point3], slopes: tuple[float, float, float, float]) -> list[Point3]:
+        for axis, slope, side in zip((0, 0, 1, 1), slopes, (1, -1, 1, -1)):
+            distances = [side * (point[axis] - point[2] * slope) for point in vertices]
+            if min(distances) >= 0.0:
+                continue
+            if max(distances) < 0.0:
+                return []
+            clipped = []
+            previous, previous_distance = vertices[-1], distances[-1]
+            for point, distance in zip(vertices, distances):
+                if (previous_distance >= 0.0) != (distance >= 0.0):
+                    weight = previous_distance / (previous_distance - distance)
+                    clipped.append(tuple(a + (b - a) * weight for a, b in zip(previous, point)))
+                if distance >= 0.0:
+                    clipped.append(point)
+                previous, previous_distance = point, distance
+            vertices = clipped
+        return vertices
+
+    @staticmethod
+    def _pavement_strips(vertices: list[Point3]) -> list[list[Point3]]:
+        a, b, c, d = vertices
+        span = max(abs(a[2] - b[2]), abs(d[2] - c[2]))
+        if min(a[2], b[2], c[2], d[2]) > 65.0 or span <= 3.0:
+            return [vertices]
+        count = min(8, ceil(span / 2.5))
+        # A nearby lane seen crosswise can fill the screen. Sort short lateral strips so its
+        # near half still covers the cut terrain under it even if its far half is much deeper.
+        near, far = [a], [d]
+        for index in range(1, count):
+            weight = index / count
+            near.append(tuple(start + weight * (stop - start) for start, stop in zip(a, b)))
+            far.append(tuple(start + weight * (stop - start) for start, stop in zip(d, c)))
+        near.append(b)
+        far.append(c)
+        return [[near[index], near[index + 1], far[index + 1], far[index]] for index in range(count)]
+
     def draw(
         self, painter: QPainter, faces: list[_Face], *, clip_screen: bool = False,
         pad_x: int = 0, pad_y: int = 0,
     ) -> None:
         transformed = {}
         visible = []
-        left, right, bottom, top = self.screen_slopes(pad_x, pad_y)
+        slopes = self.screen_slopes(pad_x, pad_y)
         for face in faces:
             vertices = []
-            image = face.image
             for point in face.vertices:
                 if point not in transformed:
                     transformed[point] = self.to_camera_space(point)
                 vertices.append(transformed[point])
-            if any(vertex[2] < self.near_m for vertex in vertices):
-                vertices = self.clip_near(vertices)
-                if len(vertices) < 3:
+            parts = self._pavement_strips(vertices) if clip_screen and face.pavement else [vertices]
+            for part in parts:
+                image = face.image
+                if any(vertex[2] < self.near_m for vertex in part):
+                    part = self.clip_near(part)
+                    if len(part) < 3:
+                        continue
+                    image = None
+                visible_part = self._clip_frame(part, slopes) if clip_screen else part
+                if len(visible_part) < 3:
                     continue
-                image = None
-            if clip_screen and (
-                all(x < z * left for x, _, z in vertices)
-                or all(x > z * right for x, _, z in vertices)
-                or all(y < z * bottom for _, y, z in vertices)
-                or all(y > z * top for _, y, z in vertices)
-            ):
-                continue
-            depth = sum(vertex[2] for vertex in vertices) / len(vertices) + face.depth_bias
-            visible.append((depth, vertices, face.color, image))
+                # A rock's near corner outside the viewport must not pull the depth of its far visible face forward.
+                depth = sum(vertex[2] for vertex in visible_part) / len(visible_part) + face.depth_bias
+                # Preserve the full quad's texture mapping. QPainter clips it at the viewport.
+                visible.append((depth, part if image is not None else visible_part, face.color, image))
 
         painter.setPen(Qt.PenStyle.NoPen)
         for _, vertices, color, image in sorted(visible, key=lambda item: item[0], reverse=True):
@@ -392,6 +435,29 @@ def _stream_bridge_spans(road: MountainRoad, crossings_m: tuple[float, ...]) -> 
     return tuple((max(0.0, station - 5.0), min(road.length_m, station + 5.0)) for station in crossings_m)
 
 
+def _guardrail_faces(start: RoadPoint, end: RoadPoint, right: float, next_right: float, *, post: bool) -> list[_Face]:
+    near, far = start.s_m, end.s_m
+    stations = (near, near, far, far)
+    faces = [
+        _Face((
+            _road_vertex(start, right - 0.03, 0.64), _road_vertex(start, right - 0.03, 0.82),
+            _road_vertex(end, next_right - 0.03, 0.82), _road_vertex(end, next_right - 0.03, 0.64),
+        ), QColor("#bbc0b4"), guardrail_stations_m=stations),
+        _Face((
+            _road_vertex(start, right - 0.14, 0.82), _road_vertex(start, right - 0.03, 0.82),
+            _road_vertex(end, next_right - 0.03, 0.82), _road_vertex(end, next_right - 0.14, 0.82),
+        ), QColor("#d8d9c5"), guardrail_stations_m=stations),
+    ]
+    if post:
+        foot = _road_vertex(start, right - 0.07, -0.12)
+        top = _road_vertex(start, right - 0.07, 0.84)
+        dx, dy = cos(start.heading_rad) * 0.16, sin(start.heading_rad) * 0.16
+        faces.append(_Face((foot, (foot[0] + dx, foot[1] + dy, foot[2]),
+                            (top[0] + dx, top[1] + dy, top[2]), top), QColor("#81938e"),
+                           guardrail_stations_m=(near,) * 4))
+    return faces
+
+
 def _road_scene(
     road: MountainRoad, station_zones: tuple[StationZone, ...] = (),
     *, terrain_backed: bool = False, crossings_m: tuple[float, ...] = (),
@@ -400,7 +466,8 @@ def _road_scene(
     zone_edges = {station for lower, upper, _ in station_zones for station in (lower, upper)}
     crossings = _stream_bridge_spans(road, crossings_m)
     crossing_edges = {s for a, b in crossings for s in (a, b)}
-    stations = sorted({*range(0, int(road.length_m), 2), road.length_m} | zone_edges | crossing_edges)
+    rail_edges = {station for gap in road.guardrail_gaps_m for station in gap}
+    stations = sorted({*range(0, int(road.length_m), 2), road.length_m} | zone_edges | crossing_edges | rail_edges)
     points = [road.at(s_m) for s_m in stations]
     edges = [road.bounds(s_m) for s_m in stations]
     sections = []
@@ -409,20 +476,23 @@ def _road_scene(
         next_right, next_left = edges[index + 1]
         faces = []
 
-        def strip(color: str, near: tuple[float, float], far: tuple[float, float], height: float = 0.0, bias: float = 0.0):
+        def strip(
+            color: str, near: tuple[float, float], far: tuple[float, float], height: float = 0.0, bias: float = 0.0,
+            *, pavement: bool = False,
+        ) -> None:
             vertices = tuple(_road_vertex(point, offset, height) for point, offset in (
                 (start, near[0]), (start, near[1]), (end, far[1]), (end, far[0]),
             ))
-            faces.append(_Face(vertices, QColor(color), bias))
+            faces.append(_Face(vertices, QColor(color), bias, pavement=pavement))
 
         road_right, next_road_right = -start.width_m / 2, -end.width_m / 2
         surface = next(
             (color for lower, upper, color in station_zones if lower <= start.s_m and end.s_m <= upper),
             "#444b50",
         )
-        strip(surface, (road_right, left), (next_road_right, next_left))
+        strip(surface, (road_right, left), (next_road_right, next_left), pavement=True)
         if right < road_right or next_right < next_road_right:
-            strip("#546666", (right, road_right), (next_right, next_road_right))
+            strip("#546666", (right, road_right), (next_right, next_road_right), pavement=True)
         strip("#eee3c7", (left - 0.15, left - 0.08), (next_left - 0.15, next_left - 0.08), 0.018, -0.07)
         strip("#eee3c7", (right + 0.08, right + 0.15), (next_right + 0.08, next_right + 0.15), 0.018, -0.07)
         if index % 3 == 0 and (not road.apron_extension_m or surface == "#444b50"):
@@ -454,18 +524,9 @@ def _road_scene(
                 _road_vertex(end, next_left, 0.82), _road_vertex(end, next_left, 0.64),
             ), QColor("#bbc0b4")))
 
-        rail = (right - 0.03, next_right - 0.03)
-        faces.append(_Face((
-            _road_vertex(start, rail[0], 0.64), _road_vertex(start, rail[0], 0.82),
-            _road_vertex(end, rail[1], 0.82), _road_vertex(end, rail[1], 0.64),
-        ), QColor("#bbc0b4")))
-        strip("#d8d9c5", (right - 0.14, right - 0.03), (next_right - 0.14, next_right - 0.03), 0.82)
-        if index % 2 == 0:
-            foot = _road_vertex(start, right - 0.07, -0.12)
-            top = _road_vertex(start, right - 0.07, 0.84)
-            dx, dy = cos(start.heading_rad) * 0.16, sin(start.heading_rad) * 0.16
-            faces.append(_Face((foot, (foot[0] + dx, foot[1] + dy, foot[2]),
-                                (top[0] + dx, top[1] + dy, top[2]), top), QColor("#81938e")))
+        if road.has_guardrail((start.s_m + end.s_m) / 2):
+            post = index % 2 == 0 or start.s_m in rail_edges
+            faces.extend(_guardrail_faces(start, end, right, next_right, post=post))
         sections.append((start.s_m, faces))
 
     # A transverse line marks the exact station boundary used for service eligibility.
@@ -479,6 +540,30 @@ def _road_scene(
     if road.apron_extension_m:
         sections.extend(_apron_faces(road))
     return sections, tuple((point.x_m, point.y_m, point.z_m) for point in points)
+
+
+def _with_guardrail_deformation(
+    road: MountainRoad, faces: list[_Face], deflection_at: Callable[[float], float],
+) -> list[_Face]:
+    shifts: dict[float, tuple[RoadPoint, float]] = {}
+    adjusted = []
+    for face in faces:
+        if not face.guardrail_stations_m:
+            adjusted.append(face)
+            continue
+        vertices = []
+        for (x, y, z), station in zip(face.vertices, face.guardrail_stations_m):
+            if station not in shifts:
+                shifts[station] = road.at(station), deflection_at(station)
+            point, deflection = shifts[station]
+            # Hold the foot of each post in place and bend its top with the rail.
+            fraction = min(1.0, max(0.0, (z - point.z_m) / 0.64))
+            offset = deflection * fraction
+            vertices.append((x + sin(point.heading_rad) * offset,
+                             y - cos(point.heading_rad) * offset, z - 0.28 * offset))
+        geometry = tuple(vertices)
+        adjusted.append(replace(face, vertices=geometry) if geometry != face.vertices else face)
+    return adjusted
 
 
 _LANDSCAPE_HAZE = QColor("#566e60")
@@ -569,14 +654,65 @@ def _distant_terrain_faces(terrain: "TianmenTerrain") -> list[_Face]:
     return faces
 
 
+def _terrain_tile(terrain: "TianmenTerrain", x: float, y: float) -> tuple[int, int]:
+    return floor((y - terrain.y0_m) / terrain.spacing_m), floor((x - terrain.x0_m) / terrain.spacing_m)
+
+
+def _terrain_mesh_height(terrain: "TianmenTerrain", mesh: TerrainTiles, x: float, y: float) -> float | None:
+    row, column = _terrain_tile(terrain, x, y)
+    tile = mesh.get((row, column))
+    if tile is None:
+        return None
+    count = len(tile) - 1
+    sub_x = count * ((x - terrain.x0_m) / terrain.spacing_m - column)
+    sub_y = count * ((y - terrain.y0_m) / terrain.spacing_m - row)
+    i, j = min(floor(sub_x), count - 1), min(floor(sub_y), count - 1)
+    u, v = sub_x - i, sub_y - j
+    a, b, c, d = tile[j][i][2], tile[j][i + 1][2], tile[j + 1][i][2], tile[j + 1][i + 1][2]
+    return a + v * (d - a) + (u - v) * (b - a) if u >= v else a + u * (d - a) + (v - u) * (c - a)
+
+
+def _terrain_clear_camera(terrain: "TianmenTerrain", mesh: TerrainTiles, pivot: Point3, eye: Point3) -> Point3:
+    offset = tuple(b - a for a, b in zip(pivot, eye))
+
+    def along(fraction: float) -> Point3:
+        x, y, z = (a + fraction * b for a, b in zip(pivot, offset))
+        return x, y, z
+
+    def obstructed(fraction: float) -> bool:
+        x, y, z = along(fraction)
+        ground = _terrain_mesh_height(terrain, mesh, x, y)
+        return ground is not None and z < ground + 0.5
+
+    # Test the whole sight line. A camera outside the rock may still be behind the nearest ridge.
+    clear = 0.0
+    for step in range(1, 17):
+        blocked = step / 16
+        if not obstructed(blocked):
+            clear = blocked
+            continue
+        for _ in range(5):
+            middle = (clear + blocked) / 2
+            if obstructed(middle):
+                blocked = middle
+            else:
+                clear = middle
+        return along(max(0.01, clear))
+    return eye
+
+
 def _terrain_faces(
     terrain: "TianmenTerrain", road: MountainRoad, watercourse: tuple[Point3, ...],
-    crossings_m: tuple[float, ...] = (),
+    crossings_m: tuple[float, ...] = (), *,
+    station_terraces: tuple[tuple[float, float, int, float], ...] = (), mesh: TerrainTiles | None = None,
 ) -> list[_Face]:
     spacing = terrain.spacing_m
     road_tiles = defaultdict(list)
+    terrace_tiles = defaultdict(list)
+    gap_tiles = defaultdict(list)
     stream_tiles = defaultdict(list)
-    mesh: dict[tuple[int, int], list[list[Point3]]] = {}
+    if mesh is None:
+        mesh = {}
 
     def index_feature(tiles, feature, x: float, y: float, reach: float) -> None:
         first_column = floor((x - reach - terrain.x0_m) / spacing)
@@ -589,8 +725,20 @@ def _terrain_faces(
 
     road_points = [road.at(station) for station in (*range(0, int(road.length_m), 2), road.length_m)]
     for point in road_points:
-        radius = max(abs(edge) for edge in road.bounds(point.s_m))
+        edges = road.bounds(point.s_m)
+        radius = max(abs(edge) for edge in edges)
         index_feature(road_tiles, (point, radius), point.x_m, point.y_m, radius + 11.0)
+        for start, end in road.guardrail_gaps_m:
+            if start - 3.0 < point.s_m < end + 3.0:
+                strength = min(1.0, (point.s_m - start + 3.0) / 4.0, (end + 3.0 - point.s_m) / 4.0)
+                gap = point, cos(point.heading_rad), sin(point.heading_rad), edges[0], strength
+                index_feature(gap_tiles, gap, point.x_m, point.y_m, radius + 13.0)
+        for start, end, side, extent in station_terraces:
+            distance = max(start - point.s_m, point.s_m - end, 0.0)
+            if distance < 5.0:
+                edge = edges[0 if side < 0 else 1] * side
+                feature = point, cos(point.heading_rad), sin(point.heading_rad), side, edge, extent, 1 - distance / 5
+                index_feature(terrace_tiles, feature, point.x_m, point.y_m, radius + extent + 8.0)
     for point in watercourse:
         index_feature(stream_tiles, point, point[0], point[1], 11.0)
 
@@ -598,8 +746,10 @@ def _terrain_faces(
     for row, (lower, upper) in enumerate(zip(terrain.heights_m, terrain.heights_m[1:])):
         for column, (sw, se, nw, ne) in enumerate(zip(lower, lower[1:], upper, upper[1:])):
             road_grade = road_tiles.get((row, column), ())
+            terraces = terrace_tiles.get((row, column), ())
+            gaps = gap_tiles.get((row, column), ())
             stream_grade = stream_tiles.get((row, column), ())
-            count = max(1, ceil(spacing / 4.0)) if road_grade or stream_grade else 1
+            count = max(1, ceil(spacing / 4.0)) if road_grade or terraces or stream_grade else 1
             step = spacing / count
             tile = []
             near_road = []
@@ -614,16 +764,33 @@ def _terrain_faces(
                     original = (1.0 - fy) * (sw + (se - sw) * fx) + fy * (nw + (ne - nw) * fx)
                     fill, ceiling = original, float("inf")
                     under_deck = False
+                    # Keep the exposed side a cliff. Grading the surrounding fill up to the deck here
+                    # would create a shelf in the path of a truck crossing the unprotected edge.
+                    exposed = 0.0
+                    for point, forward_x, forward_y, edge, strength in gaps:
+                        dx, dy = x - point.x_m, y - point.y_m
+                        along = abs(forward_x * dx + forward_y * dy)
+                        outward = edge - (forward_x * dy - forward_y * dx)
+                        if along < 4.0 and outward > 0.0:
+                            exposed = max(exposed, strength * min(1.0, (4.0 - along) / 2.0, outward / 1.5))
                     for point, radius in road_grade:
                         shoulder_distance = hypot(x - point.x_m, y - point.y_m) - radius
                         under_deck = under_deck or shoulder_distance < 2.0
                         if shoulder_distance < 11.0:
                             blend = min(1.0, (11.0 - shoulder_distance) / 5.5)
                             bed_z = point.z_m - 0.85
-                            fill = max(fill, original + (bed_z - original) * blend)
+                            fill = max(fill, original + (bed_z - original) * blend * (1.0 - exposed))
                             # A lower road constrains the ground even where the upper road requires fill.
                             ceiling = min(ceiling, bed_z + (1.0 - blend) * max(12.0, original - bed_z))
                     z = min(fill, ceiling)
+                    for point, forward_x, forward_y, side, edge, extent, end_blend in terraces:
+                        dx, dy = x - point.x_m, y - point.y_m
+                        along = abs(forward_x * dx + forward_y * dy)
+                        outward = side * (forward_x * dy - forward_y * dx) - edge
+                        if along < 6.0 and -2.0 < outward < extent + 7.5:
+                            fade = end_blend * min(1.0, (6.0 - along) / 4.0, (extent + 7.5 - outward) / 5.0)
+                            floor_z = point.z_m - 0.85
+                            z = min(z, original + min(0.0, floor_z - original) * fade)
                     graded = z
                     for stream_x, stream_y, stream_z in stream_grade:
                         distance = hypot(x - stream_x, y - stream_y)
@@ -650,23 +817,12 @@ def _terrain_faces(
                                        depth_bias if common_edge or near_road[j + 1][i] else 0.0))
 
     def location(x: float, y: float) -> tuple[int, int]:
-        return floor((y - terrain.y0_m) / spacing), floor((x - terrain.x0_m) / spacing)
+        return _terrain_tile(terrain, x, y)
 
     def support_base(vertex: Point3) -> Point3:
         x, y, z = vertex
-        row, column = location(x, y)
-        tile = mesh.get((row, column))
-        if tile is None:
-            return (x, y, z - 0.75)
-        count = len(tile) - 1
-        sub_x = count * ((x - terrain.x0_m) / spacing - column)
-        sub_y = count * ((y - terrain.y0_m) / spacing - row)
-        i, j = min(floor(sub_x), count - 1), min(floor(sub_y), count - 1)
-        u, v = sub_x - i, sub_y - j
-        a, b, c, d = tile[j][i][2], tile[j][i + 1][2], tile[j + 1][i][2], tile[j + 1][i + 1][2]
-        # Match the two triangles above so the wall ends inside the drawn ground.
-        ground = a + v * (d - a) + (u - v) * (b - a) if u >= v else a + u * (d - a) + (v - u) * (c - a)
-        return (x, y, min(ground - 0.16, z - 0.26))
+        ground = _terrain_mesh_height(terrain, mesh, x, y)
+        return (x, y, z - 0.75 if ground is None else min(ground - 0.16, z - 0.26))
 
     def crosses_lower_route(vertex: Point3, station: float) -> bool:
         x, y, z = vertex
@@ -775,7 +931,19 @@ def _nearby_world_faces(
     return faces
 
 
-def _truck_faces(truck: TruckState, *, small: bool, loaded: bool, color: str | None = None) -> list[_Face]:
+def _wheel_ground_offset(road: MountainRoad, truck: TruckState, foot: Point3) -> float:
+    projection = road.project(*foot[:2], near_station_m=truck.s_m)
+    right, left = road.bounds(projection.point.s_m)
+    if not right <= projection.lateral_m <= left:
+        return 0.0
+    # Suspension is visual only. Fit this wheel to the local deck without moving the simulated truck.
+    return max(-0.5, min(0.5, projection.point.z_m - foot[2]))
+
+
+def _truck_faces(
+    truck: TruckState, *, small: bool, loaded: bool, color: str | None = None,
+    cargo_route_key: str | None = None, support_road: MountainRoad | None = None,
+) -> list[_Face]:
     half_length = truck.dimensions.length_m / 2
     half_width = truck.dimensions.width_m / 2
     cos_heading, sin_heading = cos(truck.heading_rad), sin(truck.heading_rad)
@@ -790,13 +958,24 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool, color: str | N
             truck.z_m + x * sin_pitch + z * cos_pitch,
         )
 
-    def box(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, color: str):
+    def box(
+        x0: float, x1: float, y0: float, y1: float, z0: float, z1: float, color: str,
+        *, divide: int = 1,
+    ):
         frame = ((x0, y0), (x1, y0), (x1, y1), (x0, y1))
         bottom = [world(x, y, z0) for x, y in frame]
         top = tuple(world(x, y, z1) for x, y in frame)
         paint = QColor(color)
-        faces.append(_Face(top, paint.lighter(114)))
-        for i, light in enumerate((88, 108, 97, 76)):
+        for i in range(divide):
+            start = x0 + (x1 - x0) * i / divide
+            end = x0 + (x1 - x0) * (i + 1) / divide
+            faces.append(_Face((world(start, y0, z1), world(end, y0, z1), world(end, y1, z1),
+                                world(start, y1, z1)), paint.lighter(114)))
+            # Short panels sort by their own depth instead of the entire vehicle side.
+            for y, light in ((y0, 88), (y1, 97)):
+                faces.append(_Face((world(start, y, z0), world(end, y, z0), world(end, y, z1),
+                                    world(start, y, z1)), paint.lighter(light)))
+        for i, light in ((1, 108), (3, 76)):
             j = (i + 1) % 4
             faces.append(_Face((bottom[i], bottom[j], top[j], top[i]), paint.lighter(light)))
 
@@ -804,22 +983,56 @@ def _truck_faces(truck: TruckState, *, small: bool, loaded: bool, color: str | N
     deck_height = 0.88 if small else 1.18
     cab_roof = 2.28 if small else 3.21
     body_color = color or ("#dc7554" if small else "#d9aa58")
-    box(-half_length, half_length, -half_width * 0.87, half_width * 0.87, 0.42, deck_height, "#252f32")
+    box(-half_length, half_length, -half_width * 0.87, half_width * 0.87, 0.42, deck_height, "#252f32",
+        divide=1 if cargo_route_key is None else 10)
     box(cab_start, half_length, -half_width, half_width, deck_height, cab_roof, body_color)
     box(cab_start + 0.14, half_length + 0.002, -half_width * 1.002, half_width * 1.002,
         cab_roof - 0.69, cab_roof - 0.17, "#475c61")
-    box(-half_length + 0.08, cab_start - 0.08, -half_width, half_width, deck_height,
-        deck_height + (0.34 if small else 1.23), body_color)
-    if loaded:
-        box(-half_length + 0.20, cab_start - 0.26, -half_width * 0.82, half_width * 0.82,
-            deck_height + 1.15, deck_height + 1.43, "#857b67")
+    if cargo_route_key is None:
+        box(-half_length + 0.08, cab_start - 0.08, -half_width, half_width, deck_height,
+            deck_height + (0.34 if small else 1.23), body_color)
+        if loaded:
+            box(-half_length + 0.20, cab_start - 0.26, -half_width * 0.82, half_width * 0.82,
+                deck_height + 1.15, deck_height + 1.43, "#857b67")
+    else:
+        bed_start, bed_end = -half_length + .08, cab_start - .14
+        inner_width, floor = half_width - .13, deck_height + .12
+        box(bed_start, bed_end, -half_width, half_width, deck_height, floor, "#526163", divide=10)
+        box(bed_start, bed_end, -half_width, -inner_width, floor, floor + .73, body_color, divide=14)
+        box(bed_start, bed_end, inner_width, half_width, floor, floor + .73, body_color, divide=14)
+        box(bed_start, bed_start + .13, -inner_width, inner_width, floor, floor + .66, body_color)
+        box(bed_end - .13, bed_end, -inner_width, inner_width, floor, floor + .93, body_color)
+        if loaded:
+            center = (bed_start + bed_end) / 2
+            length = bed_end - bed_start - .40
+            for vertices, paint in cargo_mesh(cargo_route_key):
+                faces.append(_Face(tuple(world(center + x * length, y * 1.92 * inner_width, floor + z * 1.12)
+                                         for x, y, z in vertices), QColor(paint)))
 
     wheel_radius = 0.33 if small else 0.49
     axles = (-0.54, 0.66) if small else (-0.78, -0.48, 0.66)
+    angles = tuple(tau * i / 10 for i in range(10))
     for axle in axles:
         x = axle * half_length
         for y0, y1 in ((-half_width, -half_width * 0.68), (half_width * 0.68, half_width)):
-            box(x - wheel_radius, x + wheel_radius, y0, y1, 0.05, wheel_radius * 2, "#262d31")
+            if cargo_route_key is None:
+                box(x - wheel_radius, x + wheel_radius, y0, y1, 0.05, wheel_radius * 2, "#262d31")
+                continue
+            outer_y = y0 if y0 < 0.0 else y1
+            offset_z = (0.0 if support_road is None else
+                        _wheel_ground_offset(support_road, truck, world(x, (y0 + y1) / 2, 0.0)))
+
+            def rim(y: float, radius: float) -> tuple[Point3, ...]:
+                points = (world(x + radius * sin(angle), y, wheel_radius - radius * cos(angle)) for angle in angles)
+                return tuple((px, py, pz + offset_z) for px, py, pz in points)
+
+            inner, outer = rim(y1 if outer_y == y0 else y0, wheel_radius), rim(outer_y, wheel_radius)
+            for i, start in enumerate(inner):
+                end = (i + 1) % len(angles)
+                color_index = ("#303a3e", "#252c30", "#20272a")[i % 3]
+                faces.append(_Face((start, inner[end], outer[end], outer[i]), QColor(color_index)))
+            faces.append(_Face(outer, QColor("#242d31")))
+            faces.append(_Face(rim(outer_y, wheel_radius * .55), QColor("#647579"), -.016))
     for y in (-half_width * 0.71, half_width * 0.71):
         box(-half_length - 0.002, -half_length + 0.07, y - 0.12, y + 0.12,
             deck_height + 0.06, deck_height + 0.19, "#f66d52")
@@ -869,6 +1082,7 @@ class MountainWindow(QWidget):
         self._transport_feedback: TransportAction | None = None
         self._last_visible_impact: ImpactState | None = None
         self._collision_jolt_start_ns: int | None = None
+        self._drawn_guardrail_revision = 0
         self._shift_held = QElapsedTimer()
         self._shift_hold_triggered = False
         self._shift_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
@@ -884,6 +1098,8 @@ class MountainWindow(QWidget):
             crossings_m=() if tianmen is None else tianmen.stream_crossings_m,
         )
         self._world_faces = []
+        self._terrain = tianmen.terrain if tianmen is not None else None
+        self._terrain_tiles: TerrainTiles = {}
         self._world_chunks = {}
         self._driving_landscape: list[_Face] = []
         self._overview_image: _OverviewRaster | None = None
@@ -895,6 +1111,8 @@ class MountainWindow(QWidget):
         if tianmen is not None:
             terrain_faces = _terrain_faces(
                 tianmen.terrain, simulation.road, tianmen.watercourse, tianmen.stream_crossings_m,
+                station_terraces=delivery_station_terraces(self._delivery) if self._delivery is not None else (),
+                mesh=self._terrain_tiles,
             )
             self._driving_landscape = _distant_terrain_faces(tianmen.terrain)
             water_faces = _watercourse_faces(tianmen.watercourse)
@@ -970,7 +1188,11 @@ class MountainWindow(QWidget):
 
     def _refresh_drive_frame(self, *, settled: bool) -> None:
         if self._delivery is not None:
-            impact = self.simulation.vehicle(self._local_truck).impact
+            sim = self.simulation
+            if self._drawn_guardrail_revision != sim.guardrail_revision:
+                self._drawn_guardrail_revision = sim.guardrail_revision
+                self._clear_overview_rasters()
+            impact = sim.vehicle(self._local_truck).impact
             seen = self._last_visible_impact
             if impact is not None and impact.collision_count > (seen.collision_count if seen else 0):
                 self._last_visible_impact = impact
@@ -1258,6 +1480,9 @@ class MountainWindow(QWidget):
         self._transport_feedback = None
         self._last_visible_impact = None
         self._collision_jolt_start_ns = None
+        if self._drawn_guardrail_revision:
+            self._drawn_guardrail_revision = 0
+            self._clear_overview_rasters()
         if self._shared_clock:
             self._update_driver_title()
         self.update()
@@ -1456,9 +1681,12 @@ class MountainWindow(QWidget):
         if self._in_cab():
             return self._apply_collision_jolt(self._cab_camera(truck), 1.0)
         direction = 1
+        falling = False
         if isinstance(sim, MountainTrafficSimulation):
-            downhill = (self._followed == "B") != sim.vehicle(self._followed).turned_for_return
+            viewed_vehicle = sim.vehicle(self._followed)
+            downhill = (self._followed == "B") != viewed_vehicle.turned_for_return
             direction = -1 if downhill else 1
+            falling = viewed_vehicle.fall is not None
         on_apron = 0.0 < road.apron_extension_m and min(truck.s_m, road.length_m - truck.s_m) <= road.apron_extension_m
         heading = truck.heading_rad if on_apron else road.at(truck.s_m).heading_rad + (pi if direction < 0 else 0)
         pivot = (truck.x_m, truck.y_m, truck.z_m + 1.4)
@@ -1466,9 +1694,13 @@ class MountainWindow(QWidget):
         reach = _CHASE_DISTANCE_M * cos(self._orbit_pitch)
         eye = (pivot[0] - reach * cos(yaw), pivot[1] - reach * sin(yaw),
                pivot[2] + _CHASE_DISTANCE_M * sin(self._orbit_pitch))
-        if self._orbit_yaw and not self._world_faces:
+        if self._terrain is not None:
+            eye = _terrain_clear_camera(self._terrain, self._terrain_tiles, pivot, eye)
+        elif self._orbit_yaw:
             eye = _eye_above_ledge(road, pivot, eye)
 
+        if falling:
+            return _Camera(eye, pivot, self.width(), self.height())
         if on_apron or not 0.0 < truck.s_m + direction * 8.0 < road.length_m:
             forward = (truck.x_m + 13.0 * cos(heading), truck.y_m + 13.0 * sin(heading), truck.z_m + 1.0)
         else:
@@ -1481,6 +1713,12 @@ class MountainWindow(QWidget):
     def _clear_overview_rasters(self) -> None:
         self._overview_image = self._overview_wide_image = None
         self._overview_settle_timer.stop()
+
+    def _deform_road_faces(self, faces: list[_Face]) -> list[_Face]:
+        sim = self.simulation
+        if self._delivery is not None and sim.has_guardrail_deformation:
+            return _with_guardrail_deformation(sim.road, faces, sim.guardrail_deflection_m)
+        return faces
 
     def _render_overview(self, camera: _Camera, *, preview: bool) -> _OverviewRaster:
         # Keep some detail outside the viewport so wheel zoom-out has pixels immediately.
@@ -1497,6 +1735,8 @@ class MountainWindow(QWidget):
             layer.translate(pad_x, pad_y)
             for chunks in layers:
                 faces = _visible_world_faces(chunks, camera, pad_x, pad_y)
+                if not preview:
+                    faces = self._deform_road_faces(faces)
                 camera.draw(layer, faces, clip_screen=True, pad_x=pad_x, pad_y=pad_y)
         raster = _OverviewRaster(image, (width, height), camera.focal_length,
                                  camera.center_x + pad_x, camera.center_y + pad_y, preview)
@@ -1560,11 +1800,15 @@ class MountainWindow(QWidget):
                          if in_cab or self._overhead or self._orbit_yaw or s_m >= sim.truck.s_m - 22.0
                          for face in section]
 
+            faces = self._deform_road_faces(faces)
             fixed_face_count = len(faces)
             if isinstance(sim, MountainTrafficSimulation):
+                cargo_route_key = self._delivery.key if self._delivery is not None else None
                 for truck_id, color in _TRAFFIC_COLORS.items():
                     vehicle = sim.vehicle(truck_id)
-                    truck_faces = _truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color)
+                    support_road = sim.road if cargo_route_key is not None and vehicle.fall is None else None
+                    truck_faces = _truck_faces(vehicle.truck, small=False, loaded=vehicle.loaded, color=color,
+                                               cargo_route_key=cargo_route_key, support_road=support_road)
                     if in_cab and truck_id == self._followed:
                         own_exterior = truck_faces
                     else:
@@ -1604,6 +1848,7 @@ class MountainWindow(QWidget):
                 mirror_faces = faces
                 if self._world_faces:
                     mirror_faces = _nearby_world_faces(self._world_chunks, camera.eye, _TIANMEN_MIRROR_M)
+                    mirror_faces = self._deform_road_faces(mirror_faces)
                     mirror_faces.extend(faces[fixed_face_count:])
                 draw_mirrors(
                     painter, self.width(), self.height(), sim.road, truck, mirror_faces + own_exterior, _Camera,
@@ -1750,7 +1995,7 @@ class MountainWindow(QWidget):
         self._text(painter, 38, 100, f"{truck.speed_mps * 3.6:04.1f}", 35, bold=True)
         self._text(painter, 132, 99, "km/h", 11, muted)
         impact = vehicle.impact.contact if vehicle.impact is not None else None
-        contact = vehicle.collision or impact
+        contact = vehicle.collision or ("fall" if vehicle.fall is not None else impact)
         motion = (_COLLISIONS.get(contact, "发生碰撞") if contact
                   else "驻车制动" if vehicle.parking_brake else _movement_status(truck))
         self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or contact else muted)
@@ -1938,6 +2183,12 @@ class MountainWindow(QWidget):
         action = _STATIONS[seat][1]
         if sim.transport_complete:
             return "运输完成", "A 已卸货，B 已回站装货"
+        for truck_id in _STATIONS:
+            affected = sim.vehicle(truck_id)
+            if affected.collision == "fall":
+                return "运输失败", f"{truck_id} 车坠落"
+            if affected.fall is not None:
+                return f"{truck_id} 车正在坠落", "车辆已驶离临崖路缘"
         if any(sim.vehicle(truck_id).collision for truck_id in _STATIONS):
             return "运输失败", "车辆耐久耗尽"
         if vehicle.cargo_serviced:

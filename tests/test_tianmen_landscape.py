@@ -21,6 +21,28 @@ def _ground_height(faces, x, y):
 
 
 class TestTianmenLandscape(unittest.TestCase):
+    def test_station_cut_clears_its_padded_physical_footprint_only(self):
+        road = MountainRoad(
+            (RoadPoint(0, 0, 0, 8, 0, 8), RoadPoint(120, 120, 0, 8, 0, 8)),
+            0.0, 0.0, _bay_extra_width_m=0.0,
+        )
+        terrain = TianmenTerrain(-10, -40, 12, ((20,) * 13,) * 8)
+        faces = _terrain_faces(terrain, road, (), station_terraces=((50, 70, 1, 10),))
+        self.assertLess(_ground_height(faces, 60, 14), 8.0)
+        self.assertGreater(_ground_height(faces, 60, -14), 12.0)
+        self.assertGreater(_ground_height(faces, 24, 14), 12.0)
+
+    def test_unprotected_valley_edge_has_no_graded_shelf(self):
+        road = MountainRoad(
+            (RoadPoint(0, 0, 0, 20, 0, 8), RoadPoint(120, 120, 0, 20, 0, 8)),
+            0.0, 0.0, _bay_extra_width_m=0.0, guardrail_gaps_m=((50, 70),),
+        )
+        terrain = TianmenTerrain(-10, -40, 12, ((0,) * 13,) * 8)
+        faces = _terrain_faces(terrain, road, ())
+        self.assertLess(_ground_height(faces, 60, -8), 3.0)
+        self.assertGreater(_ground_height(faces, 60, 8), 10.0)
+        self.assertGreater(_ground_height(faces, 24, -8), 10.0)
+
     def test_extended_landscape_meets_the_original_grid_without_a_border_gap(self):
         scene = tianmen_scene()
         terrain = scene.terrain
