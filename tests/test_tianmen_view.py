@@ -1,17 +1,19 @@
 import unittest
 from dataclasses import replace
+from math import atan, cos, radians, sin
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QImage
+from PySide6.QtGui import QColor, QImage, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import MountainSimulation
+from rover.core.mountain_simulation import LARGE_TRUCK, MountainSimulation, _at_road_point, _road_grade
+from rover.core.tianmen_delivery import build_delivery
 from rover.core.tianmen_scene import tianmen_scene
-from rover.desktop.mountain_view import MountainWindow
+from rover.desktop.mountain_view import MountainWindow, _Camera, _Face
 from tests.qt_fixture import dispose_widget
 
 
@@ -181,3 +183,48 @@ class TestTianmenView(unittest.TestCase):
         }
         self.assertTrue(terrain_on_centerline)
         self.assertLess(max(terrain_on_centerline), scene.road.at(40).z_m)
+
+    def test_offscreen_near_corner_does_not_hide_visible_road_behind_its_average_depth(self):
+        camera = _Camera((0, 0, 0), (1, 0, 0), 100, 100)
+        rock, asphalt = QColor("#c05043"), QColor("#445b68")
+        faces = [
+            _Face(((1, 50, 0), (18, -4, 4), (18, -4, -4)), rock),
+            _Face(((16, 3, -3), (16, 3, 3), (16, -3, 3), (16, -3, -3)), asphalt),
+        ]
+        frame = QImage(100, 100, QImage.Format.Format_RGB32)
+        frame.fill(0)
+        with QPainter(frame) as painter:
+            camera.draw(painter, faces, clip_screen=True)
+        self.assertEqual(frame.pixelColor(50, 50), asphalt)
+
+    def test_orbit_camera_keeps_a_view_of_the_truck_outside_the_summit_cut(self):
+        scene, simulation = build_delivery("long")
+        window = MountainWindow(simulation, tianmen=scene, animate=False)
+        self.addCleanup(dispose_widget, window)
+        vehicle = simulation.vehicle("A")
+        point = scene.road.at(5_838)
+        simulation._vehicles["A"] = replace(
+            vehicle, truck=replace(vehicle.truck, x_m=point.x_m, y_m=point.y_m, z_m=point.z_m,
+                                    s_m=point.s_m, heading_rad=point.heading_rad),
+        )
+        window._orbit_yaw = radians(90)
+        eye = window._camera().eye
+        self.assertLess((eye[0] - point.x_m)**2 + (eye[1] - point.y_m)**2, 11.0**2)
+        frame = window.grab().toImage()
+        self.assertEqual(frame.pixelColor(420, 550), QColor("#444b50"))
+
+    def test_visual_wheel_support_corrects_actual_deck_intersection_without_changing_the_truck(self):
+        from rover.desktop.mountain_view import _wheel_ground_offset
+
+        scene, _ = build_delivery("long")
+        point = scene.road.at(4_390)
+        pitch = atan(_road_grade(scene.road, point.s_m, point.heading_rad))
+        truck = replace(_at_road_point(point, 0.0, LARGE_TRUCK), pitch_rad=pitch)
+        axle = -0.78 * truck.dimensions.length_m / 2
+        foot = (truck.x_m + cos(truck.heading_rad) * axle * cos(pitch),
+                truck.y_m + sin(truck.heading_rad) * axle * cos(pitch),
+                truck.z_m + axle * sin(pitch))
+        delta = _wheel_ground_offset(scene.road, truck, foot)
+        self.assertGreater(delta, 0.30)
+        self.assertAlmostEqual(foot[2] + delta, scene.road.project(*foot[:2], near_station_m=point.s_m).point.z_m)
+        self.assertEqual(truck.z_m, point.z_m)

@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan, ceil, cos, exp, hypot, remainder, sin, sqrt, tau
+from math import atan, ceil, cos, exp, hypot, radians, remainder, sin, sqrt, tau
 
 from rover.core.mountain_road import MountainRoad
 from rover.core.mountain_simulation import LARGE_EMPTY_MASS_KG, Point, TruckState, _edges, _footprint, _road_grade
@@ -15,11 +15,26 @@ class Difficulty(StrEnum):
     HARD = "hard"
 
 
-_DAMAGE_MULTIPLIER = {Difficulty.EASY: 0.65, Difficulty.NORMAL: 1.0, Difficulty.HARD: 1.45}
-_WALL_RESTITUTION = 0.30
+_DAMAGE_MULTIPLIER = {Difficulty.EASY: 0.45, Difficulty.NORMAL: 1.0, Difficulty.HARD: 2.40}
+_WALL_RESTITUTION = 0.55
+_WALL_SLIP_DECAY_PER_S = 3.0
+_SLIP_DECAY_PER_S = 5.0
 _VEHICLE_RESTITUTION = 0.25
 _RELEASE_GAP_M = 0.12
 _TRUCK_HEIGHT_M = 3.25
+_GRAVITY_MPS2 = 9.81
+_MAX_SIMULATED_DROP_M = 24.0
+
+type FallFloor = Callable[[float, float], float | None]
+type GuardrailImpact = Callable[[float, float, float], None]
+
+
+@dataclass(frozen=True)
+class FallState:
+    start_z_m: float
+    horizontal_velocity: Point
+    downward_speed_mps: float = 0.0
+    landed: bool = False
 
 
 @dataclass(frozen=True)
@@ -31,6 +46,10 @@ class ImpactState:
     _notice_s: float = 0.0
     _active_edge: str | None = None
     _active_vehicle: bool = False
+    collision_count: int = 0
+    last_collision_speed_mps: float = 0.0
+    last_collision_normal: Point = (0.0, 0.0)
+    fall: FallState | None = None
 
 
 @dataclass(frozen=True)
@@ -39,6 +58,7 @@ class _RoadBoundary:
     normal: Point
     kind: str
     contact_point: Point
+    station_m: float
 
 
 def _dot(a: Point, b: Point) -> float:
@@ -56,10 +76,10 @@ def _road_boundary(road: MountainRoad, truck: TruckState) -> _RoadBoundary:
             right, left = road.bounds(projection.point.s_m)
             right_gap, left_gap = projection.lateral_m - right, left - projection.lateral_m
             heading = projection.point.heading_rad
-            if right_gap < left_gap:
-                sample = _RoadBoundary(right_gap, (-sin(heading), cos(heading)), "guardrail", xy)
+            if right_gap < left_gap and (not road.guardrail_gaps_m or road.has_guardrail(projection.point.s_m)):
+                sample = _RoadBoundary(right_gap, (-sin(heading), cos(heading)), "guardrail", xy, projection.point.s_m)
             else:
-                sample = _RoadBoundary(left_gap, (sin(heading), -cos(heading)), "rock_wall", xy)
+                sample = _RoadBoundary(left_gap, (sin(heading), -cos(heading)), "rock_wall", xy, projection.point.s_m)
             if best is None or sample.gap_m < best.gap_m:
                 best = sample
     assert best is not None
@@ -124,21 +144,59 @@ def _with_velocity(truck: TruckState, state: ImpactState, velocity: Point) -> tu
 
 
 def _impact(
-    state: ImpactState, kind: str, closing_speed: float, mass_kg: float, difficulty: Difficulty, *, repeated: bool,
+    state: ImpactState, kind: str, closing_speed: float, normal: Point, mass_kg: float,
+    difficulty: Difficulty, *, repeated: bool,
 ) -> ImpactState:
     # Normal kinetic energy drives the scale. A sideways scrape does less
     # damage than a square hit at the same vehicle speed.
     damage = 0.56 * closing_speed**2 * sqrt(mass_kg / LARGE_EMPTY_MASS_KG) * _DAMAGE_MULTIPLIER[difficulty]
-    return replace(state, contact=kind, _notice_s=0.50,
-                   health=state.health if repeated else max(0.0, state.health - damage))
+    health = state.health if repeated else max(0.0, state.health - damage)
+    if health < state.health:
+        state = replace(state, collision_count=state.collision_count + 1,
+                        last_collision_speed_mps=closing_speed, last_collision_normal=normal)
+    return replace(state, contact=kind, _notice_s=0.50, health=health)
+
+
+def _advance_fall(
+    truck: TruckState, state: ImpactState, dt_s: float, floor_at: FallFloor | None,
+) -> tuple[TruckState, ImpactState, Point]:
+    fall = state.fall
+    assert fall is not None
+    if fall.landed:
+        return truck, state, (0.0, 0.0)
+    vx, vy = fall.horizontal_velocity
+    x_m, y_m = truck.x_m + vx * dt_s, truck.y_m + vy * dt_s
+    floor_m = fall.start_z_m - _MAX_SIMULATED_DROP_M
+    terrain_m = floor_at(x_m, y_m) if floor_at is not None else None
+    if terrain_m is not None:
+        floor_m = max(floor_m, min(fall.start_z_m, terrain_m))
+    downward = fall.downward_speed_mps + _GRAVITY_MPS2 * dt_s
+    free_z_m = truck.z_m - (fall.downward_speed_mps + downward) * dt_s / 2.0
+    landed = free_z_m <= floor_m
+    z_m = min(truck.z_m, max(free_z_m, floor_m))
+    direction = 1.0 if truck.reversing else -1.0
+    pitch = max(-radians(55), min(radians(55), truck.pitch_rad + direction * radians(28) * dt_s))
+    next_truck = replace(truck, x_m=x_m, y_m=y_m, z_m=z_m, pitch_rad=pitch)
+    health = state.health
+    if landed:
+        # The fall is a separate damage event. Even a survivable drop strands the load below the road.
+        fall_damage = min(100.0, max(25.0, 8.0 * (fall.start_z_m - z_m)))
+        health = max(0.0, health - fall_damage)
+        next_truck = replace(next_truck, speed_mps=0.0)
+    fall = replace(fall, downward_speed_mps=downward, landed=landed)
+    return next_truck, replace(state, health=health, fall=fall), (0.0, 0.0)
 
 
 def _resolve_boundary(
     road: MountainRoad, before: TruckState, proposal: TruckState, state: ImpactState,
     dt_s: float, mass_kg: float, difficulty: Difficulty,
+    on_guardrail_impact: GuardrailImpact | None, fall_floor_at: FallFloor | None,
 ) -> tuple[TruckState, ImpactState, Point]:
+    if state.fall is not None:
+        return _advance_fall(before, state, dt_s, fall_floor_at)
     notice = max(0.0, state._notice_s - dt_s)
-    decay = exp(-5.0 * dt_s)
+    wall_recoil = notice > 0.0 and state.contact in ("guardrail", "rock_wall")
+    decay = exp(-(_WALL_SLIP_DECAY_PER_S if wall_recoil else _SLIP_DECAY_PER_S) * dt_s)
     slip = (state.rebound_x_mps * decay, state.rebound_y_mps * decay)
     slip = (0.0, 0.0) if hypot(*slip) < 0.02 else slip
     state = replace(state, rebound_x_mps=slip[0], rebound_y_mps=slip[1],
@@ -151,6 +209,12 @@ def _resolve_boundary(
     velocity = ((proposal.x_m - before.x_m) / dt_s, (proposal.y_m - before.y_m) / dt_s)
     boundary = _road_boundary(road, proposal)
     if boundary.gap_m >= -1e-6:
+        # The centre must leave the platform. Body overhang alone can still have wheel support.
+        if (road.guardrail_gaps_m and proposal.lateral_m < road.bounds(proposal.s_m)[0]
+                and not road.has_guardrail(proposal.s_m)):
+            state = replace(state, fall=FallState(proposal.z_m, velocity), contact="fall",
+                            rebound_x_mps=0.0, rebound_y_mps=0.0, _active_edge=None, _notice_s=0.0)
+            return proposal, state, velocity
         if boundary.gap_m > _RELEASE_GAP_M:
             state = replace(state, _active_edge=None)
         return proposal, state, velocity
@@ -160,13 +224,21 @@ def _resolve_boundary(
     edge_velocity = (velocity[0] - turn_rate * (py - proposal.y_m),
                      velocity[1] + turn_rate * (px - proposal.x_m))
     closing = max(0.0, -_dot(edge_velocity, boundary.normal))
-    state = _impact(state, boundary.kind, closing, mass_kg, difficulty, repeated=state._active_edge == boundary.kind)
+    repeated = state._active_edge == boundary.kind
+    if not repeated and boundary.kind == "guardrail" and on_guardrail_impact is not None:
+        on_guardrail_impact(boundary.station_m, closing, mass_kg)
+    state = _impact(state, boundary.kind, closing, boundary.normal, mass_kg, difficulty,
+                    repeated=repeated)
     state = replace(state, _active_edge=boundary.kind)
     fraction = _safe_fraction(lambda t: _road_boundary(road, _between(road, before, proposal, t)).gap_m < 0.0)
     corrected = _between(road, before, proposal, fraction)
-    normal_impulse = (1.0 + _WALL_RESTITUTION) * closing
-    reflected = (0.90 * velocity[0] + normal_impulse * boundary.normal[0],
-                 0.90 * velocity[1] + normal_impulse * boundary.normal[1])
+    # Hard hits scrub more speed along the wall. A shallow scrape can keep rolling.
+    tangent_retention = 0.94 - 0.28 * min(closing / 6.0, 1.0)
+    normal_speed = _dot(velocity, boundary.normal)
+    rebound_speed = max(0.0, normal_speed + (1.0 + _WALL_RESTITUTION) * closing)
+    normal_correction = rebound_speed - tangent_retention * normal_speed
+    reflected = (tangent_retention * velocity[0] + normal_correction * boundary.normal[0],
+                 tangent_retention * velocity[1] + normal_correction * boundary.normal[1])
     # Rotation can push the nose into the wall. Limit the energy assigned
     # to the linear model by that corner's actual approach velocity.
     limit = max(hypot(*velocity), hypot(*edge_velocity))
@@ -180,10 +252,15 @@ def _resolve_boundary(
 def resolve_impacts(
     road: MountainRoad, previous: tuple[TruckState, TruckState], proposals: tuple[TruckState, TruckState],
     state: tuple[ImpactState, ImpactState], dt_s: float, *, difficulty: Difficulty, masses_kg: tuple[float, float],
+    on_guardrail_impact: GuardrailImpact | None = None, fall_floor_at: FallFloor | None = None,
 ) -> tuple[tuple[TruckState, TruckState], tuple[ImpactState, ImpactState]]:
     """Resolve road boundaries then exchange a normal impulse on same-deck contact."""
-    a, state_a, va = _resolve_boundary(road, previous[0], proposals[0], state[0], dt_s, masses_kg[0], difficulty)
-    b, state_b, vb = _resolve_boundary(road, previous[1], proposals[1], state[1], dt_s, masses_kg[1], difficulty)
+    a, state_a, va = _resolve_boundary(road, previous[0], proposals[0], state[0], dt_s, masses_kg[0], difficulty,
+                                       on_guardrail_impact, fall_floor_at)
+    b, state_b, vb = _resolve_boundary(road, previous[1], proposals[1], state[1], dt_s, masses_kg[1], difficulty,
+                                       on_guardrail_impact, fall_floor_at)
+    if state_a.fall is not None or state_b.fall is not None:
+        return (a, b), (state_a, state_b)
     gap, normal = _pair_separation(a, b)
     if gap > 0.0:
         if gap > _RELEASE_GAP_M:
@@ -204,8 +281,10 @@ def resolve_impacts(
     if inv_a + inv_b > 0.0:
         impulse = (1.0 + _VEHICLE_RESTITUTION) * closing / (inv_a + inv_b)
         a_delta, b_delta = impulse * inv_a, impulse * inv_b
-        state_a = _impact(state_a, "oncoming", a_delta, masses_kg[0], difficulty, repeated=state_a._active_vehicle)
-        state_b = _impact(state_b, "oncoming", b_delta, masses_kg[1], difficulty, repeated=state_b._active_vehicle)
+        state_a = _impact(state_a, "oncoming", a_delta, normal, masses_kg[0], difficulty,
+                          repeated=state_a._active_vehicle)
+        state_b = _impact(state_b, "oncoming", b_delta, (-normal[0], -normal[1]), masses_kg[1], difficulty,
+                          repeated=state_b._active_vehicle)
         a, state_a = _with_velocity(a, state_a, (va[0] + a_delta * normal[0], va[1] + a_delta * normal[1]))
         b, state_b = _with_velocity(b, state_b, (vb[0] - b_delta * normal[0], vb[1] - b_delta * normal[1]))
     return (a, b), (replace(state_a, _active_vehicle=True), replace(state_b, _active_vehicle=True))

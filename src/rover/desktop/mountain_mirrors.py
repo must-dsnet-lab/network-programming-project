@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 type Point3 = tuple[float, float, float]
 type MirrorCamera = Callable[[Point3, Point3, int, int, float], _Camera]
+type MirrorDraw = Callable[[QPainter, QRectF, _Camera], None]
 
 
 def _world(truck: TruckState, forward: float, lateral: float, height: float) -> Point3:
@@ -98,7 +99,7 @@ def _mirror_scenes(truck: TruckState, scene_faces: Sequence[_Face]) -> tuple[lis
 
 def _draw_glass(
     painter: QPainter, glass: QRectF, view: tuple[Point3, Point3], horizontal_fov_deg: float,
-    faces: list[_Face], camera_factory: MirrorCamera,
+    faces: list[_Face], camera_factory: MirrorCamera, draw_scene: MirrorDraw | None,
 ) -> None:
     clip = QPainterPath()
     clip.addRoundedRect(glass, 4, 4)
@@ -110,15 +111,20 @@ def _draw_glass(
     sky.setColorAt(0.0, QColor("#a3b8bd"))
     sky.setColorAt(1.0, QColor("#a6b3a0"))
     painter.fillRect(glass, sky)
-    painter.translate(glass.right(), glass.top())
-    painter.scale(-1, 1)
-    camera_factory(*view, int(glass.width()), int(glass.height()), horizontal_fov_deg).draw(painter, faces)
+    camera = camera_factory(*view, int(glass.width()), int(glass.height()), horizontal_fov_deg)
+    if draw_scene is not None:
+        draw_scene(painter, glass, camera)
+    else:
+        painter.translate(glass.right(), glass.top())
+        painter.scale(-1, 1)
+        camera.draw(painter, faces)
     painter.restore()
 
 
 def draw_mirrors(
     painter: QPainter, width: int, height: int, road: MountainRoad, truck: TruckState,
     scene_faces: Sequence[_Face], camera_factory: MirrorCamera, *, coach: bool = False,
+    draw_scene: MirrorDraw | None = None,
 ) -> None:
     """Draw the main and convex-style views with a clearance readout on each side."""
     mirror_w = min(132, max(108, round(width * 0.135)))
@@ -126,7 +132,7 @@ def draw_mirrors(
     wide_h = min(72, max(42, round(height * 0.09)))
     inset = min(55, round(width * 0.047))
     top = max(172, round(height * 0.30))
-    rear_faces, nearby_faces = _mirror_scenes(truck, scene_faces)
+    rear_faces, nearby_faces = _mirror_scenes(truck, scene_faces) if draw_scene is None else ([], [])
     left_gap, right_gap = side_clearances(road, truck)
     for side, x, label, clearance in (
         (1, inset, "左侧净距", left_gap),
@@ -140,8 +146,8 @@ def draw_mirrors(
         painter.setBrush(QColor("#122123"))
         painter.drawRoundedRect(frame, 7, 7)
         main_view, wide_view = _mirror_views(truck, side, coach=coach)
-        _draw_glass(painter, main_glass, main_view, 46.0, rear_faces, camera_factory)
-        _draw_glass(painter, wide_glass, wide_view, 90.0, nearby_faces, camera_factory)
+        _draw_glass(painter, main_glass, main_view, 46.0, rear_faces, camera_factory, draw_scene)
+        _draw_glass(painter, wide_glass, wide_view, 90.0, nearby_faces, camera_factory, draw_scene)
 
         readout = QRectF(x, frame.bottom() + 5, mirror_w, 20)
         painter.setPen(Qt.PenStyle.NoPen)

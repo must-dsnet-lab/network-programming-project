@@ -72,7 +72,7 @@
 
 ### 期末三维盘山运输
 
-在天门山比例场景运行双车运输。A 满载碎石上山，在工程站卸货。B 空载下山，在 A 的出发站装货。短途 **775 m**、中途 **1,875 m**、长途 **5,900 m**，各有一个固定会车湾。 [站点与路线](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
+在天门山比例场景运行双车运输。A 满载上山，在工程站卸货。B 空载下山，在 A 的出发站装货。短途 **775 m** 运袋装水泥，中途 **1,875 m** 运成捆钢管，长途 **5,900 m** 运碎石，各有一个固定会车湾。 [站点与路线](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 
 <a id="mountain-transport-current"></a>
 
@@ -85,21 +85,46 @@
 .\.venv\Scripts\python.exe -m examples.demo_mountain_prototype --delivery --check --route short --role a --difficulty normal
 ```
 
-- **选择角色。** 单人可开 A 或 B，另一辆由 AI 驾驶。AB 本机模式可创建多个房间，每个房间保存路线、难度和房主座位。选定房间后，另一座位加入并打开两个驾驶窗口，键盘操控当前聚焦窗口的车辆。 [房间与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
-- **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后显示「运输完成」。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
-- **碰撞与耐久。** 碰撞后车辆反弹，损伤按撞击强度扣减。两车初始耐久为 100，简单、普通、困难的伤害系数分别为 0.65、1.00、1.45。持续贴住同一侧路缘只结算一次，耐久归零可按 `R` 重开。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
+- **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」后指定起始窗口，即可直接打开 A、B 两个窗口。键盘操控当前聚焦窗口的车辆。返回大厅后可沿用或调整本机设置。 [运输模式与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
+- **Windows 独立包与局域网。** 两台电脑各自解压完整 ZIP 并打开 `RoverMountainDelivery.exe`。房主在同一程序中开车并运行房间。创建后私发 `.rover-room` 给队友，队友在「加入队友」页导入邀请文件，也可以手动输入连接信息并选择房主的公开 CA。房主收到两个座位的有效驾驶指令后开始计时。运输途中主动退出的一席交由 AI 接管。原驾驶员返回后，AI 停车并交还驻车中的车辆。两席都主动退出时判负。意外断线触发对应车辆的停车保护。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- **房主选网卡。** 打开建房页和确认创建时会刷新 IPv4 列表。只有一个可用的 Wi-Fi 或有线地址时自动选中，有多个时按网卡名称选择。切换网络后用新地址创建房间，再导出邀请。邀请中的地址是该房间的实际监听地址。
+- **三维统一账号与历史。** 在玩家端选择「局域网联机」，首次选择部署人员提供的账号配置，随即可以注册或登录。之后用邀请文件进房，两个驾驶窗显示房主验证的 A/B 驾驶员用户名。房主向中央 SQLite 上报房间、席位事件及结算，玩家在「我的联机记录」查看本人参与的房间。大厅「本机记录」可查看本机驾驶结算并打开自动更新的 CSV。 [双击启动、进房和查看记录](docs/final-mountain-transport-scenario.md#tianmen-central-accounts)
+- **切换局域网。** 账号服务重新启动时按实际监听地址更新原位置的 `tianmen-accounts.json`。服务所在电脑可从该位置读取新版配置，其他设备要重新导入。如果只有房间地址变化，重新导出邀请即可。数据库查看脚本与账号服务使用同一个 `-DataDir`。
+- **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
+- **碰撞与耐久。** 初始耐久均为 100，简单、普通、困难的碰撞伤害倍率分别为 0.45、1.00、2.40。重撞护栏会留下局部变形。三条路线在道路里程 5,400–5,420 m 共用一处谷侧无护栏段，驶离支撑区后进入坠落，按独立规则扣耐久并在结算中标注坠落车辆。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
 
 货车默认 D 挡，油门上限从 0% 起步。点按 `Shift` 每次升一档，六个上限位置的前进限速为 0、6、14、24、36、48 km/h。长按 `Shift` 0.5 秒先降一档，之后每 0.3 秒再降一档。`W/S` 前进或倒车，`空格` 制动。行驶中按反向键会先减速，停稳后转为反向行驶，同时按 `W` 和 `S` 则保持制动。`↑+←` / `↑+→` 逐步转向，只按住 `↑` 保舵，松开后平滑回中。`X` 立即回中。 [驾驶键位与限速](docs/final-mountain-transport-scenario.md#油门档位与车速)
 
 按 `F` 切换驾驶室和第三人称，第三人称下用左键拖动绕车。按 `V` 查看全景，左键拖动平移、右键拖动旋转，滚轮缩放，`C` 恢复初始构图。驾驶室眼点在车身左侧，主镜看后方，广角近距镜看车旁路缘。 [驾驶室视角](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck)
 
-以下两张图取自 Windows 本机短途脚本复跑，截图时 B 已进湾，A 正沿主路通过。
+Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路、山体、车辆和四块镜面，仪表和菜单由 PySide6 绘制。OpenGL 初始化失败或仅能使用软件 OpenGL 驱动时，默认模式自动退回原绘制。可附加 `--renderer software` 启动原绘制，或用 `--renderer gpu` 显式尝试 OpenGL。 [单窗与双窗对照](docs/development-roadmap.md#mountain-gpu-acceptance)
+
+以下两张图记录三维原型的 Windows 本机短途复跑。截图时 B 已进湾，A 正沿主路通过。
 
 ![天门山运输任务的驾驶室，含左右两组后视镜、任务提示和油门仪表](reference_image/mountain/tianmen-delivery-cab.png)
 
 ![天门山运输任务的全景，展示连续折返道路与峡谷](reference_image/mountain/tianmen-delivery-overview.png)
 
 项目负责人确认本机基本流程和驾驶体验。Windows 本机自动复跑覆盖短途单人 A、单人 B、AB，以及中途和长途 AB。另验证了 A、B 分别先到湾区时的避让，以及 B 先到站时独立装货。加入引擎迁移基线导出后，Python 3.12、Qt 离屏的全量回归共 856 项通过。 [复现与测量](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission) · [引擎迁移基线](docs/mountain-engine-migration.md)
+
+<a id="mountain-pyside6-final"></a>
+
+#### PySide6 期末版分轮验收
+
+本轮沿用 PySide6 和天门山运输场景。每轮先做自动复跑，再由项目负责人亲自操作并确认，通过后进入下一轮。UE5 研究及迁移数据另行保留。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
+
+- [ ] **第 1 轮 · 完整运输与弯道驾驶反馈。** 负责人已在 `c92b5d1` 实测确认三档难度差异、碰撞后的离壁反弹距离和结算统计。新增的屏幕撞击反馈待实玩验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
+- [ ] **第 2 轮 · 装卸站点与场景修订。** 各站配不同体量的建筑和对应的货物，满载敞篷车显示该趟物料。实玩核对装卸、贴岩弯的遮挡、有栏段重撞和无栏段坠落。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)
+- [ ] **第 2 轮补充 · GPU 遮挡与性能。** Windows 源码版已验证软硬件绘制对照、三种视角及四块镜面。负责人实玩确认闪烁和遮挡明显改善，后续按道路与场景几何验收。 [复测步骤与数据](docs/development-roadmap.md#mountain-gpu-acceptance)
+- [ ] **第 2 轮补充 · 道路与站点几何。** 修整站坪与行车带的边界，核对无护栏段的可见地形和路侧碰撞边界。入湾标线限定在加宽区内。装卸区横线直接划分铺装，横线中心与装卸判定边界一致。 [位置与复测步骤](docs/development-roadmap.md#mountain-road-geometry-acceptance)
+- [ ] **第 3 轮 · 独立 Windows 三维包。** 提供双击启动的 Windows x64 独立包，包含 Qt、OpenGL 和房主签发证书需要的组件。 [独立包复现](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- [ ] **第 4 轮 · 物理双机局域网。** Android 与 Windows 在家庭 Wi-Fi 下已通过 TLS 和签名 UDP 连接测试。校园 Wi-Fi 联通、两台 Windows 完整运输、真实断网重连和 AI 交还车辆分别验收。 [网络验收和账号开发计划](docs/development-roadmap.md#tianmen-network-roadmap)
+- [ ] **第 4 轮补充 · 跨端断线与重连。** 一车失联时停该车，队友可继续驾驶。房主的局域网断开或两席均失联时，两车驻车并暂停计时。网络恢复后用「重连本局」返回，确认安全后解除驻车。 [断线回归与真机步骤](docs/development-roadmap.md#mountain-lan-reconnect)
+- [ ] **Android 用户端。** 手机热点下，安卓作为 B 车与 Windows A 车完成一轮短途运输，保护停车后的复位重连可用，中央测试库已保存结算。0.3.0 增加安卓建房与邀请导出，待安卓当房主完成真机短途。 [安卓入房实测](docs/development-roadmap.md#android-tianmen-guest) · [安卓建房和现场复测](docs/development-roadmap.md#android-tianmen-host)
+- [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。
+- [ ] **第 6 轮 · 多会车湾。** 根据两车实际位置和行驶方向分配可达会车湾，保留谁先到湾口谁先进的规则。
+- [ ] **第 7 轮 · 观察席与受限接手。** 补齐观察入口、求助邀请和接手申请。车辆整车进会车湾、停稳并驻车后才允许交接。
+- [ ] **第 8 轮 · 驾驶与作业音效。** 统一接入发动机、轮胎、环境、撞击与站场提示声，提供音量和静音，并用独立 Windows 包验证。 [音效范围与验收](docs/development-roadmap.md#mountain-pyside6-audio)
 
 <a id="mountain-transport-history"></a>
 

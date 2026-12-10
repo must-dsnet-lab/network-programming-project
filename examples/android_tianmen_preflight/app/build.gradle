@@ -1,0 +1,66 @@
+plugins {
+    id 'com.android.application' version '9.3.3'
+    id 'com.chaquo.python' version '17.2.0'
+}
+
+layout.buildDirectory.set(file(providers.gradleProperty('roverAppBuildDir').get()))
+def appSources = file(providers.gradleProperty('roverAppSources').get())
+def sharedPython = file(providers.gradleProperty('roverSharedPython').get())
+def guestBuild = providers.gradleProperty('roverGuest').orElse('false').get().toBoolean()
+
+android {
+    namespace = 'org.rover.tianmen.preflight'
+    compileSdk {
+        version = release(37)
+    }
+
+    defaultConfig {
+        applicationId = guestBuild ? 'org.rover.tianmen.delivery' : 'org.rover.tianmen.preflight'
+        minSdk = 24
+        targetSdk = 36
+        versionCode = guestBuild ? 6 : 1
+        versionName = guestBuild ? '0.3.3' : '0.1.0'
+        manifestPlaceholders = [
+            roverTitle: guestBuild ? '天门山运输' : '天门山安卓预检',
+            roverLauncher: guestBuild ? 'org.rover.tianmen.preflight.GuestActivity' : 'org.rover.tianmen.preflight.MainActivity',
+        ]
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        debug {
+            storeFile = file(providers.gradleProperty('roverDebugKeystore').get())
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile new File(appSources, 'AndroidManifest.xml')
+            java.setSrcDirs([new File(appSources, 'java')])
+        }
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = '3.12'
+        buildPython(providers.gradleProperty('roverPython').get())
+        if (guestBuild) {
+            pip {
+                install 'cryptography==42.0.8'
+            }
+        }
+    }
+    sourceSets {
+        main {
+            setSrcDirs([new File(appSources, 'python'), sharedPython])
+        }
+    }
+}

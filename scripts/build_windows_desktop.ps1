@@ -2,7 +2,10 @@ param(
     [string]$OutputDirectory = "",
     [switch]$VehicleAdmin,
     [string]$OpenSsl = "",
-    [string]$OpenSslLicense = ""
+    [string]$OpenSslLicense = "",
+    [switch]$MountainDelivery,
+    [string]$PythonExecutable = "",
+    [string]$WorkDirectory = ""
 )
 
 function Get-OpenSslBuildFiles {
@@ -25,7 +28,7 @@ function Get-OpenSslBuildFiles {
         }
     }
     if (-not $Executable -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
-        throw 'Vehicle builds require OpenSSL 3 for Windows x64. Pass -OpenSsl with the path to openssl.exe.'
+        throw 'This build requires OpenSSL 3 for Windows x64. Pass -OpenSsl with the path to openssl.exe.'
     }
     $exe = Get-Item -LiteralPath $Executable
     if ($exe.Name -ne 'openssl.exe') {
@@ -51,17 +54,31 @@ function Get-OpenSslBuildFiles {
 }
 
 $ErrorActionPreference = "Stop"
-$bundleName = if ($VehicleAdmin) { 'RoverVehicleAdmin' } else { 'RoverDesktop' }
-$entryScript = if ($VehicleAdmin) { 'run_rover_vehicle_admin.py' } else { 'run_rover_desktop.py' }
+if ($VehicleAdmin -and $MountainDelivery) {
+    throw "Choose either -VehicleAdmin or -MountainDelivery."
+}
+if ($MountainDelivery) {
+    $bundleName = 'RoverMountainDelivery'
+    $entryScript = 'run_rover_mountain_delivery.py'
+} elseif ($VehicleAdmin) {
+    $bundleName = 'RoverVehicleAdmin'
+    $entryScript = 'run_rover_vehicle_admin.py'
+} else {
+    $bundleName = 'RoverDesktop'
+    $entryScript = 'run_rover_desktop.py'
+}
 if ($env:OS -ne "Windows_NT") {
     throw "Build ${bundleName}.exe on Windows."
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$python = Join-Path $projectRoot '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw "Set up the repository's .venv before running this build."
+if ([string]::IsNullOrWhiteSpace($PythonExecutable)) {
+    $PythonExecutable = Join-Path $projectRoot '.venv\Scripts\python.exe'
 }
+if (-not (Test-Path -LiteralPath $PythonExecutable -PathType Leaf)) {
+    throw "Set up the repository's .venv or provide -PythonExecutable before running this build."
+}
+$python = (Get-Item -LiteralPath $PythonExecutable).FullName
 
 if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = Join-Path $projectRoot 'dist'
@@ -72,10 +89,13 @@ if (Test-Path -LiteralPath $bundle) {
     throw "The bundle directory already exists. Choose another -OutputDirectory: $bundle"
 }
 
-$openSslFiles = if ($VehicleAdmin) { Get-OpenSslBuildFiles $OpenSsl $OpenSslLicense }
+$openSslFiles = if ($VehicleAdmin -or $MountainDelivery) { Get-OpenSslBuildFiles $OpenSsl $OpenSslLicense }
 $buildId = [guid]::NewGuid().ToString('N')
-$workDirectory = Join-Path $projectRoot "build\windows-desktop\$buildId"
-New-Item -ItemType Directory -Path $workDirectory -Force | Out-Null
+if ([string]::IsNullOrWhiteSpace($WorkDirectory)) {
+    $WorkDirectory = Join-Path $projectRoot 'build\windows-desktop'
+}
+$buildDirectory = Join-Path ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDirectory)) $buildId
+New-Item -ItemType Directory -Path $buildDirectory -Force | Out-Null
 
 # Preserve the vehicle child's standard streams for its lifecycle pipe and log.
 # The bootloader hides the console it owns when the user double-clicks the EXE.
@@ -83,7 +103,7 @@ $buildArguments = @(
     '-m', 'PyInstaller', '--onedir', '--console', '--hide-console', 'hide-early',
     '--noupx', '--icon', 'NONE', '--name', $bundleName,
     '--paths', (Join-Path $projectRoot 'src'),
-    '--specpath', $workDirectory, '--workpath', $workDirectory,
+    '--specpath', $buildDirectory, '--workpath', $buildDirectory,
     '--distpath', $OutputDirectory
 )
 foreach ($file in $openSslFiles) {
@@ -93,10 +113,18 @@ foreach ($file in $openSslFiles) {
 $buildArguments += Join-Path $PSScriptRoot $entryScript
 $originalPath = $env:Path
 $originalPythonPath = $env:PYTHONPATH
+$originalBuildCache = $env:PYINSTALLER_CONFIG_DIR
 try {
     # DLL analysis uses PATH. Keep unrelated SDKs from shadowing Windows DLLs.
     $env:Path = "$(Join-Path $env:SystemRoot 'System32');$env:SystemRoot"
     $env:PYTHONPATH = $null
+    if ($MountainDelivery) {
+        $env:PYINSTALLER_CONFIG_DIR = Join-Path (Split-Path -Parent $buildDirectory) 'pyinstaller-cache'
+        & $python -I -c "import sys, sysconfig; sys.exit(sysconfig.get_platform() != 'win-amd64')"
+        if ($LASTEXITCODE -ne 0) {
+            throw 'RoverMountainDelivery requires Windows x64 Python.'
+        }
+    }
     & $python @buildArguments
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE. Install scripts/requirements-windows-build.txt before building."
@@ -104,6 +132,7 @@ try {
 } finally {
     $env:Path = $originalPath
     $env:PYTHONPATH = $originalPythonPath
+    $env:PYINSTALLER_CONFIG_DIR = $originalBuildCache
 }
 
 $executable = Join-Path $bundle "${bundleName}.exe"
@@ -111,7 +140,9 @@ if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "The build did not create $executable"
 }
 
-if ($VehicleAdmin) {
+if ($MountainDelivery) {
+    Write-Output "Rover mountain delivery executable: $executable"
+} elseif ($VehicleAdmin) {
     Write-Output "Rover vehicle admin executable: $executable"
 } else {
     Write-Output "Rover desktop executable: $executable"

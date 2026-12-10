@@ -1,5 +1,6 @@
 import socket
 from collections.abc import Callable
+from functools import partial
 
 from rover.core.driving import ControlIntent
 from rover.protocol.control_codec import (
@@ -161,8 +162,10 @@ def try_receive_expert_control_command(
     sock: socket.socket,
     *,
     key: bytes | None,
+    allow_mountain: bool = False,
 ) -> tuple[ControlCommand, tuple[str, int]] | None:
-    return _try_receive_keyed_control_command(sock, key, decode_expert_command)
+    decoder = partial(decode_expert_command, allow_mountain=True) if allow_mountain else decode_expert_command
+    return _try_receive_keyed_control_command(sock, key, decoder)
 
 
 def _try_receive_keyed_control_command(

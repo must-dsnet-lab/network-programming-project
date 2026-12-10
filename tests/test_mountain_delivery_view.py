@@ -5,10 +5,12 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QPushButton
 
-from rover.core.tianmen_delivery import build_delivery
-from rover.core.mountain_traffic import BayPassingPhase, DestinationStatus
+from rover.core.mountain_road import MountainRoad, RoadPoint
+from rover.core.mountain_simulation import LARGE_TRUCK, _at_road_point, _footprint
+from rover.core.mountain_traffic import BayPassingPhase, DestinationStatus, MountainTrafficSimulation
+from rover.core.tianmen_delivery import DeliveryRoute, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryChoice, DeliveryLaunchDialog
 from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
 from tests.qt_fixture import dispose_widget
@@ -30,9 +32,30 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
         self.dialog = DeliveryLaunchDialog(_ROUTES)
         self.addCleanup(dispose_widget, self.dialog)
 
+    def test_home_separates_local_setup_from_lan_entry(self):
+        self.dialog.show()
+        self.assertTrue(self.dialog.local_button.isVisible())
+        self.assertTrue(self.dialog.lan_button.isVisible())
+        self.assertFalse(self.dialog.role_input.isVisible())
+        self.assertFalse(self.dialog.route_input.isVisible())
+
+        QTest.mouseClick(self.dialog.local_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.dialog.role_input.isVisible())
+        self.assertTrue(self.dialog.route_input.isVisible())
+        self.assertFalse(self.dialog.lan_button.isVisible())
+        QTest.mouseClick(self.dialog.mode_back_button, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.dialog.lan_button.isVisible())
+        self.assertFalse(self.dialog.route_input.isVisible())
+
+    def _open_local(self):
+        self.dialog.prepare_setup()
+        self.dialog.show()
+        QTest.mouseClick(self.dialog.local_button, Qt.MouseButton.LeftButton)
+
     def test_player_can_drive_either_truck_with_the_other_assigned_to_ai(self):
         for player, ai in (("A", "B"), ("B", "A")):
             with self.subTest(player=player):
+                self._open_local()
                 self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
                 self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
                 self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData(player))
@@ -40,30 +63,54 @@ class TestMountainDeliveryLaunch(unittest.TestCase):
                 self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
                 self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", ai, player))
 
-    def test_creating_local_room_requires_other_seat_to_join(self):
+    def test_same_machine_two_windows_start_directly_without_a_join_step(self):
+        self._open_local()
         self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
         self.dialog.host_input.setCurrentIndex(self.dialog.host_input.findData("B"))
         self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("easy"))
-        self.dialog.continue_button.click()
-        self.assertEqual(self.dialog.result(), QDialog.DialogCode.Rejected)
-        self.assertIsNone(self.dialog.choice)
-        self.assertIn("短途", self.dialog.room_details.text())
-        self.assertIn("简单", self.dialog.room_details.text())
-        self.assertIn("B", self.dialog.room_details.text())
-        self.assertIn("A", self.dialog.join_button.text())
-        self.dialog.join_button.click()
+        self.assertEqual(self.dialog.continue_button.text(), "启动同机双窗")
+        QTest.mouseClick(self.dialog.continue_button, Qt.MouseButton.LeftButton)
         self.assertEqual(self.dialog.result(), QDialog.DialogCode.Accepted)
         self.assertEqual(self.dialog.choice, DeliveryChoice("short", "easy", None, "B"))
 
-    def test_back_from_room_allows_changing_route_before_a_new_launch(self):
-        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
+    def test_lobby_starts_transport_directly_for_selected_route_and_seat(self):
+        self._open_local()
+        options = [
+            combo.itemText(index)
+            for combo in self.dialog.findChildren(QComboBox)
+            for index in range(combo.count())
+        ]
+        self.assertNotIn("会车练习", options)
+        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
+        self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
+        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("B"))
+        self.assertIn("山腰中站 至山顶工点", self.dialog.route_details.text())
+        self.assertEqual(self.dialog.continue_button.text(), "开始运输")
         self.dialog.continue_button.click()
-        self.dialog.back_button.click()
+        self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", "A", "B"))
+
+    def test_local_setup_reuses_current_choices_without_a_history_button(self):
+        self._open_local()
         self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("long"))
+        self.dialog.difficulty_input.setCurrentIndex(self.dialog.difficulty_input.findData("hard"))
+        self.dialog.role_input.setCurrentIndex(self.dialog.role_input.findData("AB"))
+        self.dialog.host_input.setCurrentIndex(self.dialog.host_input.findData("B"))
         self.dialog.continue_button.click()
-        self.assertIn("长途", self.dialog.room_details.text())
-        self.dialog.reject()
+        self.dialog.prepare_setup()
         self.assertIsNone(self.dialog.choice)
+
+        self._open_local()
+        self.assertEqual(self.dialog.route_input.currentData(), "long")
+        self.assertEqual(self.dialog.difficulty_input.currentData(), "hard")
+        self.assertEqual(self.dialog.role_input.currentData(), "AB")
+        self.assertEqual(self.dialog.host_input.currentData(), "B")
+        self.assertTrue(self.dialog.host_input.isVisible())
+        visible_actions = {button.text() for button in self.dialog.findChildren(QPushButton) if button.isVisible()}
+        self.assertEqual(visible_actions, {"返回模式选择", "启动同机双窗"})
+
+        self.dialog.route_input.setCurrentIndex(self.dialog.route_input.findData("medium"))
+        self.dialog.continue_button.click()
+        self.assertEqual(self.dialog.choice, DeliveryChoice("medium", "hard", None, "B"))
 
 
 class TestMountainDeliveryView(unittest.TestCase):
@@ -97,6 +144,50 @@ class TestMountainDeliveryView(unittest.TestCase):
         group.advance_frame()
         self.assertAlmostEqual(sim.elapsed_s, 0.016)
         self.assertTrue(all(window._world_faces for window in group.windows))
+
+    @staticmethod
+    def _guardrail_approach(speed_mps):
+        road = MountainRoad((RoadPoint(0, 0, 0, 0, 0, 10), RoadPoint(160, 160, 0, 0, 0, 10)), 60, 100)
+        route = DeliveryRoute("test", "测试", "测试站", 20.0, 80.0, 140.0)
+        sim = MountainTrafficSimulation(road, transport_demo=True, delivery=route)
+        truck = replace(_at_road_point(road.at(28), 0.0, LARGE_TRUCK), heading_rad=-0.6, speed_mps=speed_mps)
+        lateral = -5.0 - min(y for _, y in _footprint(truck)) + 0.002
+        sim._vehicles["A"] = replace(sim.vehicle("A"), truck=replace(truck, y_m=lateral, lateral_m=lateral),
+                                     parking_brake=False)
+        return sim
+
+    def test_own_cab_camera_jolt_scales_with_collision_and_decays(self):
+        displacements = []
+        for speed_mps in (1.0, 9.0):
+            sim = self._guardrail_approach(speed_mps)
+            window = MountainWindow(sim, animate=False)
+            self.addCleanup(dispose_widget, window)
+            QTest.keyClick(window, Qt.Key.Key_F)
+            center_y = window._camera().center_y
+            with patch("rover.desktop.mountain_view.monotonic_ns", return_value=1_000_000_000) as now:
+                window.advance_frame()
+                self.assertEqual(sim.vehicle("A").impact.collision_count, 1)
+                displacements.append(abs(window._camera().center_y - center_y))
+                now.return_value += 350_000_000
+                window.advance_frame()
+                self.assertAlmostEqual(window._camera().center_y, center_y)
+        self.assertGreater(displacements[0], 0.0)
+        self.assertGreater(displacements[1], 3 * displacements[0])
+        self.assertGreater(displacements[1], 10.0)
+
+    def test_shared_clock_only_jolts_the_local_truck_window_and_retry_clears_it(self):
+        sim = self._guardrail_approach(9.0)
+        group = show_two_truck_windows(sim, animate=False)
+        self.addCleanup(group.close)
+        window_a, window_b = group.windows
+        for window in group.windows:
+            QTest.keyClick(window, Qt.Key.Key_F)
+        centers = [window._camera().center_y for window in group.windows]
+        group.advance_frame()
+        self.assertNotEqual(window_a._camera().center_y, centers[0])
+        self.assertEqual(window_b._camera().center_y, centers[1])
+        group.reset()
+        self.assertEqual(window_a._camera().center_y, centers[0])
 
     def test_station_action_and_completed_cargo_take_priority_over_bay_guidance(self):
         _, sim = build_delivery("short", ai_truck="A")

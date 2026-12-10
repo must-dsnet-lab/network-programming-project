@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import logging
 from math import isfinite
+from os import name as os_name
 from pathlib import Path
 import socket
 import ssl
@@ -21,6 +22,8 @@ def parallel_tls_server(
     *,
     max_connections: int = 2,
     io_timeout_s: float = 5.0,
+    tcp_nodelay: bool = False,
+    reuse_address: bool = False,
 ) -> Iterator[tuple[str, int]]:
     """Yield the bound address; reject additional connections when all slots are busy.
 
@@ -49,6 +52,8 @@ def parallel_tls_server(
                 if stopping.is_set():
                     return
                 raw.settimeout(io_timeout_s)
+                if tcp_nodelay:
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 # Wrapping transfers descriptor ownership. Track the TLS socket before
                 # the potentially blocking handshake so shutdown can interrupt it.
                 tls = context.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
@@ -68,6 +73,10 @@ def parallel_tls_server(
                 raw.close()
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        # POSIX permits rebinding while prior TCP connections finish closing.
+        # On Windows, SO_REUSEADDR can also allow overlapping live bindings.
+        if reuse_address and os_name == "posix":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(address)
         listener.listen(max_connections)
         listener.settimeout(0.1)

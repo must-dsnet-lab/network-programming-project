@@ -349,13 +349,13 @@ def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
     """Replay the two default driving policies through one delivery encounter."""
     road = simulation.road
     start_m = simulation.vehicle("A").truck.s_m
-    worksite_m = simulation.vehicle("B").truck.s_m
-    print(f"Tianmen delivery: A starts at {start_m:.1f} m; worksite at {worksite_m:.1f} m", flush=True)
+    b_start_m = simulation.vehicle("B").truck.s_m
+    print(f"Tianmen delivery: A starts at {start_m:.1f} m; B starts at {b_start_m:.1f} m", flush=True)
     print(f"Passing bay: {road.bay_start_m:.1f}–{road.bay_end_m:.1f} m", flush=True)
     hold = MountainDriveInput(0.0, 1.0, 0.0)
     phase = simulation.passing_phase
     print(f"Passing: {phase}", flush=True)
-    time_limit_s = 180.0 + (worksite_m - start_m) / 1.6
+    time_limit_s = 180.0 + (b_start_m - start_m) / 1.6
     for _ in range(round(time_limit_s / MAX_STEP_S)):
         left = hold if simulation.ai_truck == "A" else simulation.delivery_controls("A")
         right = hold if simulation.ai_truck == "B" else simulation.delivery_controls("B")
@@ -363,7 +363,7 @@ def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
         if simulation.passing_phase != phase:
             phase = simulation.passing_phase
             print(f"Passing: {phase} at {simulation.elapsed_s:.1f} s", flush=True)
-        if simulation.transport_complete or phase is BayPassingPhase.ABORTED:
+        if simulation.delivery_result is not None:
             break
 
     for truck_id in ("A", "B"):
@@ -371,35 +371,27 @@ def _show_delivery_check(simulation: MountainTrafficSimulation) -> int:
         print(f"Truck {truck_id}: station {vehicle.truck.s_m:.1f} m, "
               f"parked={vehicle.parking_brake}, cargo_serviced={vehicle.cargo_serviced}, "
               f"health={vehicle.health:.1f}, collision={vehicle.collision}", flush=True)
-    complete = simulation.transport_complete
+    result = simulation.delivery_result
+    complete = result is not None and result.succeeded
     print(f"Delivery: {'passed' if complete else 'failed'}; elapsed: {simulation.elapsed_s:.1f} s", flush=True)
+    if result is not None:
+        print(f"Parked bay wait: {result.bay_wait_s:.1f} s", flush=True)
+        for vehicle in result.vehicles:
+            print(f"Truck {vehicle.truck_id}: damaging collisions={vehicle.collision_count}", flush=True)
     return 0 if complete else 1
 
 
 def _run_delivery(args: argparse.Namespace) -> int:
-    from rover.core.tianmen_delivery import build_delivery
-
     if args.check:
+        from rover.core.tianmen_delivery import build_delivery
+
         ai_truck = {"ab": None, "a": "B", "b": "A"}[args.role or "a"]
         _, simulation = build_delivery(args.route or "short", args.difficulty or "normal", ai_truck)
         return _show_delivery_check(simulation)
 
-    from PySide6.QtWidgets import QApplication
+    from rover.desktop.mountain_delivery_session import run_delivery_app
 
-    from rover.desktop.mountain_delivery_launch import choose_delivery
-    from rover.desktop.mountain_view import MountainWindow, show_two_truck_windows
-
-    app = QApplication(sys.argv[:1])
-    choice = choose_delivery()
-    if choice is None:
-        return 0
-    scene, simulation = build_delivery(choice.route, choice.difficulty, choice.ai_truck)
-    if choice.ai_truck is None:
-        window = show_two_truck_windows(simulation, tianmen=scene, focus_truck=choice.host_truck)
-    else:
-        window = MountainWindow(simulation, tianmen=scene)
-        window.show()
-    return app.exec()
+    return run_delivery_app(render_backend=args.renderer or "auto")
 
 
 def main() -> int:
@@ -438,9 +430,12 @@ def main() -> int:
     parser.add_argument("--route", choices=("short", "medium", "long"), help="delivery route for --check")
     parser.add_argument("--role", choices=("ab", "a", "b"), help="delivery seats for --check (default: a)")
     parser.add_argument("--difficulty", choices=("easy", "normal", "hard"), help="delivery difficulty for --check")
+    parser.add_argument("--renderer", choices=("auto", "gpu", "software"), help="choose the graphical delivery renderer")
     args = parser.parse_args()
     if any((args.route, args.role, args.difficulty)) and not (args.delivery and args.check):
         parser.error("--route, --role and --difficulty apply to --delivery --check")
+    if args.renderer is not None and (not args.delivery or args.check):
+        parser.error("--renderer applies to graphical --delivery")
     if args.delivery:
         if any((args.tianmen, args.coach, args.scaled_truck, args.tianmen_from is not None, args.solo, args.empty,
                 args.narrow, args.dual, args.ai, args.bay_practice, args.two_windows, args.transport_demo, args.round_trip)):
