@@ -3,12 +3,12 @@
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import partial
 import logging
 from pathlib import Path
 import socket
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
 
 from rover.core.driving import DriveInput
@@ -31,6 +31,8 @@ TELEMETRY_INTERVAL_S = 0.05
 
 type Address = tuple[str, int]
 type RoomStatusListener = Callable[[frozenset[TruckId], bool], None]
+type VerifyAccountTicket = Callable[[TruckId, str, str], str | None]
+type RoomEventListener = Callable[[str, dict[str, object]], None]
 
 
 @dataclass(frozen=True)
@@ -103,8 +105,10 @@ def _accepted_input(guard: ControlGuardState) -> DriveInput | None:
 
 def _delivery_snapshot(
     simulation: MountainTrafficSimulation, channels: dict[TruckId, _TruckChannel], vehicle_id: TruckId,
+    read_driver_names: Callable[[], dict[TruckId, str]] | None,
     guard: ControlGuardState, _session: ControlSession, _message: dict[str, object], _now_s: float,
 ) -> tuple[ControlGuardState, tuple[str, dict[str, object]]]:
+    driver_names = read_driver_names() if read_driver_names is not None else None
     controls = {}
     for seat, channel in channels.items():
         seat_guard = guard if seat == vehicle_id else channel.guard
@@ -117,6 +121,8 @@ def _delivery_snapshot(
             "ai": simulation.ai_truck == seat,
             "left": left,
         }
+        if driver_names is not None:
+            controls[seat]["driver_name"] = driver_names.get(seat)
     return guard, ("mountain_snapshot_result", {
         "seat": vehicle_id, "state": encode_delivery_snapshot(simulation), "controls": controls,
     })
@@ -194,10 +200,14 @@ def _delivery_resume(
 def _run_traffic(
     channels: dict[TruckId, _TruckChannel], stop: Event, simulation: MountainTrafficSimulation,
     on_status: RoomStatusListener | None,
+    on_event: RoomEventListener | None,
+    read_driver_names: Callable[[], dict[TruckId, str]],
 ) -> None:
     is_delivery = simulation.delivery is not None
     departed = {seat: partial(simulation.seat_departed, seat) for seat in channels}
     driving_started = not is_delivery
+    archived_start = archived_result = False
+    last_seats: dict[TruckId, dict[str, object]] = {}
     next_tick_s = next_telemetry_s = monotonic()
     while not stop.is_set():
         for vehicle_id, channel in channels.items():
@@ -237,6 +247,24 @@ def _run_traffic(
             if now_s >= next_telemetry_s:
                 channel.send_state(state)
 
+        if on_event is not None and not archived_result:
+            for seat, username in read_driver_names().items():
+                channel = channels[seat]
+                left = simulation.seat_departed(seat)
+                status = {
+                    "seat": seat, "username": username, "connected": channel.management.has_open_session,
+                    "ai": simulation.ai_truck == seat, "left": left,
+                    "fault_latched": not left and channel.guard.fault_latched,
+                }
+                if last_seats.get(seat) != status:
+                    last_seats[seat] = status
+                    on_event("seat_state", status)
+            if driving_started and not archived_start:
+                archived_start = True
+                on_event("started", {})
+            if (result := simulation.delivery_result) is not None:
+                archived_result = True
+                on_event("finished", asdict(result))
         if on_status is not None:
             on_status(
                 frozenset(seat for seat, channel in channels.items() if channel.management.has_open_session),
@@ -259,6 +287,8 @@ def mountain_remote_server(
     management_ports: tuple[int, int] = (0, 0),
     control_ports: tuple[int, int] = (0, 0),
     on_status: RoomStatusListener | None = None,
+    verify_account_ticket: VerifyAccountTicket | None = None,
+    on_event: RoomEventListener | None = None,
 ) -> Iterator[dict[TruckId, MountainEndpoint]]:
     """Run two authenticated control channels on one shared simulation thread."""
     if set(trusted_credentials) != set(TRUCKS):
@@ -272,13 +302,44 @@ def mountain_remote_server(
         raise ValueError("a two-driver delivery requires manual A and B seats")
     if not is_delivery and telemetry_addresses is None:
         raise ValueError("prototype telemetry requires addresses for both A and B")
+    if not is_delivery and (verify_account_ticket is not None or on_event is not None):
+        raise ValueError("account tickets require a delivery room")
+
+    driver_names: dict[TruckId, str] = {}
+    driver_lock = Lock()
+
+    def read_driver_names() -> dict[TruckId, str]:
+        with driver_lock:
+            return driver_names.copy()
+
+    def account_can_claim(seat: TruckId, driver: str) -> bool:
+        assigned = driver_names.get(seat)
+        return driver == assigned if assigned is not None else driver not in driver_names.values()
+
+    def authenticate_driver(seat: TruckId, credential: str, ticket: str) -> str | None:
+        assert verify_account_ticket is not None
+        driver = verify_account_ticket(seat, credential, ticket)
+        if driver is None:
+            return None
+        with driver_lock:
+            return driver if account_can_claim(seat, driver) else None
+
+    def claim_driver(seat: TruckId, driver: str) -> bool:
+        with driver_lock:
+            if not account_can_claim(seat, driver):
+                return False
+            driver_names[seat] = driver
+            return True
 
     with ExitStack() as resources:
         channels: dict[TruckId, _TruckChannel] = {}
         endpoints: dict[TruckId, MountainEndpoint] = {}
         for vehicle_id, management_port, control_port in zip(TRUCKS, management_ports, control_ports, strict=True):
             handlers = {
-                "mountain_snapshot": partial(_delivery_snapshot, simulation, channels, vehicle_id),
+                "mountain_snapshot": partial(
+                    _delivery_snapshot, simulation, channels, vehicle_id,
+                    read_driver_names if verify_account_ticket is not None else None,
+                ),
                 "mountain_action": partial(_delivery_action, simulation, vehicle_id),
                 "mountain_leave": partial(_delivery_leave, simulation, channels, vehicle_id),
                 "mountain_resume": partial(_delivery_resume, simulation, channels, vehicle_id),
@@ -286,6 +347,10 @@ def mountain_remote_server(
             management = resources.enter_context(expert_management_listener(
                 cert_dir, trusted_credentials[vehicle_id], (bind_host, management_port), session_handlers=handlers,
                 control_blocked=partial(simulation.seat_departed, vehicle_id) if is_delivery else None,
+                authenticate_account_ticket=(
+                    partial(authenticate_driver, vehicle_id) if verify_account_ticket is not None else None
+                ),
+                claim_account_seat=partial(claim_driver, vehicle_id) if verify_account_ticket is not None else None,
             ))
             control_socket = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
             control_socket.bind((bind_host, control_port))
@@ -309,7 +374,7 @@ def mountain_remote_server(
 
         def run() -> None:
             try:
-                _run_traffic(channels, stop, simulation, on_status)
+                _run_traffic(channels, stop, simulation, on_status, on_event, read_driver_names)
             except BaseException as exc:
                 completion.set_exception(exc)
             else:

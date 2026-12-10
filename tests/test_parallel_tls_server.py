@@ -13,9 +13,13 @@ class MemorySocket:
         self.incoming = incoming
         self.outgoing = outgoing
         self.closed = Event()
+        self.socket_options = []
 
     def settimeout(self, _timeout):
         pass
+
+    def setsockopt(self, level, name, value):
+        self.socket_options.append((level, name, value))
 
     def recv(self, _size):
         try:
@@ -136,6 +140,17 @@ class TestParallelTlsServer(unittest.TestCase):
             self.assertFalse(self.first_handshake_finished.is_set())
             first.sendall(b"HA")
             self.assertEqual(first.recv(1), b"A")
+            self.assertEqual(first.server.socket_options, [])
+            self.assertEqual(second.server.socket_options, [])
+
+    def test_tcp_nodelay_is_applied_to_the_accepted_socket_when_requested(self):
+        with parallel_tls_server(
+            self.cert_dir, ("127.0.0.1", 0), lambda tls: tls.sendall(b"A"), tcp_nodelay=True,
+        ) as address:
+            client = self.connect(address)
+            client.sendall(b"H")
+            self.assertEqual(client.recv(1), b"A")
+            self.assertEqual(client.server.socket_options, [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)])
 
     def test_when_full_third_client_does_not_take_an_active_lane(self):
         def handle_connection(tls):

@@ -1,24 +1,28 @@
 """Host or join an authoritative Tianmen delivery room in a local network."""
 
 from dataclasses import replace
+from datetime import datetime
+from ipaddress import IPv4Address
 from os import environ
 from pathlib import Path
 from queue import Empty
 from secrets import token_urlsafe
 from shutil import copyfile
+from threading import Thread
 from time import monotonic
 
-from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
-from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
+from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QVBoxLayout,
+    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+    QFileDialog, QFormLayout, QHeaderView, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QSizePolicy, QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.mountain_traffic import TransportAction
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.appearance import desktop_font
+from rover.desktop.local_network import local_ipv4_addresses
 from rover.desktop.mountain_delivery_launch import _DIFFICULTIES, _STYLE
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
 from rover.desktop.mountain_lan_client import (
@@ -26,34 +30,233 @@ from rover.desktop.mountain_lan_client import (
 )
 from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.mountain_view import MountainWindow, RenderBackend
+from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
+from rover.desktop.tianmen_room_archive_client import list_player_matches
 from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot
+from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile, TianmenLogin, TianmenLoginExpired
 
 
 _ROOM_IDLE = MountainDriveInput(0.0, 1.0, 0.0)
 _LEAVE_TIMEOUT_S = 2.5
 _ROOM_LIST_POLL_MS = 250
 _DRIVE_POLL_MS = 16
+_ACCOUNT_PROFILE_PATH = "network/accountProfilePath"
+_HISTORY_STATUS = {"waiting": "等待开局", "running": "进行中", "finished": "已结算", "aborted": "提前结束"}
+_FIELD_STYLE = """
+QLineEdit, QSpinBox { background: #203235; color: #edf1e7; padding: 5px;
+    border: 1px solid #526660; border-radius: 5px; }
+QLineEdit:focus, QSpinBox:focus { border-color: #d6aa66; }
+QComboBox QLineEdit { border: 0; padding: 0; }
+QCheckBox { color: #e8eddf; }
+"""
+
+
+class _LoginDialog(QDialog):
+    request_finished = Signal(object, str)
+
+    def __init__(self, parent, profile: TianmenAccountProfile | None, username: str = "", message: str = "") -> None:
+        super().__init__(parent)
+        self.profile = profile
+        self.login = None
+        self.setWindowTitle("局域网联机登录")
+        self.setMinimumWidth(420)
+        self.setFont(desktop_font(14))
+        self.setStyleSheet(_STYLE + _FIELD_STYLE)
+        self.username = QLineEdit()
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.status = QLabel(wordWrap=True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setStyleSheet("color: #ffc77f")
+        fields = QFormLayout()
+        fields.addRow("用户名", self.username)
+        fields.addRow("密码", self.password)
+
+        self.endpoint = QLabel()
+        self.endpoint.setTextFormat(Qt.TextFormat.PlainText)
+        self.profile_button = QPushButton("导入账号配置…")
+        self.profile_button.setAutoDefault(False)
+        service = QHBoxLayout()
+        service.addWidget(self.endpoint, 1)
+        service.addWidget(self.profile_button)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.login_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.login_button.setText("登录")
+        self.login_button.setObjectName("primary")
+        self.login_button.setDefault(True)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("返回模式选择")
+        self.register_button = buttons.addButton("注册账号", QDialogButtonBox.ButtonRole.ActionRole)
+        self.register_button.setAutoDefault(False)
+        self.register_button.clicked.connect(lambda: self._submit(register=True))
+        buttons.accepted.connect(lambda: self._submit(register=False))
+        buttons.rejected.connect(self.reject)
+        self.request_finished.connect(self._finish_request, Qt.ConnectionType.QueuedConnection)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(service)
+        layout.addLayout(fields)
+        layout.addWidget(self.status)
+        layout.addWidget(buttons)
+        self.set_profile(profile, message)
+        self.username.setText(username)
+        if username and profile is not None:
+            self.password.setFocus()
+
+    def set_profile(self, profile: TianmenAccountProfile | None, message: str = "") -> None:
+        self.profile = profile
+        self.username.clear()
+        self.password.clear()
+        self.endpoint.setText(f"账号服务 {profile.host}:{profile.port}" if profile is not None else "账号服务未配置")
+        self._set_busy(False, message or ("" if profile is not None else "请选择开发端提供的 tianmen-accounts.json。"))
+        (self.username if profile is not None else self.profile_button).setFocus()
+
+    def _submit(self, *, register: bool) -> None:
+        profile = self.profile
+        if profile is None or not self.login_button.isEnabled():
+            return
+        username, password = self.username.text().strip(), self.password.text()
+        if not username or not password:
+            self.status.setText("请输入用户名和密码。")
+            return
+        self.password.clear()
+        self._set_busy(True, "正在注册账号…" if register else "正在验证账号…")
+        report = self.request_finished
+
+        def request() -> None:
+            login, message = None, ""
+            try:
+                if register:
+                    register_tianmen_account(profile, username, password)
+                    message = "注册成功。请输入密码并登录。"
+                else:
+                    login = login_tianmen_account(profile, username, password)
+            except TianmenAccountError as exc:
+                message = str(exc)
+            try:
+                report.emit(login, message)
+            except RuntimeError:
+                pass  # The dialog may have been closed before the request finished.
+
+        Thread(target=request, name="tianmen-account-auth", daemon=True).start()
+
+    def _set_busy(self, busy: bool, message: str) -> None:
+        for field in (self.username, self.password, self.login_button, self.register_button):
+            field.setEnabled(not busy and self.profile is not None)
+        self.profile_button.setEnabled(not busy)
+        self.status.setText(message)
+
+    def _finish_request(self, login: TianmenLogin | None, message: str) -> None:
+        if login is None:
+            self._set_busy(False, message)
+            self.password.setFocus()
+            return
+        self.login = login
+        self.accept()
+
+
+class _PlayerHistoryDialog(QDialog):
+    request_finished = Signal(object, str, bool)
+    login_expired = Signal(str)
+
+    def __init__(self, parent, profile: TianmenAccountProfile, login: TianmenLogin) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("我的联机记录")
+        self.setStyleSheet(_STYLE + """
+QTableWidget, QHeaderView::section { background: #203235; color: #edf1e7; }
+QHeaderView::section { padding: 5px; }
+""")
+        self.resize(640, 360)
+        headers = ("时间", "路线", "难度", "状态", "用时")
+        self.table = QTableWidget(0, len(headers))
+        self.table.setHorizontalHeaderLabels(headers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().hide()
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.hide()
+        self.status = QLabel("正在读取联机记录…", wordWrap=True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.status)
+        layout.addWidget(self.table)
+        layout.addWidget(buttons)
+        self.request_finished.connect(self._show_records, Qt.ConnectionType.QueuedConnection)
+        report = self.request_finished
+
+        def fetch() -> None:
+            rows, message, expired = [], "", False
+            try:
+                rows = list_player_matches(profile, login)
+            except TianmenAccountError as exc:
+                message = str(exc)
+                expired = isinstance(exc, TianmenLoginExpired)
+            try:
+                report.emit(rows, message, expired)
+            except RuntimeError:
+                pass
+
+        Thread(target=fetch, name="tianmen-account-history", daemon=True).start()
+
+    def _show_records(self, rows: list[dict], message: str, expired: bool) -> None:
+        if expired:
+            self.hide()
+            self.login_expired.emit(message)
+            return
+        if message or not rows:
+            self.status.setText(message or "还没有联机记录。")
+            return
+        routes = {route.key: route.label for route in DELIVERY_ROUTES}
+        self.table.setRowCount(len(rows))
+        for index, row in enumerate(rows):
+            route, difficulty = row.get("route"), row.get("difficulty")
+            result = row.get("result")
+            result = result if isinstance(result, dict) else {}
+            status = _HISTORY_STATUS.get(row.get("status"), "—")
+            if result.get("succeeded") is True:
+                status = "完成"
+            elif result.get("succeeded") is False:
+                status = "失败"
+            timestamp = row.get("finished_at") or row.get("closed_at") or row.get("started_at") or row.get("created_at")
+            if isinstance(timestamp, str):
+                try:
+                    timestamp = datetime.fromisoformat(timestamp).astimezone().strftime("%Y-%m-%d %H:%M")
+                except ValueError:
+                    timestamp = None
+            elapsed = result.get("elapsed_s")
+            values = (str(timestamp or "—"), routes.get(route, "—"), _DIFFICULTIES.get(difficulty, "—"),
+                      status, f"{elapsed:.1f} 秒" if type(elapsed) in (int, float) else "—")
+            for column, value in enumerate(values):
+                self.table.setItem(index, column, QTableWidgetItem(value))
+        self.status.hide()
+        self.table.show()
 
 
 class _RoomDialog(QDialog):
     requested = Signal()
     return_requested = Signal()
 
-    def __init__(self, parent) -> None:
+    def __init__(self, parent, *, username: str | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("局域网联机")
         self.setMinimumWidth(520)
         self.setFont(desktop_font(14))
-        self.setStyleSheet(_STYLE + """
-QLineEdit, QSpinBox { background: #203235; color: #edf1e7; padding: 5px;
-    border: 1px solid #526660; border-radius: 5px; }
-QLineEdit:focus, QSpinBox:focus { border-color: #d6aa66; }
-QComboBox QLineEdit { border: 0; padding: 0; }
-QCheckBox { color: #e8eddf; }
-""")
+        self.setStyleSheet(_STYLE + _FIELD_STYLE)
         self.config = None
         self.host_options = None
         self.invitation = None
+        self.account_label = QLabel(username or "", self)
+        self.account_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.history_button = QPushButton("我的联机记录", self)
+        self.switch_account_button = QPushButton("切换账号", self)
+        account_row = QHBoxLayout()
+        account_row.addWidget(self.account_label, 1)
+        account_row.addWidget(self.history_button)
+        account_row.addWidget(self.switch_account_button)
+        for widget in (self.account_label, self.history_button, self.switch_account_button):
+            widget.setVisible(username is not None)
         self.create_choice = QPushButton("创建房间", checkable=True)
         self.join_choice = QPushButton("加入队友", checkable=True)
         modes = QButtonGroup(self)
@@ -82,12 +285,11 @@ QCheckBox { color: #e8eddf; }
             self.difficulty_input.addItem(label, key)
         self.difficulty_input.setCurrentIndex(self.difficulty_input.findData("normal"))
         self.host_address = QComboBox(editable=True)
+        self.host_address.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.host_address.lineEdit().setPlaceholderText("选择这台电脑的局域网 IPv4")
-        for entry in QNetworkInterface.allAddresses():
-            if entry.protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol and not entry.isLoopback():
-                self.host_address.addItem(entry.toString())
-        if self.host_address.count() != 1:
-            self.host_address.setEditText("")
+        self._suggested_host_address: str | None = None
+        self.host_address.activated.connect(self._mark_host_address_selected)
+        self.host_address.lineEdit().textEdited.connect(self._mark_host_address_selected)
         self.host_port, self.port = self._port_input(), self._port_input()
         self.host_seat, self.seat = self._seat_input(), self._seat_input()
         self.join_method = QComboBox()
@@ -130,7 +332,8 @@ QCheckBox { color: #e8eddf; }
         self.error.setStyleSheet("color: #ffc77f")
         self._busy_fields = (*self._create_rows, self.join_method, self.invite_picker, self.room_address,
                              self.port, self.seat, self.credential, self.ca, browse, self.reset_fault,
-                             self.create_choice, self.join_choice, self.return_room, self.return_button)
+                             self.create_choice, self.join_choice, self.return_room, self.return_button,
+                             self.history_button, self.switch_account_button)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         self.confirm_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.confirm_button.setObjectName("primary")
@@ -138,6 +341,8 @@ QCheckBox { color: #e8eddf; }
         buttons.accepted.connect(self._connect)
         buttons.rejected.connect(self.reject)
         layout = QVBoxLayout(self)
+        if username is not None:
+            layout.addLayout(account_row)
         layout.addLayout(mode_buttons)
         layout.addLayout(return_row)
         layout.addWidget(self.details)
@@ -193,12 +398,50 @@ QCheckBox { color: #e8eddf; }
         self.form.setRowVisible(self.invite_summary, not hosting and not manual and self.invitation is not None)
         self.confirm_button.setText("创建房间" if hosting else "加入房间")
         if hosting:
-            self.details.setText("选择路线和难度。建房后可以导出邀请文件发给队友。")
+            self._refresh_host_addresses()
+            self.details.setText("核对网卡、路线和难度。建房后可以导出邀请文件发给队友。")
         elif manual:
             self.details.setText("按房主提供的信息填写，并选择房主发来的公开 CA。")
         else:
             self.details.setText("导入房主发来的邀请文件，确认房间与座位后加入。")
         self.show_status()
+
+    def _mark_host_address_selected(self) -> None:
+        self._suggested_host_address = None
+
+    def _refresh_host_addresses(self, *, creating: bool = False) -> str:
+        field = self.host_address
+        selected = field.currentText().strip()
+        if selected == field.itemText(field.currentIndex()):
+            selected = field.currentData() or selected
+        manual = bool(selected) and selected != self._suggested_host_address
+        candidates = [entry for entry in local_ipv4_addresses() if not entry.address.is_link_local]
+        available = {str(entry.address) for entry in candidates}
+        preferred = {str(entry.address) for entry in candidates if entry.physical}
+        try:
+            loopback = IPv4Address(selected).is_loopback
+        except ValueError:
+            loopback = False
+        keep = manual and (selected in available or loopback)
+        suggested = next(iter(preferred)) if not keep and len(preferred) == 1 else None
+        chosen = selected if keep else suggested or ""
+
+        field.clear()
+        for entry in candidates:
+            field.addItem(f"{entry.name} · {entry.address}", str(entry.address))
+        field.setCurrentIndex(field.findData(chosen))
+        if field.currentIndex() < 0:
+            field.setEditText(chosen)
+        self._suggested_host_address = suggested
+
+        if creating:
+            if manual and not keep:
+                raise ValueError("所选本机 IPv4 当前不可用，网卡列表已刷新。请重新确认后创建房间。")
+            if not chosen:
+                if not candidates:
+                    raise ValueError("未发现可用的局域网 IPv4。请连接 Wi-Fi 或有线网后重试。")
+                raise ValueError("请选择队友能访问的本机网卡和 IPv4 地址。")
+        return chosen
 
     def show_status(self, message: str = "") -> None:
         self.error.setText(message)
@@ -237,8 +480,8 @@ QCheckBox { color: #e8eddf; }
         self.config = None
         try:
             if self.create_choice.isChecked():
-                self.config = DeliveryLanConfig(
-                    self.host_address.currentText().strip(), self.host_port.value(),
+                config = DeliveryLanConfig(
+                    self._refresh_host_addresses(creating=True), self.host_port.value(),
                     self.host_seat.currentData(), None, token_urlsafe(18),
                 )
                 root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
@@ -252,15 +495,16 @@ QCheckBox { color: #e8eddf; }
             elif self.join_method.currentData() == "file":
                 if self.invitation is None:
                     raise ValueError("请先导入房主发来的邀请文件。")
-                self.config = self.invitation.connection_config(reset_fault=self.reset_fault.isChecked())
+                config = self.invitation.connection_config(reset_fault=self.reset_fault.isChecked())
             else:
                 ca_file = Path(self.ca.text().strip())
                 if not ca_file.is_file():
                     raise ValueError("请选择房主发来的公开 CA 证书。")
-                self.config = DeliveryLanConfig(
+                config = DeliveryLanConfig(
                     self.room_address.text().strip(), self.port.value(), self.seat.currentData(),
                     ca_file, self.credential.text(), self.reset_fault.isChecked(),
                 )
+            self.config = config
         except (OSError, ValueError) as exc:
             self.show_status(str(exc))
             return
@@ -280,7 +524,8 @@ class _RemoteWindow(MountainWindow):
         self.notice = ""
         self.notice_until = 0.0
         super().__init__(sim, local_truck=connection.config.seat, tianmen=scene, render_backend=backend)
-        self.room_title = f"Rover · 天门山运输 · 局域网联机 · {connection.config.seat} 车驾驶"
+        self._base_room_title = f"Rover · 天门山运输 · 局域网联机 · {connection.config.seat} 车驾驶"
+        self.room_title = self._base_room_title
         self.setWindowTitle(self.room_title)
         self.reset_requested.connect(lambda: self.show_notice("返回大厅后可创建下一轮。"))
 
@@ -327,10 +572,17 @@ class DeliveryLanSession(QObject):
         self.backend = backend
         self.connection = None
         self.dialog = None
+        self.login_dialog: _LoginDialog | None = None
+        self._profile: TianmenAccountProfile | None = None
+        self._login: TianmenLogin | None = None
+        self._profile_override: Path | None = None
+        self._settings = QSettings("Rover", "TianmenDelivery")
         self.window = None
         self.result = None
         self.invite = None
         self._result_peer_status = None
+        self._result_archive_status = None
+        self._archive_warning = None
         self._peer_status = ""
         self._peer_was_connected = False
         self._waiting_for_invite = False
@@ -340,23 +592,115 @@ class DeliveryLanSession(QObject):
         self.timer.timeout.connect(self._poll)
 
     def open(self) -> None:
-        if self.dialog is not None or self.connection is not None:
+        if self.dialog is not None or self.connection is not None or self.login_dialog is not None:
             return
-        self.dialog = _RoomDialog(self.launcher)
+        message = ""
+        try:
+            accounts = self._load_profile()
+        except (OSError, ValueError) as exc:
+            accounts, message = None, str(exc)
+        if accounts != self._profile:
+            self._login = None
+        self._profile = accounts
+        if self._login is None:
+            self._show_login(message=message)
+        else:
+            self._show_room()
+
+    def _load_profile(self) -> TianmenAccountProfile | None:
+        if self._profile_override is not None:
+            return TianmenAccountProfile.load(self._profile_override)
+        configured = TianmenAccountProfile.from_environment()
+        if configured is not None:
+            return configured
+        remembered = self._settings.value(_ACCOUNT_PROFILE_PATH, "", type=str)
+        return TianmenAccountProfile.load(Path(remembered)) if remembered else None
+
+    def _select_profile(self) -> None:
+        dialog = self.login_dialog
+        if dialog is None:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(dialog, "导入账号配置", filter="账号配置 (*.json)")
+        if not chosen:
+            return
+        try:
+            path = Path(chosen).resolve()
+            profile = TianmenAccountProfile.load(path)
+        except (OSError, ValueError) as exc:
+            dialog.status.setText(str(exc))
+            return
+        self._login = None
+        self._profile = profile
+        self._profile_override = path
+        self._settings.setValue(_ACCOUNT_PROFILE_PATH, str(path))
+        self._settings.sync()
+        message = ("账号配置已导入。"
+                   if self._settings.status() == QSettings.Status.NoError
+                   else "账号配置已导入。本次可用，请在下次启动时重新选择。")
+        dialog.set_profile(profile, message)
+
+    def _show_login(self, *, username: str = "", message: str = "") -> None:
+        self.login_dialog = _LoginDialog(self.launcher, self._profile, username, message)
+        self.login_dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        self.login_dialog.profile_button.clicked.connect(self._select_profile)
+        self.login_dialog.accepted.connect(self._accept_login)
+        self.login_dialog.rejected.connect(self.close)
+        self.login_dialog.show()
+
+    def _accept_login(self) -> None:
+        if self.login_dialog is None or self.login_dialog.login is None:
+            return
+        self._login = self.login_dialog.login
+        self._dismiss_login()
+        self._show_room()
+
+    def _dismiss_login(self) -> None:
+        dialog, self.login_dialog = self.login_dialog, None
+        if dialog is not None:
+            dialog.accepted.disconnect(self._accept_login)
+            dialog.rejected.disconnect(self.close)
+            dialog.password.clear()
+            dialog.login = None
+            dialog.hide()
+            dialog.deleteLater()
+
+    def _show_room(self) -> None:
+        if self._login is None:
+            return
+        self.dialog = _RoomDialog(self.launcher, username=self._login.username)
         self.dialog.setWindowModality(Qt.WindowModality.WindowModal)
         self.dialog.requested.connect(self._connect_room)
         self.dialog.return_requested.connect(self._return_to_room)
         self.dialog.rejected.connect(self.close)
+        self.dialog.history_button.clicked.connect(self._show_history)
+        self.dialog.switch_account_button.clicked.connect(lambda: self._switch_account())
         self._refresh_return_rooms()
         self.dialog.show()
         self.timer.start(_ROOM_LIST_POLL_MS)
 
+    def _show_history(self) -> None:
+        if self.dialog is None or self._profile is None or self._login is None:
+            return
+        history = _PlayerHistoryDialog(self.dialog, self._profile, self._login)
+        history.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        history.login_expired.connect(self._switch_account)
+        history.open()
+
+    def _switch_account(self, message: str = "") -> None:
+        username = self._login.username if self._login is not None else ""
+        self._login = None
+        self.timer.stop()
+        self._dismiss_form()
+        self._show_login(username=username, message=message)
+
     def _refresh_return_rooms(self) -> None:
         self._retired_rooms = {room: config for room, config in self._retired_rooms.items() if not room.done.is_set()}
         if self.dialog is not None:
+            username = self._login.username if self._login is not None else None
             self.dialog.set_return_rooms(tuple(
                 (f"{config.host}:{config.base_port} · {config.seat} 车", room)
-                for room, config in self._retired_rooms.items() if room.can_resume
+                for room, config in self._retired_rooms.items()
+                if room.can_resume and config.username in (None, username)
             ))
 
     def _return_to_room(self) -> None:
@@ -381,10 +725,19 @@ class DeliveryLanSession(QObject):
         if dialog is None or self.connection is not None:
             return
         try:
+            if self._profile is None or self._login is None:
+                raise ValueError("请先登录局域网账号。")
+            if config.accounts is not None and config.accounts != self._profile:
+                raise ValueError("请使用创建房间时的账号服务配置重连。")
+            if config.username is not None and config.username != self._login.username:
+                raise ValueError("请用原驾驶员账号返回房间。")
+            config = replace(config, accounts=self._profile, username=self._login.username, login=self._login)
             self.connection = DeliveryLanConnection(config, host) if host is not None else DeliveryLanConnection(config)
         except ValueError as exc:
             dialog.show_status(str(exc))
             return
+        finally:
+            dialog.config = None
         message = "正在创建房间并准备证书…" if host is not None else "正在连接房间并验证身份…"
         dialog.set_busy(True, message)
         self.connection.start()
@@ -394,6 +747,7 @@ class DeliveryLanSession(QObject):
         dialog, self.dialog = self.dialog, None
         if dialog is not None:
             dialog.rejected.disconnect(self.close)
+            dialog.config = None
             dialog.hide()
             dialog.deleteLater()
 
@@ -402,7 +756,9 @@ class DeliveryLanSession(QObject):
         if self.window is None:
             connection, self.connection = self.connection, None
             connection.close()
-            if self.dialog is not None:
+            if connection.login_expired is True:
+                self._switch_account(message)
+            elif self.dialog is not None:
                 self.dialog.set_busy(False, message)
                 self.timer.start(_ROOM_LIST_POLL_MS)
             return
@@ -456,6 +812,7 @@ class DeliveryLanSession(QObject):
         if view is not None:
             self._update_room_status(view)
             window._refresh_drive_frame(settled=sim.delivery_result is not None)
+        self._update_archive_warning()
         if connection.done.is_set():
             self._connection_failed(connection.error or "房间连接已结束，请返回大厅。")
             self._show_result()
@@ -513,9 +870,17 @@ class DeliveryLanSession(QObject):
         window.waiting = waiting
         peer_left = left or (self._peer_was_connected and not connected)
         self._peer_was_connected = self._peer_was_connected or bool(connected)
+        names = []
+        for slot, controls in ((seat, own_state), (other, state)):
+            username = controls.get("driver_name")
+            if isinstance(username, str) and username and controls.get("ai") is not True:
+                names.append(f"{slot} 车 {username}")
+        window.room_title = " · ".join((window._base_room_title, *names))
+        title = f"{window.room_title} · {status}"
+        if window.windowTitle() != title:
+            window.setWindowTitle(title)
         if self._peer_status != status:
             self._peer_status = status
-            window.setWindowTitle(f"{window.room_title} · {status}")
             if self._result_peer_status is not None:
                 self._result_peer_status.setText(status)
             if peer_left and not waiting:
@@ -534,9 +899,30 @@ class DeliveryLanSession(QObject):
             self.result.layout().insertWidget(self.result.layout().count() - 1, QLabel("失败原因：两名驾驶员均已退出房间"))
         self._result_peer_status = QLabel("房间连接已中断" if window.connection_error else self._peer_status)
         self.result.layout().insertWidget(self.result.layout().count() - 1, self._result_peer_status)
+        if self.connection.room is not None:
+            self._result_archive_status = QLabel(wordWrap=True)
+            self._result_archive_status.setTextFormat(Qt.TextFormat.PlainText)
+            self._result_archive_status.hide()
+            self.result.layout().insertWidget(self.result.layout().count() - 1, self._result_archive_status)
+            self._update_archive_warning()
         self.result.setWindowModality(Qt.WindowModality.WindowModal)
         self.result.finished.connect(self.close)
         self.result.show()
+
+    def _update_archive_warning(self) -> None:
+        room = self.connection.room
+        if room is None:
+            return
+        warning = room.archive_warning
+        warning = warning if isinstance(warning, str) else ""
+        if (warning and warning != self._archive_warning and self.window is not None
+                and self.window.simulation.delivery_result is None):
+            self.window.show_notice(warning)
+        self._archive_warning = warning
+        label = self._result_archive_status
+        if label is not None and label.text() != warning:
+            label.setText(warning)
+            label.setVisible(bool(warning))
 
     def _begin_leave(self) -> None:
         connection = self.connection
@@ -665,13 +1051,16 @@ class DeliveryLanSession(QObject):
                          and (keep_host_room or window.simulation.delivery_result is not None
                               or (window.connection_error and window.simulation.elapsed_s > 0.0)))
         self.timer.stop()
-        had_form = self.dialog is not None
+        had_form = self.dialog is not None or self.login_dialog is not None
+        self._dismiss_login()
         self._dismiss_form()
         self._peer_status = ""
         self._peer_was_connected = False
         self._waiting_for_invite = False
         self._leave_deadline = None
         self._result_peer_status = None
+        self._result_archive_status = None
+        self._archive_warning = None
         if self.invite is not None:
             invite, self.invite = self.invite, None
             invite.finished.disconnect(self._invite_finished)
@@ -690,9 +1079,12 @@ class DeliveryLanSession(QObject):
             window.deleteLater()
         if connection is not None:
             if keep_room:
-                self._retired_rooms[connection.room] = connection.config
+                self._retired_rooms[connection.room] = replace(connection.config, password=None, login=None)
             connection.close(wait=wait, keep_room=keep_room)
         if wait:
+            self._login = None
+            self._profile = None
+            self._profile_override = None
             for room in self._retired_rooms:
                 room.close(wait=True)
             self._retired_rooms.clear()

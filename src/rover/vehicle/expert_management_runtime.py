@@ -49,12 +49,16 @@ class ExpertManagementRuntime:
         accounts: AccountStore | None = None,
         session_handlers: Mapping[str, SessionMessageHandler] | None = None,
         control_blocked: Callable[[], bool] | None = None,
+        authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
+        claim_account_seat: Callable[[str], bool] | None = None,
     ):
         self.address: tuple[str, int]
         self._trusted = trusted
         self._accounts = accounts
         self._session_handlers = dict(session_handlers or {})
         self._control_blocked = control_blocked
+        self._authenticate_account_ticket = authenticate_account_ticket
+        self._claim_account_seat = claim_account_seat
         self._operation_timeout_s = operation_timeout_s
         capacity = PRODUCT_SESSION_LIMIT + 2 if accounts is not None else 2
         self._pending: Queue[tuple[_Operation, Future[_Reply], float]] = Queue(maxsize=capacity)
@@ -251,6 +255,8 @@ class ExpertManagementRuntime:
             if session is None:
                 if self._accounts is not None and len(self._sessions) >= PRODUCT_SESSION_LIMIT:
                     return guard, _error("capacity_reached")
+                if self._claim_account_seat is not None and not self._claim_account_seat(client_id):
+                    return guard, _error("account_seat_claimed")
                 session = ControlSession(client_id, connection_id, uuid4().hex, role)
                 self._sessions[connection_id] = session
                 if self.dynamic_telemetry:
@@ -397,6 +403,16 @@ class ExpertManagementRuntime:
             send_reply(last_request_id, _error("authentication_required"))
             return
         role = self._authenticate(client_id, credential)
+        account_ticket = request.get("account_ticket")
+        if self._authenticate_account_ticket is not None:
+            if role == "operator" and isinstance(credential, str) and isinstance(account_ticket, str):
+                client_id = self._authenticate_account_ticket(credential, account_ticket)
+                if client_id is None:
+                    role = None
+            else:
+                role = None
+        elif "account_ticket" in request:
+            role = None
         accepted = role in ("observer", "operator")
         send_reply(last_request_id, ("authentication_result", {"accepted": accepted}))
         if not accepted or not isinstance(client_id, str):
@@ -479,15 +495,18 @@ def expert_management_listener(
     accounts: AccountStore | None = None,
     session_handlers: Mapping[str, SessionMessageHandler] | None = None,
     control_blocked: Callable[[], bool] | None = None,
+    authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
+    claim_account_seat: Callable[[str], bool] | None = None,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
         raise ValueError("operation_timeout_s must be positive and finite")
     runtime = ExpertManagementRuntime(
         trusted_credentials, operation_timeout_s, accounts=accounts, session_handlers=session_handlers,
         control_blocked=control_blocked,
+        authenticate_account_ticket=authenticate_account_ticket, claim_account_seat=claim_account_seat,
     )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
-    with parallel_tls_server(cert_dir, address, runtime.serve, **options) as bound_address:
+    with parallel_tls_server(cert_dir, address, runtime.serve, tcp_nodelay=True, **options) as bound_address:
         runtime.address = bound_address
         try:
             print(f"Expert management TLS listening on {bound_address}", flush=True)

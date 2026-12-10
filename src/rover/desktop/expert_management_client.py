@@ -34,12 +34,14 @@ class ExpertManagementClient:
             return reason
         self._invalid_reply("invalid account registration result")
 
-    def authenticate(self, client_id: str, credential: str) -> bool:
+    def authenticate(self, client_id: str, credential: str, *, account_ticket: str | None = None) -> bool:
+        fields = {"client_id": client_id, "credential": credential}
+        if account_ticket is not None:
+            fields["account_ticket"] = account_ticket
         reply = self._exchange(
             "authenticate",
             "authentication_result",
-            client_id=client_id,
-            credential=credential,
+            **fields,
         )
         accepted = reply.get("accepted")
         if type(accepted) is not bool:

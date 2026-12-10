@@ -1,5 +1,10 @@
 import unittest
+from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from time import monotonic
 from unittest.mock import patch
 
 from PySide6.QtCore import Qt
@@ -15,9 +20,23 @@ class TestDeliverySession(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_one_shared_result_retries_and_returns_to_the_existing_lobby(self):
-        session = DeliverySession(self.app, animate=False)
+    def setUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.history_path = Path(folder) / "local-history.sqlite3"
+
+    def _session(self):
+        session = DeliverySession(self.app, animate=False, history_path=self.history_path)
         self.addCleanup(session.dispose)
+        return session
+
+    def _wait_for_history(self, session, outcome="已保存到本机记录"):
+        deadline = monotonic() + 3
+        while outcome not in session.history_status and monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertIn(outcome, session.history_status)
+
+    def test_one_shared_result_retries_and_returns_to_the_existing_lobby(self):
+        session = self._session()
         lobby = session.launcher
         lobby.show()
         QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
@@ -48,6 +67,17 @@ class TestDeliverySession(unittest.TestCase):
         self.assertIsNotNone(result_dialog)
         session.show_result_if_ready()
         self.assertIs(session.result_dialog, result_dialog)
+        self._wait_for_history(session)
+        self.assertTrue(self.history_path.with_suffix(".csv").is_file())
+        with closing(sqlite3.connect(self.history_path)) as database:
+            first_result = database.execute(
+                "SELECT match_id, route_key, difficulty, succeeded FROM local_matches",
+            ).fetchall()
+            self.assertEqual(len(first_result), 1)
+            self.assertEqual(first_result[0][1:], ("short", "normal", 1))
+            self.assertEqual(database.execute(
+                "SELECT seat, driver_kind, cargo_serviced FROM local_match_vehicles ORDER BY seat",
+            ).fetchall(), [("A", "human", 1), ("B", "human", 1)])
         result_dialog.retry_button.click()
         self.assertIsNone(session.result_dialog)
         self.assertIs(session.drive, drive)
@@ -55,12 +85,18 @@ class TestDeliverySession(unittest.TestCase):
 
         finish_loading()
         session.show_result_if_ready()
+        self._wait_for_history(session)
         session.result_dialog.lobby_button.click()
         self.assertIsNone(session.drive)
         self.assertTrue(lobby.isVisible())
         self.assertTrue(lobby.lan_button.isVisible())
         self.assertFalse(lobby.route_input.isVisible())
         self.assertIsNone(lobby.choice)
+        with closing(sqlite3.connect(self.history_path)) as database:
+            self.assertEqual(database.execute("SELECT COUNT(DISTINCT match_id) FROM local_matches").fetchone(), (2,))
+        lobby.history_button.click()
+        self.assertEqual(session.history_dialog.table.rowCount(), 2)
+        session.history_dialog.close()
 
         QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
         self.assertEqual(lobby.role_input.currentData(), "AB")
@@ -72,8 +108,7 @@ class TestDeliverySession(unittest.TestCase):
         self.assertEqual(session.drive.simulation.delivery.key, "medium")
 
     def test_closing_last_local_window_returns_to_mode_selection(self):
-        session = DeliverySession(self.app, animate=False)
-        self.addCleanup(session.dispose)
+        session = self._session()
         lobby = session.launcher
         lobby.show()
         QTest.mouseClick(lobby.local_button, Qt.MouseButton.LeftButton)
@@ -91,10 +126,13 @@ class TestDeliverySession(unittest.TestCase):
         self.assertIsNone(session.drive)
         self.assertTrue(lobby.local_button.isVisible())
         self.assertTrue(lobby.lan_button.isVisible())
+        self.assertFalse(self.history_path.exists())
+        lobby.history_button.click()
+        self.assertEqual(session.history_dialog.table.rowCount(), 0)
+        self.assertFalse(self.history_path.exists())
 
     def test_visible_fatal_impact_finishes_before_result_opens(self):
-        session = DeliverySession(self.app, animate=False)
-        self.addCleanup(session.dispose)
+        session = self._session()
         session.launcher.show()
         QTest.mouseClick(session.launcher.local_button, Qt.MouseButton.LeftButton)
         session.launcher.continue_button.click()
@@ -118,3 +156,47 @@ class TestDeliverySession(unittest.TestCase):
         self.assertIsNotNone(session.result_dialog)
         self.assertIs(sim.delivery_result, settled)
         self.assertEqual(sim.elapsed_s, settled.elapsed_s)
+        self._wait_for_history(session)
+        with closing(sqlite3.connect(self.history_path)) as database:
+            self.assertEqual(database.execute("SELECT succeeded FROM local_matches").fetchall(), [(0,)])
+            self.assertEqual(database.execute(
+                "SELECT seat, driver_kind, collision_count FROM local_match_vehicles ORDER BY seat",
+            ).fetchall(), [("A", "human", 1), ("B", "ai", 0)])
+
+    def test_history_write_failure_keeps_the_result_available(self):
+        self.history_path.mkdir()
+        session = self._session()
+        session.launcher.show()
+        session.launcher.local_button.click()
+        session.launcher.continue_button.click()
+        sim = session.drive.simulation
+        vehicle = sim.vehicle("A")
+        sim._vehicles["A"] = replace(vehicle, impact=replace(vehicle.impact, health=0.0))
+        sim._settle_delivery()
+
+        session.show_result_if_ready()
+
+        self.assertIsNotNone(session.result_dialog)
+        self._wait_for_history(session, "保存失败")
+
+    def test_transient_sqlite_lock_retries_without_closing_the_result(self):
+        session = self._session()
+        session.launcher.show()
+        session.launcher.local_button.click()
+        session.launcher.continue_button.click()
+        sim = session.drive.simulation
+        vehicle = sim.vehicle("A")
+        sim._vehicles["A"] = replace(vehicle, impact=replace(vehicle.impact, health=0.0))
+        sim._settle_delivery()
+
+        with closing(sqlite3.connect(self.history_path)) as lock:
+            lock.execute("BEGIN EXCLUSIVE")
+            session.show_result_if_ready()
+            self.assertIsNotNone(session.result_dialog)
+            QTest.qWait(175)
+            self.assertIn("保存中", session.history_status)
+            lock.rollback()
+
+        self._wait_for_history(session)
+        with closing(sqlite3.connect(self.history_path)) as database:
+            self.assertEqual(database.execute("SELECT COUNT(*) FROM local_matches").fetchone(), (1,))

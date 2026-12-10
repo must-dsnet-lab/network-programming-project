@@ -294,7 +294,90 @@ U4 和 U5 已完成 Windows 本机联调。操纵入口、参数、曲线复现�
 | 第 7 轮 · 观察席与受限接手 | 接入房间观察席、求助邀请和接手申请。由车端确认整车安全停靠、车速为零且驻车制动接合后授权，交接完成后车辆继续驻车 | 验证观察者在获授权前无法驾驶。分别在行驶中和湾内停稳驻车后申请，核对前者被拒绝，后者授权后仍需新驾驶员主动解除驻车 |
 | 第 8 轮 · 驾驶与作业音效 | 统一实现发动机、轮胎、环境、撞击和站场提示声，提供音量与静音控制 | 在独立 Windows 包中完成起步、爬坡、轻擦、重撞和驻车装卸。核对撞击材质、单事件播放、音量和静音 |
 
-第 1 至 4 轮构成期末交付主线。Windows 包和物理双机验收后，选短途做一条完整展示路线，依次打磨路面、岩壁及挡墙，驾驶室、车体及站场，再补远景。每次扩展画面细节时沿用相同尺寸和视角复测双窗。展示路线完成后按第 5 至 8 轮推进，观察席和接手按第 7 轮安排。运输和结算进度随运行中的房间保存在房主进程内存里。报告如需跨轮次整理数据，可再加结算 CSV 导出。 [物理双机验收](final-mountain-transport-scenario.md#tianmen-windows-lan) · [观察席与接手约束](final-mountain-transport-scenario.md#1-一轮运输怎么跑)
+第 1 至 4 轮构成期末交付主线。Windows 包和物理双机验收后，选短途做一条完整展示路线，依次打磨路面、岩壁及挡墙，驾驶室、车体及站场，再补远景。每次扩展画面细节时沿用相同尺寸和视角复测双窗。展示路线完成后按第 5 至 8 轮推进，观察席和接手按第 7 轮安排。运输和结算进度随运行中的房间保存在房主进程内存里，跨轮次查询和导出按下方统一管理的顺序开发。 [物理双机验收](final-mountain-transport-scenario.md#tianmen-windows-lan) · [观察席与接手约束](final-mountain-transport-scenario.md#1-一轮运输怎么跑)
+
+<a id="tianmen-network-roadmap"></a>
+
+#### 三维联机验收与后续开发
+
+| 验收项 | 操作与通过条件 | 状态 |
+| --- | --- | --- |
+| 家庭 Wi-Fi 双设备连接 | Android 探针用 B 座邀请连接 Windows 房主，TLS 认证与签名 UDP 均通过 | 已通过。只覆盖连接链路 |
+| 校园 Wi-Fi 双设备连接 | 先确认演示网络允许两台设备互访或使用校方提供的教学网络。重新生成该网络的账号配置和房间邀请，分别验证账号 TLS、房间 TLS 和签名驾驶 UDP | 独立待办。原校园 Wi-Fi 的账号 TLS 和基础 UDP 均超时，安卓开发和本轮验收使用已验证的手机热点 |
+| 两台 Windows 完整运输 | 两台电脑各用正式 Windows 包驾驶一辆车。核对等候、发车、会车、各自装卸、两端结算一致及各自返回大厅。互换房主后验证新房主的入站配置 | 待组员现场验收 |
+| 主动退席与返场 | 一方关闭驾驶窗后，另一方收到提示，AI 接管退席车辆。原驾驶员凭同一邀请回到座位时，AI 停车并驻车，驾驶员解除驻车后起步。再验证房主退席后房间继续运行，以及两席提前退席时判负 | 待组员现场验收 |
+| 真实断网与重连 | 行驶中断开客机 Wi-Fi，确认失联车辆保护停车、另一辆车仍能接受驾驶指令。恢复网络后加入原房间，按需显式复位并主动解除驻车 | 待组员现场验收 |
+
+记录网络类型、两端系统和版本、座位、实际结果和报错截图。家庭或校园 Wi-Fi 的安卓结果与双 Windows 整轮运输分别归档。 [三维房间操作与端口](final-mountain-transport-scenario.md#tianmen-windows-lan)
+
+| 开发顺序 | 交付与验收 |
+| --- | --- |
+| 1. 统一账号与座位身份 | 三维联机入口经 TLS 注册或登录，通过后才显示建房和加入。房主认证后将账号绑定到驾驶座位，驾驶界面显示用户名。用两名用户、错误密码和同座位重连验收 |
+| 2. 对局持久化与统一管理 | 管理服务按对局 ID 保存联机房间、参与者、席位变更和结算，玩家从服务读取本人的历史。部署人员用 DB Browser 查看和导出。单机和同机双窗的结算存入该电脑的本机库。验收重复上报、越权查询和重启后读取 |
+| 3. 观察席与受限接手 | 按第 7 轮加入只读观看、求助和接手申请。房主核对车辆完全进湾、停稳和驻车后授予控制权 |
+
+换房主电脑时优先验证实际的 Windows 入站规则。广域网中继根据跨网络使用需求另行规划。
+
+<a id="android-tianmen-preflight"></a>
+
+#### Android 真机预检
+
+开发端部署在 Windows。安卓原生界面通过 Chaquopy 加载原有 Python 仿真和账号客户端。第一轮同时验证真实短途地图、房间使用的 20 ms 仿真步长、账号 TLS 及基础 UDP 往返。后续一轮接入安卓加入房间，再验证安卓运行房主逻辑。macOS 用户端安排在场景美化后。
+
+Windows 构建使用 Gradle 9.5.0、Android SDK、可用的 JDK 和 Python 3.12。按本机工具位置向脚本传入 `-AndroidSdk`、`-JavaHome`、`-Python` 或 `-Gradle`。默认构建目录为 `D:/Code/.codex-local/rover-android-preflight`，工程副本、Gradle 缓存、调试签名和 APK 都在该目录。
+
+```powershell
+.\examples\android_tianmen_preflight\build.ps1
+```
+
+让两台设备接入待测网络。Windows 监听当前 Wi-Fi IPv4，UDP 仅回应传入的安卓 IPv4。为每次测试选一个新的 D 盘数据目录，使用隔离的测试证书和 SQLite。终端保持运行，结束时可按 `Ctrl+C`。
+
+```powershell
+$env:PYTHONPATH = Join-Path (Get-Location) 'src'
+$windowsIpv4 = '填入 Windows 的 Wi-Fi IPv4'
+$androidIpv4 = '填入安卓设备的 Wi-Fi IPv4'
+$preflightDir = 'D:/Code/.codex-local/rover-android-preflight/field/new-run'
+python -X utf8 -B -m examples.android_tianmen_preflight.run_windows_preflight --bind $windowsIpv4 --client $androidIpv4 --data-dir $preflightDir
+```
+
+通过数据线用 ADB 安装 `RoverTianmenPreflight.apk`。在平板导入上一步生成的公开 `tianmen-accounts.json`，再点「开始预检」。手动界面使用 TCP 配置中的账号服务端口和固定 UDP `19474`。用调试启动参数 `--ei probe_port` 可配合 Windows 的 `--udp-port` 测其他端口。ADB 用于安装和取证，两条网络连接均用设备当前的 IP 路由。TLS 检查覆盖信任校验和正式账号服务的匿名响应。UDP 检查覆盖随机消息的原样往返。房间鉴权和签名驾驶 UDP 在安卓加入房间阶段验收。
+
+2026-12-10，使用 Windows 源码工作区 `863a603` 加本轮改动和 Android 12 ARM64 平板。独立 APK 安装成功，真实短途 775 米，执行 100 个 20 ms 仿真步，A 车前进 0.40 米，B 车维持驻车。Windows 本机验证正式账号 TLS 响应和 UDP 回包。
+
+| 网络 | 短途仿真 | 账号 TLS | UDP 往返 |
+| --- | --- | --- | --- |
+| 校园 Wi-Fi，Windows 和平板在不同子网 | 通过，单步 P95 2.39 ms | 超时 | 超时 |
+| 手机热点，同一台 Windows 和平板 | 通过，单步 P95 2.49 ms | 通过，已校验证书及账号服务响应 | 通过，两端均记录到匹配回包 |
+
+校园 Wi-Fi 验证前后均出现 TCP 超时，临时入站规则限定为测试程序、两个测试端口和指定平板地址，验证结束后撤销。热点复测由平板 WLAN 直连 Windows。首轮预检以热点通过为准，校园网环境的可达性单独保留。下一轮验证 Android 使用真实玩家账号及房间邀请加入 Windows 房间，并建立签名 UDP 驾驶会话。
+
+Windows 离屏全量回归通过 967 项，跳过 1 项。复跑入口为 `python -X utf8 -B -m unittest discover -s tests -t . -q`，设置 `QT_QPA_PLATFORM=offscreen` 和 `PYTHONPATH=src`。
+
+<a id="android-tianmen-guest"></a>
+
+#### Android 加入 Windows 房间
+
+原生界面以已有 Python 登录、座位授权、房间连接和签名 UDP 为运行时。登录后导入房主邀请，等待服务端确认座位，再显示跟车俯视和触屏操纵。转向可以与油门或倒车同时使用，移出驾驶界面或切后台时清除触屏输入。停车、驻车和站点装卸沿用房主的既有判定。
+
+```powershell
+.\examples\android_tianmen_preflight\build.ps1 -Guest
+```
+
+从 D 盘构建目录安装 `RoverTianmenDelivery-Android.apk`。在安卓大厅导入 Windows 账号配置，登录后导入房主导出的 `.rover-room`。确认本车和房主均已进入驾驶，再按「解除驻车」和「油门」。松开控制键后清除相应输入，长按「制动」停车。在合法装卸区内停稳并驻车后使用「装卸货」。
+
+自动预检可在新测试目录运行 `python -X utf8 -B -m examples.android_tianmen_preflight.run_windows_guest_test --bind $windowsIpv4 --data-dir $guestTestDir`。脚本在真实 Windows 房间运行驻车的 A 座，并独立记录 B 座绑定、签名 UDP、移动和驻车。测试账号和邀请只用于隔离的试跑。正式账号服务和个人记录按[三维统一账号部署](final-mountain-transport-scenario.md#tianmen-central-accounts)操作。
+
+验收先核对独立 APK 的安装、登录和房主绑定的账号，再从房主快照确认平板的驾驶输入导致本车起步和驻车。使用同一个手机热点，数据线用于安装和取证。安卓建房与两车跑完整轮运输按后续现场轮次记录。
+
+2026-12-10 使用 Android 12 ARM64 平板，通过 USB 安装 0.2.0 调试包。Windows 源码工作区运行正式账号服务和房间逻辑的隔离验收脚本，A 车驻车。平板和 Windows 接入同一手机热点，连接使用平板的 WLAN 路由。平板成功登录、导入邀请、占用 B 座，房主确认收到签名 UDP，并观察到起步和重新驻车。最终一轮从加入到主动退席约 19.5 秒。中央测试库保存了两席身份，短测提前结束，归档为 `aborted`。
+
+初测发现部分有效驾驶包间隔超过 500 ms。专家管理 TLS 接入 `TCP_NODELAY`。安卓的签名 UDP 按固定周期发送，TLS 线程继续独立处理控制窗口和状态请求。原 250 ms 控制窗口和 500 ms 看门狗沿用。一次延长试验约 51 秒后仍触发看门狗，热点下的整轮稳定性保留为验收项。
+
+Windows、Python 3.12、Qt 离屏回归共 59 项通过。模块包含安卓入房与预检、TLS、局域网客户端、房间、远端仿真和账号服务。各次构建与现场原始记录归档在 D 盘的预检构建目录。
+
+同日，项目负责人在手机热点上用 Windows A 车和 Android B 车完成一轮短途、普通难度运输，并验证了保护停车后的复位重连。中央测试库将该局标记为 `finished`，两车均完成装卸，用时 697.3 秒，A、B 碰撞分别为 1 次和 5 次。安卓玩家和本轮结算由 Windows 房主统一上报。查看隔离测试库时，数据库脚本的 `-DataDir` 使用账号服务启动时的同一目录。
+
+建房窗口在打开及确认建房时刷新可用 IPv4。Windows 同时启用 WLAN 与 VMware 虚拟网卡时验证了 WLAN 默认选择，离屏回归覆盖切网、多个物理地址、过期选择和邀请中的房间地址。此版本全量离屏回归运行 976 项，975 项通过，1 项跳过。负责人复测通过后保留此版本作为安卓建房前的基线。
 
 <a id="mountain-gpu-acceptance"></a>
 

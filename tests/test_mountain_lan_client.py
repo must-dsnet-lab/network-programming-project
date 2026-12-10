@@ -2,10 +2,12 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from queue import Queue
+from tempfile import TemporaryDirectory
 from threading import Event
 from unittest.mock import MagicMock, Mock, patch
 
 from PySide6.QtCore import Qt
+from PySide6.QtNetwork import QHostAddress, QNetworkInterface
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
@@ -13,6 +15,7 @@ from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, _Driver
+from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.mountain_lan_session import DeliveryLanSession, _RoomDialog
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
 from tests.qt_fixture import dispose_widget
@@ -91,6 +94,97 @@ class TestMountainLanWindow(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    @staticmethod
+    def _adapter(name, address, kind, *, running=True):
+        flags = QNetworkInterface.InterfaceFlag
+        state = flags.IsUp | flags.IsRunning if running else flags.IsUp
+        return Mock(
+            humanReadableName=Mock(return_value=name),
+            type=Mock(return_value=kind),
+            flags=Mock(return_value=state),
+            addressEntries=Mock(return_value=[Mock(ip=Mock(return_value=QHostAddress(address)))]),
+        )
+
+    def test_create_refreshes_wifi_and_invite_uses_the_room_address(self):
+        kinds = QNetworkInterface.InterfaceType
+        vmnet = self._adapter("VMnet1", "192.168.20.1", kinds.Ethernet)
+        wifi = self._adapter("WLAN", "192.168.1.53", kinds.Wifi)
+        with patch.object(QNetworkInterface, "allInterfaces", return_value=[vmnet, wifi]) as interfaces:
+            dialog = _RoomDialog(None)
+            self.addCleanup(dispose_widget, dialog)
+            self.assertIn("WLAN", dialog.host_address.currentText())
+            self.assertEqual(dialog.host_address.currentData(), "192.168.1.53")
+            stale_wifi = self._adapter("WLAN", "192.168.1.53", kinds.Wifi, running=False)
+            hotspot = self._adapter("WLAN", "10.79.240.187", kinds.Wifi)
+            interfaces.return_value = [vmnet, stale_wifi, hotspot]
+            dialog.confirm_button.click()
+
+        self.assertEqual(dialog.config.host, "10.79.240.187")
+        self.assertEqual(dialog.host_address.findData("192.168.1.53"), -1)
+        self.assertGreaterEqual(dialog.host_address.findData("192.168.20.1"), 0)
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        ca = folder / "ca.pem"
+        ca.write_text("-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n", encoding="ascii")
+        invite = folder / "guest.rover-room"
+        session = DeliveryLanSession(dialog, "software")
+        connection = Mock(config=dialog.config, host=dialog.host_options, ca_file=ca)
+        dialog.host_address.setEditText("192.168.20.1")
+        status = QLabel()
+        self.addCleanup(dispose_widget, status)
+        with patch("rover.desktop.mountain_lan_session.QFileDialog.getSaveFileName", return_value=(str(invite), "")):
+            session._export_invite(connection, "B", status)
+        exported = DeliveryRoomInvite.load(invite)
+        self.assertEqual(exported.host, "10.79.240.187")
+        self.assertEqual(exported.base_port, 19477)
+        self.assertEqual(exported.seat, "B")
+
+    def test_create_waits_for_a_choice_when_a_second_physical_network_appears(self):
+        kinds = QNetworkInterface.InterfaceType
+        wifi = self._adapter("WLAN", "10.79.240.187", kinds.Wifi)
+        ethernet = self._adapter("Ethernet", "192.168.0.40", kinds.Ethernet)
+        with patch.object(QNetworkInterface, "allInterfaces", return_value=[wifi]) as interfaces:
+            dialog = _RoomDialog(None)
+            self.addCleanup(dispose_widget, dialog)
+            interfaces.return_value = [wifi, ethernet]
+            dialog.confirm_button.click()
+            self.assertIsNone(dialog.config)
+            self.assertEqual(dialog.host_address.currentText(), "")
+            self.assertIn("请选择", dialog.error.text())
+
+            dialog.host_address.setCurrentIndex(dialog.host_address.findData("192.168.0.40"))
+            dialog.confirm_button.click()
+            self.assertEqual(dialog.config.host, "192.168.0.40")
+
+    def test_create_keeps_a_wifi_address_the_host_already_confirmed(self):
+        kinds = QNetworkInterface.InterfaceType
+        wifi = self._adapter("WLAN", "10.79.240.187", kinds.Wifi)
+        ethernet = self._adapter("Ethernet", "192.168.0.40", kinds.Ethernet)
+        with patch.object(QNetworkInterface, "allInterfaces", return_value=[wifi]) as interfaces:
+            dialog = _RoomDialog(None)
+            self.addCleanup(dispose_widget, dialog)
+            dialog.host_address.activated.emit(dialog.host_address.currentIndex())
+            interfaces.return_value = [wifi, ethernet]
+            dialog.confirm_button.click()
+
+        self.assertEqual(dialog.config.host, "10.79.240.187")
+
+    def test_create_rejects_a_manually_selected_ip_after_it_disappears(self):
+        kinds = QNetworkInterface.InterfaceType
+        vmnet = self._adapter("VMware VMnet1", "192.168.20.1", kinds.Ethernet)
+        with patch.object(QNetworkInterface, "allInterfaces", return_value=[vmnet]) as interfaces:
+            dialog = _RoomDialog(None)
+            self.addCleanup(dispose_widget, dialog)
+            self.assertEqual(dialog.host_address.currentText(), "")
+            dialog.host_address.setEditText("192.168.20.1")
+            interfaces.return_value = [self._adapter("WLAN", "10.79.240.187", kinds.Wifi)]
+            dialog.confirm_button.click()
+            self.assertIsNone(dialog.config)
+            self.assertIn("重新确认", dialog.error.text())
+            self.assertEqual(dialog.host_address.currentData(), "10.79.240.187")
+
+            dialog.confirm_button.click()
+            self.assertEqual(dialog.config.host, "10.79.240.187")
+
     def test_lan_host_settings_are_independent_and_hidden_for_joiners(self):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         self.addCleanup(dispose_widget, launcher)
@@ -163,7 +257,8 @@ class TestMountainLanWindow(unittest.TestCase):
         session = DeliveryLanSession(launcher, "software")
         self.addCleanup(dispose_widget, launcher)
         self.addCleanup(session.close, notify=False)
-        session.open()
+        session._login = Mock(username="driver-b")
+        session._show_room()
         dialog = session.dialog
         dialog.join_choice.click()
         dialog.join_method.setCurrentIndex(dialog.join_method.findData("manual"))
@@ -241,7 +336,9 @@ class TestMountainLanWindow(unittest.TestCase):
         window.close()
         peer.left_voluntarily.set()
         session._poll()
-        session.open()
+        session._profile = Mock()
+        session._login = Mock(username="driver-a")
+        session._show_room()
         buttons = [button for button in session.dialog.findChildren(QPushButton)
                    if button.isVisible() and button.text() == "返回我的房间"]
         self.assertEqual(len(buttons), 1)
@@ -251,7 +348,8 @@ class TestMountainLanWindow(unittest.TestCase):
         self.assertFalse(any(peer.config.credential in label.text() for label in session.dialog.findChildren(QLabel)))
 
         rejoined = Mock(room=None, host=None, done=Event(), left_voluntarily=Event(), feedback=Queue())
-        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=True)
+        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=True,
+                                  accounts=session._profile, username=session._login.username, login=session._login)
         rejoined.consume_snapshot.return_value = peer.consume_snapshot.return_value
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection", return_value=rejoined) as connect:
             buttons[0].click()
@@ -274,7 +372,8 @@ class TestMountainLanWindow(unittest.TestCase):
         window.close()
         peer.left_voluntarily.set()
         session._poll()
-        session.open()
+        session._login = Mock(username="driver-a")
+        session._show_room()
         button = next(button for button in session.dialog.findChildren(QPushButton) if button.text() == "返回我的房间")
         self.assertTrue(button.isVisible())
 

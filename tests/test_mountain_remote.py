@@ -11,12 +11,68 @@ from examples.demo_mountain_remote import _Driver, main
 from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
-from rover.desktop.secure_connection import connect_expert_management
+from rover.desktop.secure_connection import AuthenticationRejected, connect_expert_management
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.mountain_remote import mountain_remote_server
 
 
 class TestMountainRemote(unittest.TestCase):
+    def test_account_room_requires_ticket_and_retains_original_seat_identity(self):
+        host = "127.0.0.1"
+        _, simulation = build_delivery("short", "normal", ai_truck=None)
+        tickets = {
+            "abandon-a": ("A", "dave"), "first-a": ("A", "alice"), "return-a": ("A", "alice"),
+            "race-a": ("A", "carol"), "replace-a": ("A", "carol"), "other-seat": ("B", "alice"),
+            "first-b": ("B", "bob"),
+        }
+
+        def verify_ticket(seat, credential, ticket):
+            match = tickets.get(ticket)
+            if credential == f"valid-{seat.lower()}" and match is not None and match[0] == seat:
+                del tickets[ticket]
+                return match[1]
+            return None
+
+        with ExitStack() as stack:
+            directory = stack.enter_context(TemporaryDirectory(prefix="rover-delivery-account-"))
+            certs = ensure_vehicle_certificate(Path(directory), host)
+            endpoints = stack.enter_context(mountain_remote_server(
+                certs, {"A": {"A": b"valid-a"}, "B": {"B": b"valid-b"}},
+                simulation=simulation, verify_account_ticket=verify_ticket,
+            ))
+
+            def connect(seat, ticket=None, credential=None):
+                return connect_expert_management(
+                    endpoints[seat].management_address, ca_file=certs / "ca.pem", server_hostname=host,
+                    client_id=seat, credential=credential or f"valid-{seat.lower()}", account_ticket=ticket,
+                )
+
+            for options in (("A",), ("A", "first-a", "wrong-seat-credential"), ("B", "first-a")):
+                with self.assertRaises(AuthenticationRejected), connect(*options):
+                    self.fail("an invalid account admission was accepted")
+
+            with connect("A", "abandon-a"):
+                pass  # Login succeeded but this client disconnected before opening a driving session.
+
+            with connect("A", "race-a") as competing, connect("A", "first-a") as client:
+                session = client.open_session()
+                with self.assertRaisesRegex(ValueError, "^account_seat_claimed$"):
+                    competing.open_session()
+                controls = client.request_delivery_snapshot(session)["controls"]
+                self.assertEqual(controls["A"]["driver_name"], "alice")
+                self.assertIsNone(controls["B"]["driver_name"])
+
+            for options in (("A", "first-a"), ("A", "replace-a"), ("B", "other-seat")):
+                with self.assertRaises(AuthenticationRejected), connect(*options):
+                    self.fail("a replay or a different account was admitted")
+
+            with connect("A", "return-a") as first, connect("B", "first-b") as second:
+                sessions = [(client, client.open_session()) for client in (first, second)]
+                for client, session in sessions:
+                    controls = client.request_delivery_snapshot(session)["controls"]
+                    self.assertEqual(controls["A"]["driver_name"], "alice")
+                    self.assertEqual(controls["B"]["driver_name"], "bob")
+
     def test_two_tls_udp_clients_can_drive_and_stop_independently(self):
         output = io.StringIO()
         errors = io.StringIO()

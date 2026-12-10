@@ -12,7 +12,6 @@ from time import monotonic
 from typing import cast
 
 from PySide6.QtCore import QSignalBlocker, QStandardPaths, Qt, QTimer
-from PySide6.QtNetwork import QAbstractSocket, QNetworkInterface
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -35,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from rover.desktop.appearance import CONSOLE_STYLE, PortSpinBox, desktop_font
+from rover.desktop.local_network import local_ipv4_addresses
 from rover.protocol.connection_bundle import ca_certificate_fingerprint, write_connection_bundle
 from rover.vehicle.accounts import AccountStore
 from rover.vehicle.app import main as vehicle_main
@@ -155,33 +155,6 @@ _COLUMNS = ("账号", "角色", "管理连接", "遥测接收端点", "控制权
 def _rover_vehicle_data_dir() -> Path:
     location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.GenericDataLocation)
     return Path(location) / "RoverVehicle"
-
-
-def _available_ipv4_addresses() -> list[tuple[str, str]]:
-    flags = QNetworkInterface.InterfaceFlag
-    types = QNetworkInterface.InterfaceType
-    active = flags.IsUp | flags.IsRunning
-    virtual_names = ("vmware", "virtualbox", "vbox", "vethernet", "vpn", "tailscale", "zerotier", "wireguard")
-    candidates = []
-    for interface in QNetworkInterface.allInterfaces():
-        state = interface.flags()
-        if state & active != active or state & flags.IsLoopBack:
-            continue
-        name = interface.humanReadableName()
-        normalized_name = name.casefold()
-        likely_physical = (
-            interface.type() in (types.Wifi, types.Ethernet)
-            and not any(marker in normalized_name for marker in virtual_names)
-        )
-        for entry in interface.addressEntries():
-            address = entry.ip()
-            if address.protocol() != QAbstractSocket.NetworkLayerProtocol.IPv4Protocol:
-                continue
-            ipv4 = IPv4Address(address.toString())
-            if ipv4.is_loopback or ipv4.is_unspecified or ipv4.is_multicast or ipv4.is_reserved:
-                continue
-            candidates.append((ipv4.is_link_local, not likely_physical, name, str(ipv4)))
-    return [(name, address) for _, _, name, address in sorted(candidates)]
 
 
 def _sign_vehicle_certificate(store_dir: Path, host: str, outcome: Future[Path]) -> None:
@@ -363,7 +336,7 @@ class VehicleAdminWindow(QWidget):
             self.account_db.setText(path)
 
     def _choose_local_ipv4(self) -> None:
-        candidates = _available_ipv4_addresses()
+        candidates = [(entry.name, str(entry.address)) for entry in local_ipv4_addresses()]
         if not candidates:
             self.provisioning_label.setText("未检测到在线网卡的 IPv4 地址。")
             return

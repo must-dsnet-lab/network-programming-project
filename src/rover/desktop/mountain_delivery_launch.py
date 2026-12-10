@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
@@ -81,6 +82,9 @@ class DeliveryLaunchDialog(QDialog):
             home_layout.addWidget(button)
             home_layout.addWidget(QLabel(description, objectName="modeDescription", wordWrap=True))
             home_layout.addSpacing(6)
+        self.history_button = QPushButton("本机记录")
+        self.history_button.setAutoDefault(False)
+        home_layout.addWidget(self.history_button, alignment=Qt.AlignmentFlag.AlignLeft)
         home_layout.addStretch(1)
         self._pages.addWidget(self._home)
 

@@ -138,7 +138,7 @@ def _vehicle(value: object, road_length_m: float) -> TrafficVehicle:
     )
 
 
-def _result(value: object, route_label: str) -> DeliveryResult | None:
+def decode_delivery_result(value: object, route_label: str) -> DeliveryResult | None:
     if value is None:
         return None
     fields = _object(value)
@@ -186,7 +186,7 @@ def apply_delivery_snapshot(sim: MountainTrafficSimulation, state: object) -> No
     for value in deformation_value:
         station, amount = _pair(value)
         deformations[_number(station, 0, sim.road.length_m + 1)] = _number(amount, 0, 0.68)
-    result = _result(fields.get("result"), route.label)
+    result = decode_delivery_result(fields.get("result"), route.label)
 
     sim._vehicles = updated
     sim.elapsed_s = elapsed

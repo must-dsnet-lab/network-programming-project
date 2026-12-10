@@ -21,6 +21,7 @@ def parallel_tls_server(
     *,
     max_connections: int = 2,
     io_timeout_s: float = 5.0,
+    tcp_nodelay: bool = False,
 ) -> Iterator[tuple[str, int]]:
     """Yield the bound address; reject additional connections when all slots are busy.
 
@@ -49,6 +50,8 @@ def parallel_tls_server(
                 if stopping.is_set():
                     return
                 raw.settimeout(io_timeout_s)
+                if tcp_nodelay:
+                    raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 # Wrapping transfers descriptor ownership. Track the TLS socket before
                 # the potentially blocking handshake so shutdown can interrupt it.
                 tls = context.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)

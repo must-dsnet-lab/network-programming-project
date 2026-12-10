@@ -36,6 +36,7 @@ def _verified_tls_socket(
     timeout_s: float,
     *,
     ca_pem: str | None = None,
+    tcp_nodelay: bool = False,
 ) -> Iterator[ssl.SSLSocket]:
     if (ca_file is None) == (ca_pem is None):
         raise ValueError("supply exactly one trusted CA source")
@@ -49,6 +50,8 @@ def _verified_tls_socket(
     except ssl.SSLError as error:
         raise _CertificateLoadError(*error.args) from error
     with socket.create_connection(address, timeout=timeout_s) as raw:
+        if tcp_nodelay:
+            raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with context.wrap_socket(raw, server_hostname=server_hostname) as tls:
             yield tls
 
@@ -81,11 +84,19 @@ def connect_expert_management(
     credential: str,
     timeout_s: float = 3.0,
     ca_pem: str | None = None,
+    account_ticket: str | None = None,
+    authentication_timeout_s: float | None = None,
 ) -> Iterator[ExpertManagementClient]:
-    with _verified_tls_socket(address, ca_file, server_hostname, timeout_s, ca_pem=ca_pem) as tls:
+    # Driving window requests and replies share the live TLS management connection.
+    with _verified_tls_socket(address, ca_file, server_hostname, timeout_s,
+                              ca_pem=ca_pem, tcp_nodelay=True) as tls:
         client = ExpertManagementClient(tls)
-        if not client.authenticate(client_id, credential):
+        if authentication_timeout_s is not None:
+            tls.settimeout(authentication_timeout_s)
+        if not client.authenticate(client_id, credential, account_ticket=account_ticket):
             raise AuthenticationRejected("client authentication rejected")
+        if authentication_timeout_s is not None:
+            tls.settimeout(timeout_s)
         yield client
 
 

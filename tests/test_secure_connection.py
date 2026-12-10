@@ -1,4 +1,5 @@
 import json
+import socket
 import ssl
 import unittest
 from pathlib import Path
@@ -32,6 +33,7 @@ class MemorySocket:
         self.sent = []
         self.closed = False
         self.timeout_s = 3.0
+        self.socket_options = []
 
     def recv(self, size):
         chunk = bytes(self.incoming[:size])
@@ -43,6 +45,9 @@ class MemorySocket:
 
     def settimeout(self, timeout_s):
         self.timeout_s = timeout_s
+
+    def setsockopt(self, level, name, value):
+        self.socket_options.append((level, name, value))
 
     def sendall(self, packet):
         self.sent.append(packet)
@@ -122,6 +127,7 @@ class TestSecureConnection(unittest.TestCase):
         )
         self.assertEqual(self.messages()[0]["client_id"], "desktop-a")
         self.assertEqual(self.messages()[0]["credential"], "test-secret-a")
+        self.assertEqual(self.raw.socket_options, [])
         self.assertTrue(self.tls.closed)
         self.assertTrue(self.raw.closed)
 
@@ -144,6 +150,7 @@ class TestSecureConnection(unittest.TestCase):
         self.context_factory.assert_called_once_with(cafile="public-ca.pem")
         self.context.wrap_socket.assert_called_once_with(self.raw, server_hostname="localhost")
         self.assertEqual([message["version"] for message in self.messages()], [2, 2])
+        self.assertEqual(self.raw.socket_options, [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)])
         self.assertTrue(self.tls.closed)
         self.assertTrue(self.raw.closed)
 

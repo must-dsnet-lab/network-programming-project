@@ -12,8 +12,13 @@ from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, _Driver
 from rover.desktop.secure_connection import connect_expert_management
+from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
+from rover.desktop.tianmen_room_archive_client import list_player_matches
 from rover.protocol.control_codec import ControlCommand
+from rover.protocol.tianmen_accounts import TianmenAccountProfile
 from rover.transport.udp_transport import send_expert_control_command
+from rover.vehicle.managed_tls import ensure_vehicle_certificate
+from rover.vehicle.tianmen_accounts import tianmen_account_listener
 
 
 _HOST = "127.0.0.1"
@@ -46,6 +51,68 @@ class TestMountainLanRoom(unittest.TestCase):
                 self.fail(connection.error or "LAN connection closed")
             sleep(0.02)
         self.fail("timed out waiting for room state")
+
+    def test_central_accounts_join_named_seats_and_publish_the_result_for_both_players(self):
+        with TemporaryDirectory(prefix="rover-room-accounts-") as directory, ExitStack() as resources:
+            root = Path(directory)
+            certs = ensure_vehicle_certificate(root / "central-certificate", _HOST)
+            endpoint = resources.enter_context(tianmen_account_listener(
+                certs, (_HOST, 0), root / "accounts.sqlite3",
+            ))
+            profile = TianmenAccountProfile(*endpoint, (certs / "ca.pem").read_text(encoding="ascii"))
+            for username in ("alice", "bob", "outsider"):
+                register_tianmen_account(profile, username, f"{username}-test-password")
+            alice = login_tianmen_account(profile, "alice", "alice-test-password")
+            bob = login_tianmen_account(profile, "bob", "bob-test-password")
+            outsider = login_tianmen_account(profile, "outsider", "outsider-test-password")
+
+            port = _available_base_port()
+            host_config = DeliveryLanConfig(
+                _HOST, port, "A", None, "owner", accounts=profile, login=alice,
+            )
+            options = DeliveryLanHost("short", "normal", root / "room-certificate", "invite")
+            rejected = DeliveryLanConnection(
+                replace(host_config, login=None, username="alice", password="wrong-password"), options,
+            )
+            resources.callback(rejected.close, wait=True)
+            rejected.start()
+            self.assertTrue(rejected.done.wait(4.0))
+            self.assertIsNotNone(rejected.error)
+            self.assertTrue(rejected.room.done.wait(4.0))
+            self.assertNotIn("wrong-password", rejected.error)
+
+            host = DeliveryLanConnection(host_config, options)
+            resources.callback(host.close, wait=True)
+            host.start()
+            self._wait_for(host, lambda view: view["controls"]["A"]["driver_name"] == "alice")
+            self.assertIsNone(host.config.password)
+            guest = DeliveryLanConnection(DeliveryLanConfig(
+                _HOST, port, "B", host.ca_file, "invite", accounts=profile, login=bob,
+            ))
+            resources.callback(guest.close, wait=True)
+            guest.start()
+            host.activate_input()
+            guest.activate_input()
+            view = self._wait_for(guest, lambda snapshot: all(
+                value["receiving"] for value in snapshot["controls"].values()))
+            self.assertEqual(view["controls"]["A"]["driver_name"], "alice")
+            self.assertEqual(view["controls"]["B"]["driver_name"], "bob")
+            guest.leave()
+            self.assertTrue(guest.done.wait(2.0))
+            self._wait_for(host, lambda state: state["controls"]["B"]["ai"])
+            host.leave()
+            self.assertTrue(host.done.wait(2.0))
+            deadline = monotonic() + 4.0
+            while True:
+                matches = list_player_matches(profile, bob)
+                if matches and matches[0]["status"] == "finished" and matches[0]["closed_at"]:
+                    break
+                self.assertLess(monotonic(), deadline, host.room.archive_warning)
+                sleep(0.04)
+            self.assertEqual(matches, list_player_matches(profile, alice))
+            self.assertEqual(matches[0]["members"], {"A": "alice", "B": "bob"})
+            self.assertEqual(matches[0]["result"]["reason"], "both_left")
+            self.assertEqual(list_player_matches(profile, outsider), [])
 
     def test_leaving_an_already_stopped_local_driver_still_releases_the_host_seat(self):
         config = DeliveryLanConfig(_HOST, 19477, "A", None, "owner")

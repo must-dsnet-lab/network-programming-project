@@ -1,0 +1,1 @@
+layout.buildDirectory.set(file(providers.gradleProperty('roverRootBuildDir').get()))

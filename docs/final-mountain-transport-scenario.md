@@ -518,7 +518,7 @@ python -X utf8 -B -m examples.demo_mountain_remote --check
 
 **校园网互访。** 同校不同子网需要校园网提供路由，学校和房主的网络策略还需允许房间端口。接入同名 Wi-Fi 的客户端也可能被隔离。房主创建房间后，可在队友电脑用 `Test-NetConnection` 检查对应座位的管理 TCP。例如房主为 `192.168.1.20`，队友使用 B 座和默认端口时，运行 `Test-NetConnection 192.168.1.20 -Port 19478`。TCP 连通后，再通过实际加入、两座就绪和行驶检查 UDP。 [无线客户端隔离](https://documentation.meraki.com/Wireless/Operate_and_Maintain/How_Tos/Firewall_and_Traffic_Shaping/Wireless_Client_Isolation)
 
-**独立车端与房间数据。** `RoverVehicleAdmin.exe` 对应二维用户版，可以管理账号角色、查看在线会话、控制归属、遥测状态和近期事件。源码入口为 `python -m rover.vehicle.admin_app`，默认 SQLite 账号库为 `%LOCALAPPDATA%/RoverVehicle/accounts.sqlite3`。天门山房主用同一个 EXE 运行三维房间服务，A/B 的凭据随房间签发，驾驶状态和结算保存在房主进程内存中。房间与旧账号库目前各自运行。期末报告如需统计多轮运输，可由房间服务按局保存路线、难度、参与座位、是否 AI 接手、耗时、碰撞、耐久、装卸和结束原因，再导出 CSV。长期账号和角色可继续使用 SQLite。 [二维用户版流程](../README.md#two-dimensional-user-edition)
+**独立车端与房间数据。** `RoverVehicleAdmin.exe` 对应二维用户版，可以管理账号角色、查看在线会话、控制归属、遥测状态和近期事件。源码入口为 `python -m rover.vehicle.admin_app`，默认 SQLite 账号库为 `%LOCALAPPDATA%/RoverVehicle/accounts.sqlite3`。天门山房主运行三维房间服务，A/B 的凭据随房间签发。实时车辆状态由房主裁决，联机房间、席位事件与结算上报至下方的中央 SQLite。二维服务使用自己的账号配置。 [二维用户版流程](../README.md#two-dimensional-user-edition)
 
 房主证书默认保存在 Windows 的 `%LOCALAPPDATA%/Rover/Tianmen/certificates`，可用环境变量 `ROVER_TIANMEN_CERTIFICATE_STORE` 指定绝对目录。房主 IP 更换时同一个证书存储可以沿用原有 CA，为新地址签发服务器证书。
 
@@ -536,3 +536,68 @@ Windows 源码版的局域网专项使用真实 TLS 和签名 UDP，以两个会
 
 本机主动退出与重返回归使用真实 TLS 和签名 UDP。两席轮流退出后，另一端看到 AI 接手并能继续操作。客机用原邀请、房主从房间页重返时，均验证了同车归零驻车和 `P` 解除驻车。另核对旧控制报文未恢复控制、已锁存座位需显式复位、AI 可在站点执行装卸，以及两席随后均主动退出时权威房间判负。
 本轮 Windows、Python 3.12、Qt 离屏全量回归运行 938 项，结果 OK，原生 OpenGL 测试类按离屏环境跳过。
+
+<a id="tianmen-central-accounts"></a>
+
+#### 三维统一账号部署与验收
+
+用一台管理电脑运行账号服务。以下为同机验证命令，在配好 Python 3.12 和项目环境的仓库根目录运行。账号数据库和签发证书存放在 `--data-dir` 指定的目录。后续启动沿用同一目录，原有账号可以继续登录。
+
+在资源管理器双击 `scripts/start_tianmen_accounts.cmd` 启动服务，双击 `scripts/open_tianmen_accounts_db.cmd` 可只读打开中央 SQLite。两个入口默认使用仓库内的 `local/tianmen-accounts`。也可在 PowerShell 运行原脚本。
+
+```powershell
+.\scripts\start_tianmen_accounts.ps1
+```
+
+脚本默认监听 `127.0.0.1:19476`，使用这份源码下的 `local/tianmen-accounts`，在当前终端前台运行。可传 `-BindAddress`、`-Port`、`-DataDir` 和 `-PythonExe` 指定局域网地址、数据目录或 Python。以下为等效的源码命令。
+
+```powershell
+$env:PYTHONPATH = Join-Path (Get-Location) 'src'
+python -m rover.vehicle.tianmen_accounts --bind 127.0.0.1 --port 19476 --data-dir local/tianmen-accounts
+```
+
+保持账号服务窗口运行。玩家解压 Windows 独立包后双击 `RoverMountainDelivery.exe`，选择「局域网联机」。首次选择开发端生成的 `tianmen-accounts.json` 后会进入登录页，随后可以复用该配置。也可以把这份公开配置放到 EXE 同目录，双击包内的 `start_tianmen_player.cmd` 直接打开玩家端。源码验证可在仓库根目录运行下方命令。重复启动三维程序时分别使用不同账号。
+
+```powershell
+$env:PYTHONPATH = Join-Path (Get-Location) 'src'
+$env:ROVER_TIANMEN_ACCOUNTS = (Resolve-Path -LiteralPath 'local/tianmen-accounts/tianmen-accounts.json' -ErrorAction Stop).Path
+python -m examples.demo_mountain_prototype --delivery
+```
+
+1. **注册与驾驶。** 从大厅选择「局域网联机」，在独立的登录界面注册或登录。用户名以英文字母或数字开头，最多 64 个字符，可用点、横线和下划线。密码至少 12 个字符。注册后登录，才进入建房或加入页面。账号配置把两个玩家连到开发端的 TLS 服务。房主随后创建运输房间并导出 `.rover-room`，队友用邀请中的房主地址、端口和座位连到房间。房间 ID 用于开发端归档，玩家用邀请文件定位房间。房主运行两辆车的仿真并向开发端上报记录。两个驾驶窗标题显示 A/B 的用户名。
+2. **鉴权与返场。** 客户端通过配置里的公开 CA 验证账号服务，密码经 TLS 交给账号服务。登录状态保存在内存。建房、加入和返场使用本次登录申请有效期 30 秒的一次性座位票据，房主同时验证座位凭据。两名用户不能占用同一座位，同一账号在同一房间只绑定一个座位。登录过期或服务重启时，回到登录界面。
+3. **切换到双机。** 管理电脑使用实际 WLAN IPv4 启动账号服务，向两台三维客户端分发该次生成的 `tianmen-accounts.json`。玩家在联机入口选择这份配置。房主另行导出当前房间的邀请。管理电脑需要允许选定的账号服务 TCP 端口入站，三维房主按房间端口办理入站。数据库和签发私钥保留在管理电脑。
+4. **玩家查自己的记录。** 登录后的房间页面选择「我的联机记录」。客户端向开发端查询，开发端根据登录身份返回本人参与的房间和结算。用两个参赛账号和一个未参赛账号分别查看。关闭账号服务再启动后，原账号重新登录仍可查看已有记录。
+5. **开发端检查记录。** 在部署账号服务的电脑上，用 DB Browser 打开 `--data-dir` 内的 `accounts.sqlite3`。在「浏览数据」选 `accounts` 查账号，选 `tianmen_rooms` 查房间配置、状态和结算，选 `tianmen_room_members` 查参与者，选 `tianmen_room_events` 查开局、退席、AI 接管、断线恢复和结束事件。也可运行下方只读命令查看最近的房间记录。先结束旧版账号服务，再以原目录启动新版服务，新跑的联机局才有房间和结算记录。
+
+```powershell
+.\scripts\open_tianmen_accounts_db.ps1
+```
+
+数据库脚本以只读模式调用 DB Browser for SQLite。服务若指定了数据目录，查看脚本也传入相同的 `-DataDir`。DB Browser 装在自定义位置时可传入 `-DbBrowserPath`。终端也可直接查看最近的房间。
+
+```powershell
+python -X utf8 -m rover.vehicle.tianmen_room_archive --db local/tianmen-accounts/accounts.sqlite3
+```
+
+Windows PowerShell 5.1 若限制了当前的脚本执行，请在各自的终端使用以下命令。也可把 `-File` 后的脚本路径换为绝对路径，从任意目录启动。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\start_tianmen_accounts.ps1
+# 在另一个终端执行
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\open_tianmen_accounts_db.ps1
+```
+
+**本机驾驶历史。** 大厅选择「本机记录」可查看该电脑的单人和同机双窗结算。Windows 的数据库为 `%LOCALAPPDATA%/Rover/Tianmen/local-history.sqlite3`，一轮双窗共用一条记录。每局结算后会自动更新同目录下的 `local-history.csv`，每局一行，A/B 两车的装卸、碰撞和耐久各占独立列。在记录页点「打开 CSV」，也可以从资源管理器直接打开同一个文件。遇到 CSV 被占用时，SQLite 先保存结算，关闭查看程序后可重新打开历史补更新。中途关闭未结算的驾驶窗不会新增记录。
+
+**联机同步。** 房主按事件序号向开发端提交记录，已有事件的重传复用原序号。驾驶窗口提示「联机记录待同步」时，房主进程会继续重试。进程关闭前仍未获开发端确认的事件可能缺失，按开发端数据库中的实际状态验收。
+
+管理员可在已配置项目环境中运行 `python -X utf8 -B -m unittest tests.test_tianmen_accounts tests.test_tianmen_account_ui tests.test_mountain_remote tests.test_mountain_lan_room -v` 复跑账号及房间专项。安卓探针使用原邀请模式验证校园网连接。统一账号则使用设置了 `ROVER_TIANMEN_ACCOUNTS` 的三维客户端验收。
+
+2026-12-10 在 Windows、Python 3.12 和 Qt 离屏环境运行 `python -X utf8 -B -m unittest discover -s tests -t . -q`。共运行 948 项，947 项通过，1 项跳过。真实 TLS 回环验证两名用户注册、分别绑定 A/B 座位，两座均收到签名 UDP。专项覆盖错误密码、错误 CA、同一票据重放、同时争用同一座位，以及账号库重启后继续登录。账号服务命令行另行验证了生成数据库和公开配置、处理退出信号并释放监听端口。统一账号的跨设备手测待现场验收。
+
+登录入口与记录分流更新后，沿用同一 Windows、Python 3.12 和 Qt 离屏全量命令，共运行 960 项，959 项通过，1 项跳过。实际 TLS 回环验证两个参赛账号读取同一局、未参赛账号查不到该局、历史跨页仍可读取，以及开发端重启后能查询已存记录。真实 SQLite 写锁复测覆盖了本机结算短暂锁定后的后台重试。跨设备驾驶仍按现场计划验收。
+
+补齐开发端脚本与自动更新 CSV 后，Windows 离屏全量回归运行 963 项，962 项通过，1 项跳过。同机验证 PowerShell 5.1 在其他目录启动实际 TLS 服务，并用 DB Browser 3.13.1 只读打开包含空格和中文的隔离数据库。新 Windows x64 包通过 ZIP 完整性校验，核对了包内 CSV 源码与当前实现一致，并从解压目录通过独立进程启动检查。
+
+加入玩家端账号配置导入和三个双击入口后，Windows 上账号、房间及本机记录专项通过 53 项。在未设置账号配置环境变量的离屏 Qt 验证中，从联机入口选择临时开发端配置后，通过真实 TLS 注册登录，重新启动后能复用配置。开发端双击入口通过跨工作目录和中文空格路径测试。新版 Windows x64 包通过 ZIP 完整性、内置源码核对和解包后独立启动检查。
