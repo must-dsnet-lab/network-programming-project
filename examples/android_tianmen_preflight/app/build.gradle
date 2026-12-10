@@ -18,8 +18,8 @@ android {
         applicationId = guestBuild ? 'org.rover.tianmen.delivery' : 'org.rover.tianmen.preflight'
         minSdk = 24
         targetSdk = 36
-        versionCode = guestBuild ? 2 : 1
-        versionName = guestBuild ? '0.2.0' : '0.1.0'
+        versionCode = guestBuild ? 3 : 1
+        versionName = guestBuild ? '0.3.0' : '0.1.0'
         manifestPlaceholders = [
             roverTitle: guestBuild ? '天门山运输' : '天门山安卓预检',
             roverLauncher: guestBuild ? 'org.rover.tianmen.preflight.GuestActivity' : 'org.rover.tianmen.preflight.MainActivity',
@@ -52,6 +52,11 @@ chaquopy {
     defaultConfig {
         version = '3.12'
         buildPython(providers.gradleProperty('roverPython').get())
+        if (guestBuild) {
+            pip {
+                install 'cryptography==42.0.8'
+            }
+        }
     }
     sourceSets {
         main {

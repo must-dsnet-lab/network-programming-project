@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
-from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, _Driver
+from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, DeliveryLanRoom, _Driver
 from rover.desktop.secure_connection import connect_expert_management
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
@@ -51,6 +51,37 @@ class TestMountainLanRoom(unittest.TestCase):
                 self.fail(connection.error or "LAN connection closed")
             sleep(0.02)
         self.fail("timed out waiting for room state")
+
+    def test_host_accepts_tls_connections_with_platform_provisioned_certificates(self):
+        with TemporaryDirectory(prefix="rover-room-certificate-") as directory, ExitStack() as resources:
+            root = Path(directory)
+            provision = Mock(side_effect=ensure_vehicle_certificate)
+            config = DeliveryLanConfig(_HOST, _available_base_port(), "B", None, "owner")
+            options = DeliveryLanHost("short", "normal", root, "guest", certificate_provider=provision)
+            host = DeliveryLanConnection(config, options)
+            resources.callback(host.close, wait=True)
+            host.start()
+            self._wait_for(host, lambda view: view["seat"] == "B")
+
+            guest = DeliveryLanConnection(DeliveryLanConfig(_HOST, config.base_port, "A", host.ca_file, "guest"))
+            resources.callback(guest.close, wait=True)
+            guest.start()
+            self._wait_for(guest, lambda view: view["seat"] == "A")
+            self.assertEqual(provision.call_args.args, (root, _HOST))
+
+    def test_cancelled_room_finishes_even_before_its_listener_starts(self):
+        provision = Mock(side_effect=AssertionError("cancelled room must not load certificates"))
+        config = DeliveryLanConfig(_HOST, 19477, "A", None, "owner")
+        options = DeliveryLanHost("short", "normal", Path("."), "guest", certificate_provider=provision)
+        room = DeliveryLanRoom(config, options)
+
+        room.close(wait=True)
+        self.assertTrue(room.done.is_set())
+        self.assertTrue(room.ready.is_set())
+        room.start()
+        room.close(wait=True)
+        self.assertFalse(room.can_resume)
+        provision.assert_not_called()
 
     def test_central_accounts_join_named_seats_and_publish_the_result_for_both_players(self):
         with TemporaryDirectory(prefix="rover-room-accounts-") as directory, ExitStack() as resources:

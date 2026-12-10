@@ -119,7 +119,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 - [ ] **第 2 轮补充 · 道路与站点几何。** 修整站坪与行车带的边界，核对无护栏段的可见地形和路侧碰撞边界。入湾标线限定在加宽区内。装卸区横线直接划分铺装，横线中心与装卸判定边界一致。 [位置与复测步骤](docs/development-roadmap.md#mountain-road-geometry-acceptance)
 - [ ] **第 3 轮 · 独立 Windows 三维包。** 提供双击启动的 Windows x64 独立包，包含 Qt、OpenGL 和房主签发证书需要的组件。 [独立包复现](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
 - [ ] **第 4 轮 · 物理双机局域网。** Android 与 Windows 在家庭 Wi-Fi 下已通过 TLS 和签名 UDP 连接测试。校园 Wi-Fi 联通、两台 Windows 完整运输、真实断网重连和 AI 交还车辆分别验收。 [网络验收和账号开发计划](docs/development-roadmap.md#tianmen-network-roadmap)
-- [ ] **Android 用户端。** USB 安装和真机仿真通过。手机热点下，安卓作为 B 车与 Windows A 车完成一轮短途运输，保护停车后的复位重连可用，中央测试库已保存结算。安卓建房待验收。校园 Wi-Fi 的互访单独跟进。 [安卓加入房间实测](docs/development-roadmap.md#android-tianmen-guest)
+- [ ] **Android 用户端。** 手机热点下，安卓作为 B 车与 Windows A 车完成一轮短途运输，保护停车后的复位重连可用，中央测试库已保存结算。0.3.0 增加安卓建房与邀请导出，待安卓当房主完成真机短途。 [安卓入房实测](docs/development-roadmap.md#android-tianmen-guest) · [安卓建房和现场复测](docs/development-roadmap.md#android-tianmen-host)
 - [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。
 - [ ] **第 6 轮 · 多会车湾。** 根据两车实际位置和行驶方向分配可达会车湾，保留谁先到湾口谁先进的规则。
 - [ ] **第 7 轮 · 观察席与受限接手。** 补齐观察入口、求助邀请和接手申请。车辆整车进会车湾、停稳并驻车后才允许交接。

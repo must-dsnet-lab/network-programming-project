@@ -1,15 +1,18 @@
-"""Bridge an Android guest UI to the desktop account and signed driving clients."""
+"""Bridge the Android UI to the shared account, room, and driving runtime."""
 
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from queue import Empty
+from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
 
+from rover.core.mountain_impacts import Difficulty
 from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.mountain_traffic import MountainTrafficSimulation
-from rover.core.tianmen_delivery import build_delivery
-from rover.desktop.mountain_lan_client import DeliveryLanConnection
+from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, DeliveryLanRoom
 from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot
@@ -69,20 +72,39 @@ def _route_map(sim: MountainTrafficSimulation) -> str:
     })
 
 
+def _android_certificate(store: Path, address: str) -> Path:
+    from android_room_tls import ensure_android_room_certificate
+
+    return ensure_android_room_certificate(store, address)
+
+
+@dataclass
+class _HostedRoom:
+    room: DeliveryLanRoom
+    config: DeliveryLanConfig
+    options: DeliveryLanHost
+    certificate_store: TemporaryDirectory
+    closing: bool = False
+
+
 class GuestSession:
     """Use on one UI worker. The shared connection owns sockets and control timing."""
 
-    def __init__(self, private_cache: str | None = None) -> None:
+    def __init__(self, private_cache: str | None = None, *,
+                 certificate_provider: Callable[[Path, str], Path] = _android_certificate) -> None:
         self._private_cache = Path(private_cache) if private_cache is not None else None
+        self._certificate_provider = certificate_provider
         self._profile = None
         self._login = None
         self._invite = None
         self._connection = None
+        self._hosted: _HostedRoom | None = None
         self._simulation = None
         self._map = "null"
         self._view = None
         self._status = "idle"
         self._message = None
+        self._archive_warning = None
         self._leaving = False
 
     def _load(self, text: str, loader):
@@ -146,9 +168,30 @@ class GuestSession:
     def _busy(self) -> bool:
         return self._connection is not None and not self._connection.done.is_set()
 
+    def _hosted_room(self) -> _HostedRoom | None:
+        hosted = self._hosted
+        if hosted is not None and hosted.room.done.is_set():
+            hosted.certificate_store.cleanup()
+            self._hosted = None
+            self._archive_warning = hosted.room.archive_warning
+            if hosted.closing and self._status == "closed":
+                self._message = self._archive_warning or "已关闭自建房间。"
+        return self._hosted
+
+    def _start(self, connection: DeliveryLanConnection, message: str) -> str:
+        self._connection = connection
+        self._status, self._message, self._leaving = "joining", message, False
+        self._archive_warning = None
+        self._view = self._simulation = None
+        self._map = "null"
+        connection.start()
+        return _ok()
+
     def join(self, reset_fault: bool = False) -> str:
         if self._busy():
             return _error("当前房间连接仍在运行或正在关闭。")
+        if self._hosted_room() is not None:
+            return _error("请先返回或关闭本机创建的房间。")
         if self._profile is None or self._login is None:
             return _error("请先登录 Windows 账号服务。")
         if self._invite is None:
@@ -156,12 +199,61 @@ class GuestSession:
         if type(reset_fault) is not bool:
             return _error("故障复位选项无效。")
         config = replace(self._invite.connection_config(reset_fault=reset_fault), accounts=self._profile, login=self._login)
-        self._connection = DeliveryLanConnection(config, periodic_udp=True)
-        self._status, self._message, self._leaving = "joining", "正在连接 Windows 房间。", False
-        self._view = self._simulation = None
-        self._map = "null"
-        self._connection.start()
-        return _ok()
+        return self._start(DeliveryLanConnection(config, periodic_udp=True), "正在连接房间。")
+
+    def host(self, address: str, base_port: int, seat: str, route: str, difficulty: str) -> str:
+        if self._busy() or self._hosted_room() is not None:
+            return _error("请先返回或关闭当前房间。")
+        if self._profile is None or self._login is None:
+            return _error("请先登录 Windows 账号服务。")
+        if type(base_port) is not int or seat not in ("A", "B"):
+            return _error("请核对驾驶座位和端口。")
+        if route not in tuple(option.key for option in DELIVERY_ROUTES) or difficulty not in tuple(Difficulty):
+            return _error("请选择有效的运输路线和难度。")
+        try:
+            config = DeliveryLanConfig(address, base_port, seat, None, token_urlsafe(18), accounts=self._profile,
+                                       username=self._login.username, login=self._login)
+        except ValueError as exc:
+            return _error(str(exc))
+        try:
+            store = TemporaryDirectory(prefix="tianmen-host-", dir=self._private_cache)
+        except OSError:
+            return _error("无法在应用内准备房间证书目录。")
+        options = DeliveryLanHost(route, difficulty, Path(store.name), token_urlsafe(18),
+                                  certificate_provider=self._certificate_provider)
+        connection = DeliveryLanConnection(config, options, periodic_udp=True)
+        assert connection.room is not None
+        self._hosted = _HostedRoom(connection.room, connection.config, options, store)
+        return self._start(connection, "正在创建房间并准备证书。")
+
+    def host_invite(self) -> str:
+        hosted = self._hosted_room()
+        if hosted is None or not hosted.room.can_resume or hosted.room.ca_file is None:
+            return _error("房间尚未就绪，暂不能导出邀请。")
+        config = hosted.config
+        guest_seat = "B" if config.seat == "A" else "A"
+        try:
+            invitation = DeliveryRoomInvite(config.host, config.base_port, guest_seat, hosted.options.guest_credential,
+                                            hosted.room.ca_file.read_text(encoding="ascii"))
+            with TemporaryDirectory(prefix="tianmen-export-", dir=self._private_cache) as directory:
+                path = Path(directory) / "guest.rover-room"
+                invitation.save(path)
+                return _ok(invitation=path.read_text(encoding="utf-8"), seat=guest_seat, host=config.host)
+        except (OSError, ValueError):
+            return _error("无法读取自建房间的邀请。请重新创建房间。")
+
+    def return_to_host(self, reset_fault: bool = False) -> str:
+        if self._busy():
+            return _error("当前房间连接仍在运行或正在关闭。")
+        hosted = self._hosted_room()
+        if hosted is None or not hosted.room.can_resume:
+            return _error("该房间的运输已结束或房间已关闭。")
+        if self._profile != hosted.config.accounts or self._login is None or self._login.username != hosted.config.username:
+            return _error("请用创建房间时的账号和账号配置返回房间。")
+        if type(reset_fault) is not bool:
+            return _error("故障复位选项无效。")
+        config = replace(hosted.config, ca_file=hosted.room.ca_file, reset_fault=reset_fault, login=self._login)
+        return self._start(DeliveryLanConnection(config, periodic_udp=True), "正在返回自建房间。")
 
     def _update_view(self, connection: DeliveryLanConnection, view: dict) -> None:
         state, controls = view["state"], view["controls"]
@@ -197,22 +289,38 @@ class GuestSession:
                     self._status, self._message = "failed", _UNREADABLE_STATE
             if connection.done.is_set():
                 self._connection = None
+                hosted = self._hosted
+                if hosted is not None:
+                    started = self._simulation is not None and self._simulation.elapsed_s > 0.0
+                    returning = connection.room is not hosted.room
+                    if returning or connection.left_voluntarily.is_set() or started:
+                        hosted.room.local_driver_left()
+                    else:
+                        hosted.room.close()
                 if connection.login_expired:
                     self._login = None
                 if connection.error is not None and self._status != "closed":
                     self._status, self._message = "failed", connection.error
-                elif self._status != "failed":
+                elif self._status not in ("failed", "closed"):
                     self._status = "closed"
                     self._message = "已退出房间。" if connection.left_voluntarily.is_set() else "已与房间断开。"
             try:
                 feedback = _FEEDBACK.get(connection.feedback.get_nowait(), "房间拒绝了这项操作。")
             except Empty:
                 pass
+        hosted = self._hosted_room()
+        host_ready = hosted is not None and hosted.room.can_resume
+        seat = hosted.config.seat if hosted is not None else self._invite.seat if self._invite is not None else None
         return _json({key: value for key, value in {
             "status": self._status, "message": self._message,
             "username": self._login.username if self._login is not None else None,
-            "seat": self._invite.seat if self._invite is not None else None,
+            "seat": seat,
             "view": self._view, "feedback": feedback,
+            "host_active": hosted is not None,
+            "host_closing": hosted is not None and hosted.closing,
+            "host_invite_ready": host_ready,
+            "host_returnable": host_ready and not self._busy(),
+            "archive_warning": hosted.room.archive_warning if hosted is not None else self._archive_warning,
         }.items() if value is not None})
 
     def map_data(self) -> str:
@@ -257,8 +365,13 @@ class GuestSession:
         return _ok()
 
     def close(self) -> str:
+        self._status, self._message, self._leaving = "closed", "已与房间断开。", False
         if self._busy():
             self._connection.submit_input(_BRAKE)
             self._connection.close()
-        self._status, self._message, self._leaving = "closed", "已与房间断开。", False
+        if self._hosted is not None:
+            self._hosted.closing = True
+            self._message = "正在关闭自建房间并同步联机记录。"
+            self._hosted.room.close(wait=True)
+            self._hosted_room()
         return _ok()

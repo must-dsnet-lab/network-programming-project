@@ -1,5 +1,6 @@
 """Drive one authenticated seat against the authoritative Tianmen LAN host."""
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import errno
@@ -85,6 +86,7 @@ class DeliveryLanHost:
     difficulty: str
     certificate_store: Path
     guest_credential: str = field(repr=False)
+    certificate_provider: Callable[[Path, str], Path] | None = field(default=None, repr=False, compare=False)
 
 
 class _LanError(ConnectionError):
@@ -210,14 +212,23 @@ class DeliveryLanRoom:
         self._stop = Event()
         self._terminal = Event()
         self._detached = Event()
+        self._lifecycle_lock = Lock()
         self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
 
     def start(self) -> None:
-        self._thread.start()
+        with self._lifecycle_lock:
+            if not self._stop.is_set():
+                self._thread.start()
 
     def close(self, *, wait: bool = False) -> None:
-        self._stop.set()
-        if wait and self._thread.ident is not None:
+        with self._lifecycle_lock:
+            self._stop.set()
+            started = self._thread.ident is not None
+            if not started:
+                self._login = None
+                self.ready.set()
+                self.done.set()
+        if wait and started:
             self._thread.join(timeout=3.0)
 
     def local_driver_left(self) -> None:
@@ -242,7 +253,8 @@ class DeliveryLanRoom:
             if self._stop.is_set():
                 return
             config, host = self._config, self._host
-            directory = ensure_vehicle_certificate(host.certificate_store, config.host)
+            provision_certificate = host.certificate_provider or ensure_vehicle_certificate
+            directory = provision_certificate(host.certificate_store, config.host)
             if self._stop.is_set():
                 return
             _, simulation = build_delivery(host.route, host.difficulty, ai_truck=None)
