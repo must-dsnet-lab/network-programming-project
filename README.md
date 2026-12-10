@@ -1,12 +1,29 @@
 # network-programming-project
 
-虚拟小车网络遥控 · 网络编程小组项目（MUST）。
+Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Windows 与 Android 双车运输。玩家可以在一台 Windows 电脑上与 AI 驾驶，或在可互访的局域网里分别驾驶 A、B 两车。
 
-[协议清单](#protocol-checklist) · [体验清单](#experience-checklist) · [期末三维运输](#mountain-transport) · [团队开发规范](docs/development-standards.md)
+[当前三维版](#tianmen-preview) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
+
+<a id="tianmen-preview"></a>
+
+## 当前三维版 · 天门山双车运输
+
+美化前基线使用 Windows x64 独立包和 Android ARM64 0.3.3。短途从补给站到山顶工点，两车会车后分别完成装卸。Windows 提供本机驾驶和联机，安卓提供触屏驾驶、建房与进房。 [三维操作手册](docs/final-mountain-transport-scenario.md#tianmen-windows-lan) · [构建与发布步骤](docs/final-mountain-transport-scenario.md#tianmen-preview-release) · [GitHub Releases](https://github.com/must-dsnet-lab/network-programming-project/releases)
+
+| 环境 | 启动方法 |
+| --- | --- |
+| Windows x64 | 完整解压 `RoverMountainDelivery-Windows-x64.zip`，运行 `RoverMountainDelivery.exe`。本机驾驶可选单人 A、单人 B 或同机双窗。局域网联机从大厅进入。 |
+| Android ARM64 | 安装 `RoverTianmenDelivery-Android-ARM64-0.3.3.apk`。导入账号服务配置、登录，随后创建房间或导入队友的邀请。 |
+| Windows 开发端 | 启动统一账号服务并把它生成的 `tianmen-accounts.json` 交给玩家。结算由房主上报至中央 SQLite，玩家可在 Windows 的「我的联机记录」查询本人参与的房间。 [部署及查询](docs/final-mountain-transport-scenario.md#tianmen-central-accounts) |
+
+联机流程是 **连接同一个账号服务 → 两人用各自账号登录 → 房主创建房间 → 队友导入 `.rover-room` → 开车会车、分别装卸 → 两端结算**。两台设备需要能访问账号服务，也需要能与房主交换房间 TCP 和 UDP。Windows 和安卓均可担任房主。断网恢复使用「重连本局」，取得控制权后再手动解除驻车。 [房间与重连规则](docs/development-roadmap.md#mountain-lan-reconnect)
+
+已完成 Windows 与 Android 两个房主方向的短途联机，中央库中有两车完成装卸的结算。项目负责人已实测三种本地断网场景。当前代码基线全量回归 996 项通过，1 项桌面 OpenGL 用例在离屏环境跳过。两台 Windows 的完整运输、校园网、受控跨网段与安卓完整应用的同端口重建分别验收。 [分版本证据](docs/verification.md#tianmen-previsual-verification)
 
 <a id="final-release"></a>
+<a id="最终交付版-v010"></a>
 
-## 最终交付版 v0.1.0
+## 历史二维发布 v0.1.0
 
 [下载 v0.1.0](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.1.0) · [桌面端和车端用户手册](docs/user-manual.md) · [跨平台源码复现](docs/cross-platform-reproduction.md)
 
@@ -23,17 +40,35 @@
 2. **分发连接包**。在车端点「导出连接包」，把 `.rover-connection.json` 交给桌面用户。首次导入时核对车端界面显示的公开 CA 指纹。换局域网地址后，用同一部署 CA 更新服务器证书并重新导出连接包。
 3. **桌面登录**。点「连接车端」，再点「导入连接包…」。首次注册后重新输入凭据并连接。新账号默认为观察员。要驾驶，由部署人员在车端更新为操作者，桌面重新登录后申请控制权。
 
-交付范围为能互访的局域网和二维驾驶，支持独占控制权与零速交接。交付后只处理确认的缺陷。Windows 本机全量回归 639 项通过，两种 Windows x64 包均在项目目录外解压并完成启动检查。 [二维用户版](#two-dimensional-user-edition) · [局域网部署](#lan-connection-provisioning)
+该版交付范围为能互访的局域网和二维驾驶，支持独占控制权与零速交接。当时 Windows 本机全量回归 639 项通过，两种 Windows x64 包均在项目目录外解压并完成启动检查。 [二维用户版](#two-dimensional-user-edition) · [局域网部署](#lan-connection-provisioning) · [后续三维交付](#tianmen-preview)
 
 ## 项目总览
 
 ### 功能与交付
 
-- **运动模型**：二维数值控制和驾驶输入，车端按固定步长计算加速、滑行、制动与转向。
-- **网络与保护**：TLS 管理、UDP 控制与遥测、HMAC 与有效窗口、独占控制权与零速交接、租约与看门狗、急停和显式复位。
-- **桌面与部署**：本地模拟、图形化登录、观察员与操作者、自动遥测登记、车端会话管理，以及地图、轨迹和操纵控件。
+- **运动与场景。** 二维模型支持数值控制和驾驶输入。三维场景使用天门山道路、坡度、站点和会车湾，房主按固定步长推进两车的运动、碰撞和任务状态。
+- **网络与保护。** TLS 管理连接处理身份和控制权。签名 UDP 承载驾驶输入。会话归属、授权代次、租约、有效窗口、序号和看门狗共同决定输入能否生效。
+- **显示与存储。** 二维桌面接收车端遥测，三维玩家端使用房间快照绘制驾驶和任务状态。离线记录保存在 Windows 本机，联机房间及结算由中央账号服务归档。
 
 二维版可从源码运行，也已构建 Windows x64 桌面端和车端管理包，并完成本机验证。体验本地模拟只要桌面端。测试多人操作时使用两端配套版本。[本地模拟与打包](#desktop-windows-starter) · [用户版部署与登录](#two-dimensional-user-edition) · [二维驾驶](#desktop-2d-driving)
+
+<a id="protocol-overview"></a>
+
+### 当前协议与运行架构
+
+二维实验使用独立车端并提供 UDP 遥测及只读观察。三维联机把车端职责放在房主进程里，账号服务仍可独立运行。房主自己的驾驶连接也走房间授权。 [三维协议、消息和调用顺序](docs/runtime-reference.md#tianmen-lan-protocol)
+
+| 通道 | 当前用途 | 实现与细节 |
+| --- | --- | --- |
+| 应用记录与 TLS | TCP 连接使用 4 字节无符号大端正文长度加 UTF-8 JSON。TLS 负责链路保密和服务端证书校验。应用消息处理登录身份、会话和权限。 | [分帧、截断与超时](#encapsulation-and-framing) · [认证与会话](#tls-certificates) |
+| 三维账号 TLS，默认 `19476` | 注册、登录、签发一次性座位票据、房间与结算上报、查询当前登录账号的历史。 | [账号协议](src/rover/protocol/tianmen_accounts.py) · [中央归档](src/rover/vehicle/tianmen_room_archive.py) |
+| 三维房间 TLS，默认 `19477`、`19478` | A、B 各一条管理通道。房主验证邀请凭据与座位票据，处理控制权、续租、窗口、驻车、装卸、退席与返场，并返回车辆和任务快照。 | [房间服务](src/rover/vehicle/mountain_remote.py) · [快照编解码](src/rover/protocol/mountain_delivery_codec.py) |
+| 三维驾驶 UDP，默认 `19479`、`19480` | A、B 各用一个 UDP 端口发送驾驶输入。房主对策略允许的会话按有效窗口、授权代次和序号核对 HMAC 签名，再向仿真提交合法输入。选择其他基准端口时，四个端口依次顺延。 | [控制报文格式](src/rover/protocol/control_codec.py) · [控制准入](src/rover/vehicle/control_guard.py) |
+| 二维 UDP 遥测 | 车端把实际车速、位置和保护状态发给桌面及只读观察端。三维运输的玩家状态更新由房间 TLS 快照承载。 | [遥测示例](#telemetry) · [独立观察端实测](#telemetry-observer-acceptance) |
+
+三维房主使用自己的单调时钟判断控制窗口和看门狗期限。只有有效控制报文会刷新看门狗。UDP HMAC 校验来源和完整性，TLS 管理链路保护其传输的凭据与共享控制密钥。 [安全控制](#secure-control-evolution) · [专家授权设计](docs/expert-control-authority.md)
+
+跨 IPv4 网段使用相同的邀请和协议。账号服务、玩家与房主之间需要可达的网络路径和相应的防火墙放行。校园网与热点实测按各自网络记录。 [网络验收](docs/development-roadmap.md#tianmen-network-roadmap)
 
 ### 模块职责速查
 
@@ -45,10 +80,12 @@
 | 超时停车与故障锁存 | `AcceptedTarget`、`update_control_guard()`、`step_vehicle()`执行本地保护，不代表已完成认证会话。 |
 | 会话状态与管理接入 | 高级模式维护单控制会话，专家及用户版由 `ExpertManagementRuntime` 串行处理会话、独占授权、租约和交接。用户版额外管理账号角色与遥测登记。 |
 | 桌面显示与周期控制 | `start_control()`、`send_control()`、`poll_telemetry()`组合两条UDP方向；`world_to_screen()`是GUI坐标换算。 |
+| 三维房间与玩家端 | `mountain_remote_server()` 管理 A/B 通道和共同仿真。Windows 玩家端和安卓桥接复用 `DeliveryLanConnection`，从房间快照绘制本端画面。 |
+| 三维任务与记录 | `MountainTrafficSimulation` 执行会车、驻车、装卸和结算。房主通过中央账号服务保存席位事件与最终结果。 |
 
 ### 开发路线与验收范围
 
-高级版按 **会话与编号 → 内存串联 → TCP 分帧 → TLS 认证 → 安全 UDP 与保护恢复 → 桌面整合 → 网络故障与虚拟局域网验收** 推进。之后进入专家控制权、二维用户版和驾驶模型。
+项目从基础 UDP 与遥测开始，依次加入 **会话与编号 → TCP 分帧 → TLS 认证 → 安全 UDP 与保护恢复 → 专家控制权 → 二维产品化 → 三维双车与跨端联机**。各阶段的实现和验证按当时的源码与环境记录。
 
 | 阶段 | 已验证的工作 | 去哪里复现 |
 | --- | --- | --- |
@@ -57,6 +94,8 @@
 | 二维用户版 | Windows 本机验证注册、角色、自动遥测、多候选交接和车端管理。Windows 与 macOS 在同一手机热点完成双机交接初测 | [部署与登录](#two-dimensional-user-edition) · [热点实测与排查](docs/team-acceptance.md#physical-user-edition-lan-20261123) |
 | U4–U5 二维驾驶 | Windows 本机验证输入、车辆动力、保护及重连，提供固定输入与曲线复现 | [驾驶与测量](#desktop-2d-driving) |
 | 局域网部署 | Windows 本机验证图形签发和连接包往返，核对系统网络与规则状态，自动化验证规则添加、复用与回滚 | [证书与连接包](#lan-connection-provisioning) · [局域网应用规则](#lan-firewall-setup) |
+| 三维驾驶与运行 | 天门山路段、三种路线、A/B 装卸运输、站点、耐久、护栏与坠落、GPU 遮挡及单窗与双窗的帧时间对照 | [三维开发历程](#mountain-transport-history) · [GPU 复测](docs/development-roadmap.md#mountain-gpu-acceptance) |
+| 天门山跨端联机 | Windows 和 Android 可各自建房、邀请和驾驶。两种房主方向均有成功结算，断线、退席和复位有现场或事件记录 | [运行细节](docs/runtime-reference.md#tianmen-lan-protocol) · [分版本验收](docs/verification.md#tianmen-previsual-verification) |
 
 表中只列已有记录的结果。本机回环、虚拟局域网和物理设备互访分别注明环境。
 
@@ -86,8 +125,8 @@
 ```
 
 - **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」后指定起始窗口，即可直接打开 A、B 两个窗口。键盘操控当前聚焦窗口的车辆。返回大厅后可沿用或调整本机设置。 [运输模式与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
-- **Windows 独立包与局域网。** 两台电脑各自解压完整 ZIP 并打开 `RoverMountainDelivery.exe`。房主在同一程序中开车并运行房间。创建后私发 `.rover-room` 给队友，队友在「加入队友」页导入邀请文件，也可以手动输入连接信息并选择房主的公开 CA。房主收到两个座位的有效驾驶指令后开始计时。运输途中主动退出的一席交由 AI 接管。原驾驶员返回后，AI 停车并交还驻车中的车辆。两席都主动退出时判负。意外断线触发对应车辆的停车保护。 [打包、加入及验收](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
-- **房主选网卡。** 打开建房页和确认创建时会刷新 IPv4 列表。只有一个可用的 Wi-Fi 或有线地址时自动选中，有多个时按网卡名称选择。切换网络后用新地址创建房间，再导出邀请。邀请中的地址是该房间的实际监听地址。
+- **Windows 与 Android 联机。** 房主在同一个玩家程序中驾驶并运行房间。加入时使用私发的 `.rover-room`，Windows 也可以手动填地址、座位和凭据并选择房主的公开 CA。房主收到两个座位的有效驾驶输入后开始计时。主动退席的一席由 AI 代驾，返场后交还驻车中的车辆。两席均主动退席时判负。 [启动、加入和返回房间](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- **房主选网卡。** Windows 打开建房页和确认创建时刷新 IPv4。有一个可用的 Wi-Fi 或有线地址时自动选中，有多个时按网卡名称选择。安卓使用选定的实际局域网 IPv4 生成邀请，房主自己的驾驶连接走本机回环。换网后按当前地址发布账号配置和邀请。 [账号服务、房间端口与快照](docs/runtime-reference.md#tianmen-lan-protocol)
 - **三维统一账号与历史。** 在玩家端选择「局域网联机」，首次选择部署人员提供的账号配置，随即可以注册或登录。之后用邀请文件进房，两个驾驶窗显示房主验证的 A/B 驾驶员用户名。房主向中央 SQLite 上报房间、席位事件及结算，玩家在「我的联机记录」查看本人参与的房间。大厅「本机记录」可查看本机驾驶结算并打开自动更新的 CSV。 [双击启动、进房和查看记录](docs/final-mountain-transport-scenario.md#tianmen-central-accounts)
 - **切换局域网。** 账号服务重新启动时按实际监听地址更新原位置的 `tianmen-accounts.json`。服务所在电脑可从该位置读取新版配置，其他设备要重新导入。如果只有房间地址变化，重新导出邀请即可。数据库查看脚本与账号服务使用同一个 `-DataDir`。
 - **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
@@ -105,7 +144,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 ![天门山运输任务的全景，展示连续折返道路与峡谷](reference_image/mountain/tianmen-delivery-overview.png)
 
-项目负责人确认本机基本流程和驾驶体验。Windows 本机自动复跑覆盖短途单人 A、单人 B、AB，以及中途和长途 AB。另验证了 A、B 分别先到湾区时的避让，以及 B 先到站时独立装货。加入引擎迁移基线导出后，Python 3.12、Qt 离屏的全量回归共 856 项通过。 [复现与测量](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission) · [引擎迁移基线](docs/mountain-engine-migration.md)
+项目负责人确认本机基本流程和驾驶体验。引擎迁移基线版本已自动复跑短途单人 A、单人 B、AB，以及中途和长途 AB，并验证两车分别先到会车湾、B 先到站独立装货。当时 Python 3.12、Qt 离屏的全量回归共 856 项通过。此后 PySide6 继续开发正式运输、GPU 和跨端联机。 [引擎迁移基线](docs/mountain-engine-migration.md) · [联机阶段的新证据](docs/verification.md#tianmen-previsual-verification)
 
 <a id="mountain-pyside6-final"></a>
 
@@ -118,9 +157,10 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 - [ ] **第 2 轮补充 · GPU 遮挡与性能。** Windows 源码版已验证软硬件绘制对照、三种视角及四块镜面。负责人实玩确认闪烁和遮挡明显改善，后续按道路与场景几何验收。 [复测步骤与数据](docs/development-roadmap.md#mountain-gpu-acceptance)
 - [ ] **第 2 轮补充 · 道路与站点几何。** 修整站坪与行车带的边界，核对无护栏段的可见地形和路侧碰撞边界。入湾标线限定在加宽区内。装卸区横线直接划分铺装，横线中心与装卸判定边界一致。 [位置与复测步骤](docs/development-roadmap.md#mountain-road-geometry-acceptance)
 - [ ] **第 3 轮 · 独立 Windows 三维包。** 提供双击启动的 Windows x64 独立包，包含 Qt、OpenGL 和房主签发证书需要的组件。 [独立包复现](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
-- [ ] **第 4 轮 · 物理双机局域网。** Android 与 Windows 在家庭 Wi-Fi 下已通过 TLS 和签名 UDP 连接测试。校园 Wi-Fi 联通、两台 Windows 完整运输、真实断网重连和 AI 交还车辆分别验收。 [网络验收和账号开发计划](docs/development-roadmap.md#tianmen-network-roadmap)
-- [ ] **第 4 轮补充 · 跨端断线与重连。** 一车失联时停该车，队友可继续驾驶。房主的局域网断开或两席均失联时，两车驻车并暂停计时。网络恢复后用「重连本局」返回，确认安全后解除驻车。 [断线回归与真机步骤](docs/development-roadmap.md#mountain-lan-reconnect)
-- [ ] **Android 用户端。** 手机热点下，安卓作为 B 车与 Windows A 车完成一轮短途运输，保护停车后的复位重连可用，中央测试库已保存结算。0.3.0 增加安卓建房与邀请导出，待安卓当房主完成真机短途。 [安卓入房实测](docs/development-roadmap.md#android-tianmen-guest) · [安卓建房和现场复测](docs/development-roadmap.md#android-tianmen-host)
+- [ ] **第 4 轮 · Windows 物理双机。** 待用两台 Windows 的独立包完成短途与换房主。校园 Wi-Fi 与受控跨网段分别验证。 [联网验收矩阵](docs/development-roadmap.md#tianmen-network-roadmap)
+- [x] **第 4 轮补充 · Windows 与 Android 本地断网。** 负责人报告三种场景通过。客机失联时停该车，队友可继续驾驶。房主失联和两席失联时两车驻车、暂停计时。使用「重连本局」返回后手动解除驻车。 [证据范围](docs/verification.md#tianmen-previsual-verification)
+- [x] **Android 短途联机。** Windows 建房和安卓建房两个方向均完成短途，中央库保存装卸结算。 [安卓加入与建房证据](docs/verification.md#tianmen-previsual-verification)
+- [ ] **Android 0.3.3 同端口重新建房。** 真机套接字试验已验证端口复用。待用完整应用完成建房、加入、关闭后立即用同一基准端口再建。 [端口试验与复测](docs/development-roadmap.md#mountain-lan-reconnect)
 - [ ] **第 5 轮 · AI 小车与并回预警。** 增加轻量车流，在大车准备离开会车湾时显示同向后车距离和预计到达时间。
 - [ ] **第 6 轮 · 多会车湾。** 根据两车实际位置和行驶方向分配可达会车湾，保留谁先到湾口谁先进的规则。
 - [ ] **第 7 轮 · 观察席与受限接手。** 补齐观察入口、求助邀请和接手申请。车辆整车进会车湾、停稳并驻车后才允许交接。
@@ -130,7 +170,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 #### 三维开发历程与历史入口
 
-下表的启动参数接在 `python -m examples.demo_mountain_prototype` 后。早期小样和天门山试车保留独立入口，当前运输从 [`--delivery`](#mountain-transport-current) 进入。
+下表记录从早期道路原型到跨端联机的实现和验收。`--dual`、`--tianmen` 等参数接在 `python -m examples.demo_mountain_prototype` 后，当前运输用 [`--delivery`](#mountain-transport-current)。
 
 | 阶段 | 改动与验证 | 复跑入口与记录 |
 | --- | --- | --- |
@@ -142,10 +182,19 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 车速与真实用时 | 用单调时钟累计真实经过时间，按 16 ms 步长推进仿真。旧原型在 Windows 离屏水平直道对照中，单窗、双窗的 14 与 48 km/h 四组测量偏差均在 0.15% 以内。 | [测速方法与四组原始记录](docs/final-mountain-transport-scenario.md#现实时间速度验收) |
 | 天门山重建 | 用实景轨迹与高程重建约 4.46 km 的天门山上段，加入峡谷水系、三处道路跨沟和一处保留高差的立交。该货车试车入口保留原路难度，撞到岩壁或护栏后可倒车退出。 | `--tianmen` 试驾，加 `--check` 检查路长、净升、跨沟和起步。 [地形与完整截段](docs/final-mountain-transport-scenario.md#tianmen-reference-scene) |
 | 景区中巴与比例货车 | 中巴在约 6.0 m 宽的路面验证车路比例和渐变弯形，采用 `←/→` 直接转向。再按轴距比放大弯道与地形、按车宽比换算铺装，得到约 5.98 km 的货车场景。常规路宽 7.61 m，两处参考回头弯半径约 12.7 m。 | `--tianmen --coach` 开中巴。`--tianmen --scaled-truck` 驾驶比例场景中的货车。 [中巴复跑](docs/final-mountain-transport-scenario.md#tianmen-coach-mode) · [比例与急弯验证](docs/final-mountain-transport-scenario.md#tianmen-scaled-truck) |
+| 正式运输与引擎迁移基线 | 从早期首程和换班原型推进到短、中、长途。A 上山卸货，B 下山装货，共用一套会车与结算，入口可选单人或同机双窗。导出道路、站点和运输数据供后续引擎试验。 | `ffc5d45` · [三维运输规则](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission) · [导出与迁移](docs/mountain-engine-migration.md) |
+| 驾驶反馈、站场与道路 | 细化碰撞反弹、屏幕反馈和耐久，区分取货站与山顶工点。将对应物料放进敞篷货箱。修整护栏、临崖坠落、站坪几何和装卸区标线。 | `c92b5d1`、`bb72a70`、`1803633`、`7605372`、`01f5091` · [站点验收](docs/development-roadmap.md#mountain-pyside6-stations) · [边界复测](docs/development-roadmap.md#mountain-road-geometry-acceptance) |
+| GPU 遮挡和双窗口性能 | Windows 三维版接入 OpenGL 3.3 深度测试，保留软件绘制。分别对照驾驶室、第三人称、全景和镜面，用同一画面尺寸记录单窗与双窗的 P50、P95 帧时间。 | `f6936e0` · [复测命令和数据](docs/development-roadmap.md#mountain-gpu-acceptance) |
+| Windows 打包与联机主线 | 独立包接入创建与加入、邀请导入、手动输入和建房网卡刷新。拆分离线大厅和联机登录。建房后等待两席就绪，房主裁决定时、驻车、会车、装卸与结算。 | `452fe5f`、`3f9edb9`、`48fd837` · [Windows 独立包](docs/final-mountain-transport-scenario.md#tianmen-windows-lan) |
+| 退席、账号与结算 | 支持主动退席后 AI 代驾、原驾驶员返场及两席主动退出判负。统一账号服务记录房间、席位事件和结算。Windows 玩家可查看自己的联机历史，离线成绩保留在本机 SQLite 并更新 CSV。 | `863a603`、`6b02cf9` · [账号部署、历史和数据](docs/final-mountain-transport-scenario.md#tianmen-central-accounts) |
+| Android 入房与建房 | 用真机先验证账号 TLS、UDP 和仿真，再复用 Python 房间及驾驶协议，接入触屏、登录、导入邀请和驾驶。随后支持安卓建房、发邀请及返回自建房间。两种房主方向均完成短途。 | `6b02cf9`、`1fc8e0d` · [安卓预检](docs/development-roadmap.md#android-tianmen-preflight) · [安卓入房](docs/development-roadmap.md#android-tianmen-guest) · [安卓建房](docs/development-roadmap.md#android-tianmen-host) |
+| 跨端重连与端口复用 | 统一前进限速与爬坡驱动。房主失联时撤销旧授权，两车暂停；仅客机失联时房主可继续开。恢复后重连原局。安卓 0.3.3 调整 TCP 监听地址复用，使新版房间正常关闭后可使用同组端口再次建房。 | `e600997` · [断网和端口结果](docs/verification.md#tianmen-previsual-verification) |
+
+后续按原路线先做短途展示场景，再推进 AI 小车和并回预警、动态多湾、观察席及音效。macOS 用户端在美化后评估。 [分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan)
 
 ### 开发清单（交付归档）
 
-清单保留各开发阶段的实现和验收状态。未勾选项表示历史专项尚无完整留证。原始数据及证据边界见[高级版验收记录](#advanced-acceptance-status)。
+清单保留二维、专家及高级阶段的验收口径。A01–A10 和 P1–P7 按各自的入口、系统和实验场景归档。三维跨端实测列在当前版证据表。 [高级版验收记录](#advanced-acceptance-status) · [三维验收](docs/verification.md#tianmen-previsual-verification)
 
 <a id="protocol-checklist"></a>
 
@@ -184,8 +233,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 ### 章节导航
 
-首次体验从 [4.7 Windows 启动](#desktop-windows-starter) 开始。测试账号、交接和观察端看 [4.8 二维用户版](#two-dimensional-user-edition)，摇杆和踏板看 [4.9 二维驾驶](#desktop-2d-driving)。基础示例从 [4.1 启动](#quick-start) 和 [4.3 数值控制](#desktop-control-acceptance) 开始。
-旧示例中的A/B/C是该例自己的终端标签。
+三维体验从 [当前三维版](#tianmen-preview) 开始，线上的权限、状态和归档见 [三维协议调用](docs/runtime-reference.md#tianmen-lan-protocol)。下表用于按开发顺序复现基础示例、二维驾驶、高级及专家协议。早期示例中的 A/B/C 是各自的终端标签。
 
 | 板块 | 内容 |
 | --- | --- |
@@ -493,7 +541,7 @@ A看到的`peer`属于车端遥测Socket，与C的控制来源端口不同。
 
 ### 4.1 启动与状态显示
 
-桌面A接替上一节的遥测A和发送C，当前完整操作只需A＋B。
+本节复现早期二维双终端示例。桌面 A 接替上一节的遥测 A 和发送 C，与车端 B 配合。
 先退出旧程序，避免端口冲突及多个控制源覆盖目标。
 
 终端A打开桌面：
@@ -571,7 +619,7 @@ A看到的`peer`属于车端遥测Socket，与C的控制来源端口不同。
 
 故障锁存后，普通目标及正常停车都不能解除锁存。
 重新演示应先退出旧A再重启B，避免旧A的周期目标被新车端接受。
-当前A的Ctrl+C可能只打印异常而不退出，请用窗口“×”；正式会话与重连未使能机制后续接入。
+此基础示例可用窗口「×」退出。带 TLS 会话的桌面端及重连后的使能步骤见 [正式桌面联调](#secure-desktop-local-acceptance)。
 
 <a id="desktop-ui-flow"></a>
 
@@ -851,6 +899,8 @@ Windows 本机离屏全量回归 639 项通过。已通过实际 Windows 只读�
 
 ## 5. 协议分层、TCP 分帧与 TLS 会话
 
+本章按早期实现顺序保留报文演进和测试过程。正式二维车端的安全模式使用带控制窗口的 UDP v2，专家及二维用户版使用带授权代次的 UDP v3。三维房间沿用专家控制权及签名 UDP v3，并使用单独的账号和房间消息。 [现行三维协议](docs/runtime-reference.md#tianmen-lan-protocol)
+
 ### 5.1 分层、控制信封与基础保护
 
 #### 5.1.1 分层职责
@@ -876,7 +926,7 @@ OSI七层用于理解职责，TCP/IP用于描述本项目采用的实际通信�
 
 新解码器先检查原始`bytes`长度，再进行UTF-8解码和JSON解析：超限已违反约定，无需再创建字符串与对象。限制按字节而非字符或字典字段数计算；先解析再检查仍能判定长度，但解析开销已经发生。超限且同时无法解析时，优先报告长度错误。
 
-当前新格式的JSON载荷示例：
+早期会话控制信封的 v1 JSON 载荷如下。
 
 ```json
 {
@@ -902,7 +952,7 @@ OSI七层用于理解职责，TCP/IP用于描述本项目采用的实际通信�
 
 | 车端状态字段 | 含义 |
 | --- | --- |
-| `session_id` | 车端当前登记的会话；由内部状态操作或测试构造，真实管理流程尚未接入。 |
+| `session_id` | 车端当前登记的会话。早期单元测试直接构造，正式联机由认证后的管理连接申请。 |
 | `enabled` | 是否明确允许控制，默认`False`；已使能也可以接受合法零速目标，不表示必须运动。 |
 | `enabled_at_s` | 本次使能的车端单调时刻；首条有效命令被接受前的超时起点，重复使能不刷新。 |
 | `last_seq` | 最后实际接受的序号；`None`表示尚无历史，`0`是有效序号。 |
@@ -925,7 +975,7 @@ OSI七层用于理解职责，TCP/IP用于描述本项目采用的实际通信�
 ##### 会话登记、使能与关闭
 
 以下是供可信管理上下文调用的内部纯状态接口，不收发报文，也不完成认证；`session_id`匹配只表示与当前登记一致。
-`open_control_session()`只登记调用方提供的ID，不负责生成或传输。当前测试使用`session-a/b`等固定样例；自动生成、管理回复及桌面保存仍待正式管理链路接入。
+`open_control_session()`登记调用方提供的 ID。早期测试使用 `session-a/b` 等固定样例。正式会话的生成、回复及连接绑定见 [TLS 会话](#tls-certificates)。
 
 
 | 操作 | 条件与状态转换 | 重复或不匹配时 |
@@ -943,12 +993,13 @@ OSI七层用于理解职责，TCP/IP用于描述本项目采用的实际通信�
 
 ##### 运行模式与报文准入
 
-车端根据运行模式选择相应的报文接收与处理入口。
+正式车端根据启动参数选择报文入口。上文的 `update_command_guard()` 是会话和序号的基础准入，后续窗口或授权检查通过后会复用它。
 
 | 运行模式 | `incoming` 的内容 | 处理函数 |
 | --- | --- | --- |
-| 默认 UDP | `ControlTarget`，速度和朝向 | `update_control_guard()`接受目标，并处理超时锁存。 |
-| TLS 管理模式 | `ControlCommand`，会话 ID、序号和目标 | `update_command_guard()`检查使能、会话归属及序号，再接受目标。 |
+| 默认 UDP 示例 | `ControlTarget`，速度和朝向 | `update_control_guard()` 接受目标并处理超时锁存。 |
+| `--secure` | UDP v2，带会话 ID、序号、有效窗口和 HMAC | `update_windowed_command_guard()` 按会话、使能、窗口和序号准入。 |
+| `--secure --expert-management` | UDP v3，增加授权代次 | `update_expert_command_guard_with_reason()` 加入当前授权的校验。三维运输使用该机制及自己的驾驶载荷。 |
 
 `update_command_guard()`内部先调用`update_control_guard()`做公共超时检查，随后做会话和序号审查。只有通过的报文才更新接受时间与`last_seq`。
 
@@ -962,7 +1013,7 @@ OSI七层用于理解职责，TCP/IP用于描述本项目采用的实际通信�
 
 `management_codec.py`已完成`open_session`请求和`session_opened`成功回复的JSON编解码，17项模块测试通过，覆盖消息头、必填字段、ID格式、编解码两端4096字节正文上限，以及畸形输入拒绝和后续独立调用。大小限制按完整JSON正文的UTF-8字节计算，不含应用记录的4字节长度头；解码时先检查长度，再解析正文。这些函数已用于本机TCP管理演示，负责数据格式。正式会话生成、登记及认证由后续管理逻辑完成。
 
-当前两种管理消息的职责如下，`version`均为严格整数`1`：
+早期管理编解码先实现两种会话消息，两者的 `version` 均为严格整数 `1`。
 
 | 消息 | 数据与职责 | 编解码入口 |
 | --- | --- | --- |
@@ -1015,7 +1066,7 @@ TCP向应用提供有序字节流，一次读取可能只有半条消息，也�
 .\.venv\Scripts\python.exe -X utf8 -B -m unittest -v tests.test_management_codec tests.test_tcp_records tests.test_tcp_transport tests.test_management_connection tests.test_control_codec tests.test_windowed_control_codec tests.test_telemetry_codec tests.test_windowed_vehicle_app
 ```
 
-结果记录于 `local/a-tests/a03/protocol-regression-b9152b56.txt`。当前证据来自编解码、传输和车端单步测试。正式车端进程在跨系统环境下拒绝异常消息并继续正常服务的完整现场记录待补。
+结果记录于 `local/a-tests/a03/protocol-regression-b9152b56.txt`。这批证据来自编解码、传输和车端单步测试。跨系统正式车端拒绝异常消息后持续服务属于独立的验收项。 [高级版验收矩阵](#advanced-acceptance-status)
 
 <a id="tls-certificates"></a>
 
@@ -1130,13 +1181,15 @@ UUID 全称为 **Universally Unique Identifier**（通用唯一标识符）。�
 
 ### 6.1 UDP 安全控制与指令有效期
 
-#### 6.1.1 当前接入范围与协议升级
+<a id="611-当前接入范围与协议升级"></a>
+
+#### 6.1.1 高级版接入与后续协议升级
 
 控制信封、准入及会话登记、使能和关闭的内部状态操作已完成独立单元验证。
 
 TLS 认证、会话申请、使能和撤销已在本机接入车端仿真。默认 UDP 模式已复验收包、达到 2.0 m/s 和超时停车锁存。TLS 管理模式已接入会话密钥分发、HMAC UDP `ControlCommand`与严格准入，完成坏包拒绝、运动、停发超时锁存及断开撤销的本机闭环。车端通过项目内 `rover.vehicle.app --secure` 正式入口读取本地配置并启动。本阶段的桌面实验客户端位于仓库外的 `项目准备/TLS实验`。普通模式的桌面控制台使用 `control_target` 和 `vehicle_state` 消息。
 
-车端有效窗口、急停和故障复位已接入并完成本机验收，管理运行时及正式启动参数已纳入项目包。后续的安全桌面整合见 [7.2.4 本机验收](#secure-desktop-local-acceptance)，宿主机与虚拟机的实测见 [7.3.1 虚拟局域网联调](#vmware-lan-acceptance)。
+高级版已完成有效窗口、急停与显式复位的本机验收。专家版在此基础上增加独占授权代次、3 秒租约和零速交接。三维房间沿用每席授权、250 ms 控制窗口和 500 ms 看门狗，并增加房间级断线暂停与返场。 [高级版桌面联调](#secure-desktop-local-acceptance) · [VMware 联调](#vmware-lan-acceptance) · [三维当前调用](docs/runtime-reference.md#tianmen-lan-protocol)
 
 普通TCP教学仅验证传输；新链路的正式会话控制须完成对应身份、权限与会话校验。管理I/O不得阻塞车端更新和超时检查。
 
@@ -1215,7 +1268,7 @@ UDP 控制指令本身未经过 TLS 加密，控制字段仍然可读。会话�
 
 已新增窗口版 `encode_windowed_command()/decode_windowed_command()`，报文采用 `version=2`、`type=authenticated_control_command`，`window_id`为必填认证字段。MAC覆盖版本、类型、会话、序号、窗口ID与运动字段；版本1、2各自入口拒绝另一版本。为保留版本1的历史用例，`ControlCommand.window_id`先使用默认`None`，窗口版编码器仍严格要求非空窗口ID。用户已实测新增11项测试的RED（24处FAIL），补齐后相关100项回归通过。
 
-已增加 `ControlGuardState.control_window` 与 `update_windowed_command_guard()`：先检查看门狗，再核对窗口，最后复用会话、使能和序号准入。过期、缺失或错误窗口不更新目标、接受时间及序号；新会话重置窗口，关闭时清除窗口并保留故障。用户已实测新增10项测试的RED（8处FAIL），补齐后相关70项回归通过。TLS签发/续期及主循环切换到版本2仍待接线。
+窗口阶段加入 `ControlGuardState.control_window` 与 `update_windowed_command_guard()`。先检查看门狗，再核对窗口，最后复用会话、使能和序号准入。过期、缺失或错误窗口均不更新目标、接受时间及序号。新会话重置窗口，关闭时清除窗口并保留故障。该子阶段新增 10 项测试，RED 为 8 处失败，补齐后相关 70 项回归通过。下文记录随后的 TLS 签发、续窗和 UDP v2 主循环联调。
 
 会话先创建、再签发窗口，是建立流程的依赖；每条指令的检查顺序则由保护和状态更新规则决定。会话与窗口的只读检查可以调整先后。当前窗口放在 `update_command_guard()` 之前，是因为后者在准入通过时会返回已经更新目标、接受时间及序号的新状态；先通过窗口门槛，能直接避免采用过期指令的接受状态。必须保证每轮超时保护不被提前返回跳过，且到期锁存优先于接受新包，全部准入条件通过后才保存新的接受记录。
 
@@ -1232,7 +1285,7 @@ UDP 控制指令本身未经过 TLS 加密，控制字段仍然可读。会话�
 
 `lifetime_s`是车端签发时的总有效时长，传输期间会消耗其中一部分；桌面收到回复后不会重新获得完整时长。真正截止时刻保存在车端，由车端单调时钟判断。
 
-用户已完成窗口消息编解码与签发处理，2026年11月20日实测新增12项测试的RED（47处FAIL），补齐后相关100项回归通过。TLS消息分派、主循环队列以及实际UDP版本2切换仍待接线，当前实测链路尚不能据此视为已经执行窗口控制。
+2026-11-20 的窗口编解码与签发阶段新增 12 项测试，RED 为 47 处失败，补齐后相关 100 项回归通过。该组测试覆盖独立编解码和签发处理。TLS 分派、主循环队列和 UDP v2 的联调记录如下。
 
 用户已完成TLS窗口请求分派与主线程队列接线，实测新增7项的RED（6处ERROR，接口尚未接入），补齐后相关107项通过（0.028秒）。双终端实测：会话`3afd2e2da7a24618821d550e73e36d24`，错误会话申请12被拒绝；申请13、14分别获得`340bbcfc8558491ba0cffcf60648e3cc`和`f498b41edbb74ceab7e468db060849da`，时长均0.25秒；退出后车端显示会话为None。
 
@@ -1250,7 +1303,7 @@ UDP 控制指令本身未经过 TLS 加密，控制字段仍然可读。会话�
 
 两个接收函数是独立入口，旧入口保留版本1测试与示例；管理模式改用`try_receive_windowed_control_command()`，由`decode_windowed_command()`完成版本2及HMAC校验并还原窗口ID，未调用旧接收函数。窗口是否仍有效由保护函数判断。`update_windowed_command_guard()`则在看门狗与窗口检查通过后调用`update_command_guard()`，复用会话、使能和序号准入。
 
-实验中的`request_id`只关联管理申请和回复，数值不决定执行先后；当前实现不要求递增。脚本沿用使能请求8、9、10，并在其间插入窗口申请12，因此实际发送顺序是8、12、9、10、13。12是请求编号，真正的窗口ID是UUID字符串。控制指令另有`seq`；每两条控制指令续窗一次，在seq2、4、6、8前用`20 + seq`分配窗口申请编号22、24、26、28，分别供seq2～3、4～5、6～7、8～9使用。未发起的编号没有对应回复，不代表消息丢失。
+早期高级版实验用 `request_id` 关联申请和回复。该脚本的发送顺序为 8、12、9、10、13，随后在 `seq=2、4、6、8` 前分别以请求 22、24、26、28 续窗。窗口 ID 由车端生成，UDP 的 `seq` 另按会话递增。后续专家及三维房间在同一 TLS 连接上要求管理请求编号严格递增。 [专家分派](src/rover/vehicle/expert_management_runtime.py)
 
 ### 6.2 管理客户端、请求编号与急停
 
@@ -1260,7 +1313,7 @@ UDP 控制指令本身未经过 TLS 加密，控制字段仍然可读。会话�
 
 每个新客户端连接独立从1开始，编号不跨连接共享。编码成功后才消耗编号，非法本地输入未发包时可以修正后继续。合法的使能拒绝、窗口拒绝允许后续请求；认证拒绝、传输失败、EOF、超时或回复格式/编号错误后停止复用该客户端。Socket由外层`with`关闭，客户端不隐式重连或恢复控制。
 
-这些方法会同步等待回复，当前用于实验脚本，桌面接入时由网络线程调用。窗口控制实验随后只需调用方法，管理请求编号预期连续为1到12；UDP控制序号仍独立为0到9。
+这些方法同步等待回复，桌面正式入口在后台网络线程调用。原窗口控制实验的管理编号为 1 到 12，UDP 控制序号为 0 到 9。
 
 较早的候选预检：新增7项RED为11处FAIL、0ERROR，补齐后全量276项通过；真实本机TLS/UDP实验确认管理编号1到12、合法控制seq0到9、故障停车和断开清理。该组属于内存候选预检，与下述用户实际接线验收分别记录。
 
@@ -1947,7 +2000,7 @@ $a10Log = Join-Path '.\local\a-tests\a10' ('management-timing-{0}.csv' -f [guid]
 
 [requirements.txt](requirements.txt)继续保留第三方依赖清单；两处目前均固定PySide6 6.12.0，修改依赖时须同步。
 只执行`pip install -r requirements.txt`会安装第三方库，不能替代本项目的包安装。
-可编辑安装及 wheel 构建使用 Python 环境。Windows x64 发布包由独立的 PyInstaller 脚本制作，包含运行所需的 Python 和 Qt 库。 [Windows 打包](#desktop-windows-starter) · [最终交付版](#final-release)
+可编辑安装及 wheel 构建使用 Python 环境。Windows x64 发布包由 PyInstaller 制作，包含所需 Python 和 Qt 库，安卓用户包通过 Gradle 与 Chaquopy 构建。 [双端构建与发布](docs/final-mountain-transport-scenario.md#tianmen-preview-release) · [历史二维发布](#final-release)
 
 #### 9.1.3 空的__init__.py为什么也要提交
 
