@@ -5,6 +5,7 @@ import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from tempfile import TemporaryDirectory
+from threading import Event
 from time import monotonic, sleep
 
 from examples.demo_mountain_remote import _Driver, main
@@ -12,11 +13,135 @@ from rover.core.driving import DriveInput
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.secure_connection import AuthenticationRejected, connect_expert_management
+from rover.protocol.control_codec import AuthorityGeneration, ControlCommand
+from rover.transport.udp_transport import send_expert_control_command
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.mountain_remote import mountain_remote_server
 
 
 class TestMountainRemote(unittest.TestCase):
+    def _started_delivery(self, stack, *, standby=None):
+        host = "127.0.0.1"
+        _, simulation = build_delivery("short", "normal", ai_truck=None)
+        directory = stack.enter_context(TemporaryDirectory(prefix="rover-network-pause-"))
+        certs = ensure_vehicle_certificate(Path(directory), host)
+        endpoints = stack.enter_context(mountain_remote_server(
+            certs, {"A": {"A": b"valid-a"}, "B": {"B": b"valid-b"}}, simulation=simulation,
+            host_network_available=standby.is_set if standby is not None else None,
+        ))
+        udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+
+        def driver(seat, session_stack):
+            endpoint = endpoints[seat]
+            client = session_stack.enter_context(connect_expert_management(
+                endpoint.management_address, ca_file=certs / "ca.pem", server_hostname=host,
+                client_id=seat, credential=f"valid-{seat.lower()}",
+            ))
+            return _Driver(client, udp, endpoint.control_address)
+
+        a_stack = stack.enter_context(ExitStack())
+        b_stack = stack.enter_context(ExitStack())
+        a, b = driver("A", a_stack), driver("B", b_stack)
+        for player in (a, b):
+            player.acquire()
+            player.enable()
+        brake = MountainDriveInput(0, 1, 0)
+        self._pump_delivery(a, [(a, brake), (b, brake)], lambda view: view["state"]["elapsed_s"] > 0)
+        for player in (a, b):
+            self.assertEqual(player.client.request_delivery_action(player.session, "park")["outcome"], "released")
+        return a, b, a_stack, b_stack, driver
+
+    def _pump_delivery(self, observer, drivers, ready):
+        deadline = monotonic() + 3.0
+        while True:
+            for driver, target in drivers:
+                driver.send(target)
+            view = observer.client.request_delivery_snapshot(observer.session)
+            if ready(view):
+                return view
+            self.assertLess(monotonic(), deadline, view)
+            sleep(0.01)
+
+    def test_host_lan_pause_revokes_old_drive_controls_and_blocks_actions(self):
+        network = Event()
+        network.set()
+        target = MountainDriveInput(0.70, 0, 0, forward_speed_limit_mps=2.5)
+        with ExitStack() as stack:
+            a, b, a_stack, b_stack, driver = self._started_delivery(stack, standby=network)
+            drivers = [(a, target), (b, target)]
+            self._pump_delivery(a, drivers, lambda view: all(
+                vehicle["truck"]["speed_mps"] > 0.2 for vehicle in view["state"]["vehicles"].values()
+            ))
+
+            old_window = a.client.issue_control_window(a.session, a.generation)["window_id"]
+            old_command = ControlCommand(
+                a.session, a.seq, target, window_id=old_window,
+                generation=AuthorityGeneration(a.generation["epoch"], a.generation["number"]),
+            )
+            network.clear()
+            paused = self._pump_delivery(a, [], lambda view: view.get("pause_reason") == "host_network_unavailable")["state"]
+            for vehicle in paused["vehicles"].values():
+                self.assertEqual(vehicle["truck"]["speed_mps"], 0.0)
+                self.assertTrue(vehicle["parking_brake"])
+            for player in (a, b):
+                self.assertFalse(player.client.query_authority(player.session)["owns_authority"])
+            for action in ("park", "cargo"):
+                reply = a.client.request_delivery_action(a.session, action)
+                self.assertFalse(reply["accepted"])
+                self.assertEqual(reply["reason"], "host_network_unavailable")
+            self.assertEqual(a.client.request_delivery_snapshot(a.session)["state"], paused)
+
+            network.set()
+            send_expert_control_command(a.udp, old_command, a.address, key=a.key)
+            waiting = self._pump_delivery(a, [], lambda view: view.get("pause_reason") == "drivers_disconnected")
+            self.assertEqual(waiting["state"], paused)
+            self.assertFalse(a.client.issue_control_window(a.session, a.generation)["accepted"])
+
+            a_stack.close()
+            b_stack.close()
+            returned = driver("A", stack)
+            returned.acquire()
+            returned.enable()
+            drivers = [(returned, target)]
+            recovered = self._pump_delivery(returned, drivers, lambda view: view.get("pause_reason") is None)["state"]
+            self.assertEqual(recovered["vehicles"], paused["vehicles"])
+            self.assertEqual(returned.client.request_delivery_action(returned.session, "park")["outcome"], "released")
+            following = self._pump_delivery(
+                returned, drivers, lambda view: view["state"]["vehicles"]["A"]["truck"]["speed_mps"] > 0.2,
+            )
+            self.assertEqual(following["state"]["vehicles"]["B"], paused["vehicles"]["B"])
+
+    def test_one_disconnect_parks_only_that_seat_and_two_freeze_the_clock(self):
+        target = MountainDriveInput(0.70, 0, 0, forward_speed_limit_mps=2.5)
+        with ExitStack() as stack:
+            a, b, a_stack, b_stack, driver = self._started_delivery(stack)
+            moving = self._pump_delivery(a, [(a, target), (b, target)], lambda view: all(
+                vehicle["truck"]["speed_mps"] > 0.2 for vehicle in view["state"]["vehicles"].values()
+            ))
+            a_stack.close()
+            apart = self._pump_delivery(b, [(b, target)], lambda view: not view["controls"]["A"]["connected"])
+            self.assertIsNone(apart.get("pause_reason"))
+            self.assertTrue(apart["state"]["vehicles"]["A"]["parking_brake"])
+            self.assertEqual(apart["state"]["vehicles"]["A"]["truck"]["speed_mps"], 0.0)
+            self.assertFalse(apart["controls"]["A"]["ai"])
+            self.assertGreater(apart["state"]["elapsed_s"], moving["state"]["elapsed_s"])
+            self.assertGreater(apart["state"]["vehicles"]["B"]["truck"]["speed_mps"], 0.2)
+
+            b_stack.close()
+            returned = driver("A", stack)
+            stopped = self._pump_delivery(returned, [], lambda view: view.get("pause_reason") == "drivers_disconnected")["state"]
+            sleep(0.15)
+            self.assertEqual(returned.client.request_delivery_snapshot(returned.session)["state"], stopped)
+            self.assertIsNone(stopped["result"])
+            for vehicle in stopped["vehicles"].values():
+                self.assertTrue(vehicle["parking_brake"])
+                self.assertEqual(vehicle["truck"]["speed_mps"], 0.0)
+
+            returned.acquire()
+            returned.enable()
+            recovered = self._pump_delivery(returned, [(returned, target)], lambda view: view.get("pause_reason") is None)
+            self.assertEqual(recovered["state"]["vehicles"], stopped["vehicles"])
+
     def test_account_room_requires_ticket_and_retains_original_seat_identity(self):
         host = "127.0.0.1"
         _, simulation = build_delivery("short", "normal", ai_truck=None)

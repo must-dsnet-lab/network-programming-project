@@ -9,7 +9,7 @@ from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
 
 from rover.core.mountain_impacts import Difficulty
-from rover.core.mountain_simulation import MountainDriveInput
+from rover.core.mountain_simulation import MountainDriveInput, mountain_forward_speed_limit_mps
 from rover.core.mountain_traffic import MountainTrafficSimulation
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, DeliveryLanRoom
@@ -106,6 +106,9 @@ class GuestSession:
         self._message = None
         self._archive_warning = None
         self._leaving = False
+        self._lan_available = True
+        self._reconnect_target = None
+        self._control_established = False
 
     def _load(self, text: str, loader):
         if not isinstance(text, str) or len(text) > _FILE_LIMIT:
@@ -129,6 +132,8 @@ class GuestSession:
             return _error("无法在应用内读取账号配置。")
         if self._profile != profile:
             self._profile, self._login = profile, None
+            if self._reconnect_target == "guest":
+                self._reconnect_target = None
         return _ok()
 
     def register(self, username: str, password: str) -> str:
@@ -163,6 +168,7 @@ class GuestSession:
             return _error(str(exc))
         except OSError:
             return _error("无法在应用内读取房间邀请。")
+        self._reconnect_target = None
         return _ok(seat=self._invite.seat, host=self._invite.host)
 
     def _busy(self) -> bool:
@@ -184,10 +190,13 @@ class GuestSession:
         self._archive_warning = None
         self._view = self._simulation = None
         self._map = "null"
+        self._control_established = False
         connection.start()
         return _ok()
 
     def join(self, reset_fault: bool = False) -> str:
+        if not self._lan_available:
+            return _error("请先恢复本机局域网，再连接房间。")
         if self._busy():
             return _error("当前房间连接仍在运行或正在关闭。")
         if self._hosted_room() is not None:
@@ -202,6 +211,8 @@ class GuestSession:
         return self._start(DeliveryLanConnection(config, periodic_udp=True), "正在连接房间。")
 
     def host(self, address: str, base_port: int, seat: str, route: str, difficulty: str) -> str:
+        if not self._lan_available:
+            return _error("请先恢复本机局域网，再创建房间。")
         if self._busy() or self._hosted_room() is not None:
             return _error("请先返回或关闭当前房间。")
         if self._profile is None or self._login is None:
@@ -220,15 +231,18 @@ class GuestSession:
         except OSError:
             return _error("无法在应用内准备房间证书目录。")
         options = DeliveryLanHost(route, difficulty, Path(store.name), token_urlsafe(18),
-                                  certificate_provider=self._certificate_provider)
-        connection = DeliveryLanConnection(config, options, periodic_udp=True)
+                                  certificate_provider=self._certificate_provider, bind_host="0.0.0.0")
+        # Keep the room and its driver independent of the Wi-Fi address while
+        # retaining that address as the verified identity in the invitation.
+        connection = DeliveryLanConnection(config, options, periodic_udp=True, connection_host="127.0.0.1")
         assert connection.room is not None
         self._hosted = _HostedRoom(connection.room, connection.config, options, store)
+        self._reconnect_target = None
         return self._start(connection, "正在创建房间并准备证书。")
 
     def host_invite(self) -> str:
         hosted = self._hosted_room()
-        if hosted is None or not hosted.room.can_resume or hosted.room.ca_file is None:
+        if hosted is None or not hosted.room.can_resume or not hosted.room.lan_available or hosted.room.ca_file is None:
             return _error("房间尚未就绪，暂不能导出邀请。")
         config = hosted.config
         guest_seat = "B" if config.seat == "A" else "A"
@@ -243,17 +257,48 @@ class GuestSession:
             return _error("无法读取自建房间的邀请。请重新创建房间。")
 
     def return_to_host(self, reset_fault: bool = False) -> str:
+        if not self._lan_available:
+            return _error("请先恢复建房时的局域网地址，再返回房间。")
         if self._busy():
             return _error("当前房间连接仍在运行或正在关闭。")
         hosted = self._hosted_room()
         if hosted is None or not hosted.room.can_resume:
             return _error("该房间的运输已结束或房间已关闭。")
+        if not hosted.room.lan_available:
+            return _error("请先恢复建房时的局域网地址，再返回房间。")
         if self._profile != hosted.config.accounts or self._login is None or self._login.username != hosted.config.username:
             return _error("请用创建房间时的账号和账号配置返回房间。")
         if type(reset_fault) is not bool:
             return _error("故障复位选项无效。")
         config = replace(hosted.config, ca_file=hosted.room.ca_file, reset_fault=reset_fault, login=self._login)
-        return self._start(DeliveryLanConnection(config, periodic_udp=True), "正在返回自建房间。")
+        return self._start(DeliveryLanConnection(config, periodic_udp=True, connection_host="127.0.0.1"),
+                           "正在返回自建房间。")
+
+    def set_lan_available(self, available: bool) -> str:
+        if type(available) is not bool:
+            return _error("本机局域网状态无效。")
+        if available == self._lan_available:
+            return _ok()
+        self._lan_available = available
+        hosted = self._hosted_room()
+        if hosted is not None:
+            hosted.room.set_lan_available(available)
+        if not available and self._busy():
+            self._disconnect_for_reconnect("本机局域网中断，车辆已停车。恢复网络后可重连本局。")
+        elif available and self._reconnect_target is not None:
+            self._message = "本机网络已恢复，请手动重连本局。"
+        return _ok()
+
+    def _disconnect_for_reconnect(self, message: str) -> None:
+        connection = self._connection
+        hosted = self._hosted_room()
+        self._reconnect_target = "host" if hosted is not None else "guest"
+        self._status, self._message, self._leaving = "closed", message, False
+        self._view = None
+        if connection is not None:
+            connection.submit_input(_BRAKE)
+            keep_room = hosted is not None and hosted.room.can_resume
+            connection.close(keep_room=keep_room)
 
     def _update_view(self, connection: DeliveryLanConnection, view: dict) -> None:
         state, controls = view["state"], view["controls"]
@@ -261,6 +306,11 @@ class GuestSession:
             control = controls[seat]
             if any(type(control.get(key)) is not bool for key in ("connected", "enabled", "receiving", "fault_latched", "ai", "left")):
                 raise ValueError("expected room control flags")
+        own_control = controls[connection.config.seat]
+        # A newly connected driver can see the old latch before its requested reset is processed.
+        if self._control_established and own_control["fault_latched"] and not self._leaving and state.get("result") is None:
+            self._disconnect_for_reconnect("本车已保护停车。勾选显式复位后再重连本局。")
+            return
         simulation = self._simulation
         if simulation is None:
             _, simulation = build_delivery(state["route"], state["difficulty"], ai_truck=None)
@@ -271,9 +321,11 @@ class GuestSession:
             connection.activate_input()
         else:
             apply_delivery_snapshot(simulation, state)
+        self._control_established = self._control_established or own_control["receiving"]
         self._view = view
         self._status = "joined"
         self._message = "正在退出房间。" if self._leaving else None
+        self._reconnect_target = None
 
     def state(self) -> str:
         connection = self._connection
@@ -282,7 +334,10 @@ class GuestSession:
             view = connection.consume_snapshot()
             if view is not None and self._status in ("joining", "joined") and not connection.done.is_set():
                 try:
-                    self._update_view(connection, view)
+                    if self._hosted is None and view.get("pause_reason") == "host_network_unavailable":
+                        self._disconnect_for_reconnect("房主局域网中断。请等房主恢复网络后重连本局。")
+                    else:
+                        self._update_view(connection, view)
                 except (AttributeError, KeyError, TypeError, ValueError):
                     connection.submit_input(_BRAKE)
                     connection.close()
@@ -293,12 +348,15 @@ class GuestSession:
                 if hosted is not None:
                     started = self._simulation is not None and self._simulation.elapsed_s > 0.0
                     returning = connection.room is not hosted.room
-                    if returning or connection.left_voluntarily.is_set() or started:
+                    reconnecting = self._reconnect_target == "host" and hosted.room.can_resume
+                    if returning or connection.left_voluntarily.is_set() or started or reconnecting:
                         hosted.room.local_driver_left()
                     else:
                         hosted.room.close()
                 if connection.login_expired:
                     self._login = None
+                if self._status == "joined" and not self._leaving and not connection.left_voluntarily.is_set():
+                    self._reconnect_target = "host" if hosted is not None else "guest"
                 if connection.error is not None and self._status != "closed":
                     self._status, self._message = "failed", connection.error
                 elif self._status not in ("failed", "closed"):
@@ -309,17 +367,22 @@ class GuestSession:
             except Empty:
                 pass
         hosted = self._hosted_room()
-        host_ready = hosted is not None and hosted.room.can_resume
+        host_ready = hosted is not None and hosted.room.can_resume and hosted.room.lan_available
+        guest_reconnect = self._reconnect_target == "guest" and self._invite is not None
         seat = hosted.config.seat if hosted is not None else self._invite.seat if self._invite is not None else None
         return _json({key: value for key, value in {
             "status": self._status, "message": self._message,
             "username": self._login.username if self._login is not None else None,
             "seat": seat,
             "view": self._view, "feedback": feedback,
+            "lan_available": self._lan_available,
+            "guest_reconnect": guest_reconnect,
+            "guest_reconnect_ready": guest_reconnect and self._lan_available and not self._busy(),
             "host_active": hosted is not None,
             "host_closing": hosted is not None and hosted.closing,
             "host_invite_ready": host_ready,
-            "host_returnable": host_ready and not self._busy(),
+            "host_reconnect": hosted is not None and self._reconnect_target == "host",
+            "host_returnable": host_ready and self._lan_available and not self._busy(),
             "archive_warning": hosted.room.archive_warning if hosted is not None else self._archive_warning,
         }.items() if value is not None})
 
@@ -327,15 +390,16 @@ class GuestSession:
         return self._map
 
     def _drive_connection(self) -> DeliveryLanConnection | None:
-        if self._status != "joined" or self._leaving or not self._busy():
+        if not self._lan_available or self._status != "joined" or self._leaving or not self._busy():
             return None
         if self._simulation is None or self._simulation.delivery_result is not None:
             return None
         return self._connection
 
-    def input(self, throttle: float, brake: float, steering: float, reverse: bool) -> str:
+    def input(self, throttle: float, brake: float, steering: float, reverse: bool, speed_limit_pct: int = 60) -> str:
         try:
-            controls = MountainDriveInput(throttle, brake, steering, reverse=reverse)
+            controls = MountainDriveInput(throttle, brake, steering, reverse=reverse,
+                                          forward_speed_limit_mps=mountain_forward_speed_limit_mps(speed_limit_pct))
         except ValueError:
             return _error("驾驶输入超出范围。")
         connection = self._drive_connection()
@@ -366,6 +430,7 @@ class GuestSession:
 
     def close(self) -> str:
         self._status, self._message, self._leaving = "closed", "已与房间断开。", False
+        self._reconnect_target = None
         if self._busy():
             self._connection.submit_input(_BRAKE)
             self._connection.close()

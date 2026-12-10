@@ -6,6 +6,7 @@ import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -16,6 +17,22 @@ import java.util.Map;
 
 final class LanAddresses {
     private LanAddresses() {}
+
+    static Runnable observe(Context context, Runnable changed) {
+        ConnectivityManager manager = context.getSystemService(ConnectivityManager.class);
+        if (manager == null) return () -> {};
+        NetworkRequest request = new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build();
+        ConnectivityManager.NetworkCallback callback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) { changed.run(); }
+            @Override public void onLost(Network network) { changed.run(); }
+            @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { changed.run(); }
+        };
+        manager.registerNetworkCallback(request, callback);
+        return () -> manager.unregisterNetworkCallback(callback);
+    }
 
     static final class Address {
         final String ip;

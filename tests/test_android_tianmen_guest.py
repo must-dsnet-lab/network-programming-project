@@ -10,12 +10,13 @@ from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 
-from rover.core.mountain_simulation import _at_road_point
+from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost
 from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
+from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
 from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.tianmen_accounts import tianmen_account_listener
@@ -53,6 +54,96 @@ class AndroidTianmenGuestTest(TestCase):
         self.assertFalse(loads(guest.action("invalid"))["ok"])
         self.assertEqual(loads(guest.state())["status"], "idle")
         self.assertIsNone(loads(guest.map_data()))
+
+    def test_guest_link_loss_requests_brake_and_disconnects_without_voluntary_leave(self):
+        guest = self.guest()
+        connection = Mock(done=Event(), feedback=Queue())
+        connection.consume_snapshot.return_value = None
+        guest._connection = connection
+        guest._status = "joined"
+        self.assertTrue(loads(guest.set_lan_available(False))["ok"])
+        connection.submit_input.assert_called_once_with(MountainDriveInput(0.0, 1.0, 0.0))
+        connection.close.assert_called_once_with(keep_room=False)
+        connection.leave.assert_not_called()
+        self.assertEqual(loads(guest.state())["status"], "closed")
+
+    def test_guest_requires_explicit_reconnect_for_a_latch_after_receiving_control(self):
+        guest = self.guest()
+        _, simulation = build_delivery("short", ai_truck=None)
+        world = encode_delivery_snapshot(simulation)
+
+        def snapshot(*, own_receiving=False, own_latched=False, peer_latched=False):
+            def control(receiving, latched):
+                return {"connected": True, "enabled": not latched, "receiving": receiving,
+                        "fault_latched": latched, "ai": False, "left": False}
+
+            return {"state": world, "controls": {
+                "A": control(not peer_latched, peer_latched), "B": control(own_receiving, own_latched),
+            }}
+
+        def connection_with(*frames):
+            config = DeliveryLanConfig(_HOST, 19477, "B", Path("test-ca.pem"), "driver")
+            connection = Mock(config=config, done=Event(), feedback=Queue(), login_expired=False,
+                              left_voluntarily=Event(), error=None)
+            connection.consume_snapshot.side_effect = (*frames, None)
+            return connection
+
+        guest._invite = Mock(seat="B")
+        connection = connection_with(snapshot(own_latched=True), snapshot(own_receiving=True, peer_latched=True),
+                                     snapshot(), snapshot(own_latched=True))
+        guest._start(connection, "connecting")
+        for _ in range(3):
+            self.assertEqual(loads(guest.state())["status"], "joined")
+            connection.close.assert_not_called()
+        connection.activate_input.assert_called_once_with()
+
+        disconnected = loads(guest.state())
+        self.assertEqual(disconnected["status"], "closed")
+        self.assertTrue(disconnected["guest_reconnect"])
+        self.assertIn("显式复位", disconnected["message"])
+        connection.close.assert_called_once_with(keep_room=False)
+        connection.leave.assert_not_called()
+        connection.done.set()
+        self.assertTrue(loads(guest.state())["guest_reconnect_ready"])
+
+        reconnect = connection_with(snapshot(own_latched=True), snapshot(own_receiving=True))
+        guest._start(reconnect, "reconnecting")
+        self.assertEqual(loads(guest.state())["status"], "joined")
+        reconnect.activate_input.assert_called_once_with()
+        self.assertEqual(loads(guest.state())["status"], "joined")
+        reconnect.close.assert_not_called()
+
+    def test_android_input_moves_a_loaded_truck_uphill_using_the_shared_speed_band(self):
+        guest = self.guest()
+        _, world = build_delivery("short", ai_truck=None)
+        vehicle = world.vehicle("A")
+        # The short route's uphill ramp here exceeds the legacy full-power launch grade.
+        truck = _at_road_point(world.road.at(5398.0), 0.0, vehicle.truck.dimensions)
+        world._vehicles["A"] = replace(vehicle, truck=truck, parking_brake=False)
+        self.assertTrue(vehicle.loaded)
+        connection = DeliveryLanConnection(DeliveryLanConfig(_HOST, 19477, "A", Path("test-ca.pem"), "owner"))
+
+        with patch.object(guest, "_drive_connection", return_value=connection):
+            self.assertTrue(loads(guest.input(1.0, 0.0, 0.0, False))["ok"])
+            forward = connection._current_input()
+            for _ in range(35):
+                world.step(forward, MountainDriveInput(0.0, 1.0, 0.0), 0.02)
+            self.assertGreater(world.vehicle("A").truck.s_m, truck.s_m + 0.2)
+            self.assertAlmostEqual(forward.forward_speed_limit_mps, 24.0 / 3.6)
+
+    def test_android_input_rejects_invalid_speed_bands_and_preserves_reverse_request(self):
+        guest = self.guest()
+        connection = DeliveryLanConnection(DeliveryLanConfig(_HOST, 19477, "A", Path("test-ca.pem"), "owner"))
+
+        with patch.object(guest, "_drive_connection", return_value=connection):
+            self.assertTrue(loads(guest.input(0.75, 0.0, 0.20, True, 100))["ok"])
+            expected = MountainDriveInput(0.75, 0.0, 0.20, True, forward_speed_limit_mps=48.0 / 3.6)
+            self.assertEqual(connection._current_input(), expected)
+            with patch.object(connection, "submit_input", wraps=connection.submit_input) as submit:
+                for invalid in (True, -20, 21, 120, 60.0, "60"):
+                    with self.subTest(invalid=invalid):
+                        self.assertFalse(loads(guest.input(1.0, 0.0, 0.0, False, invalid))["ok"])
+                submit.assert_not_called()
 
     def test_opted_in_control_keeps_sending_on_a_current_window_during_a_snapshot_stall(self):
         snapshot_blocked, release_snapshot = Event(), Event()
@@ -145,6 +236,18 @@ class AndroidTianmenGuestTest(TestCase):
                 view["state"]["vehicles"]["B"]["truck"]["s_m"] < starting_station - 0.1
             ), tick=forward)
 
+            self.assertTrue(loads(guest.set_lan_available(False))["ok"])
+            offline = self.wait_for(state, lambda value: value.get("guest_reconnect", False))
+            self.assertFalse(offline["guest_reconnect_ready"])
+            self.assertFalse(loads(guest.input(1.0, 0.0, 0.0, False))["ok"])
+            interrupted = self.wait_for(host.consume_snapshot, lambda view: not view["controls"]["B"]["connected"])
+            self.assertFalse(interrupted["controls"]["B"]["left"])
+            self.assertTrue(interrupted["controls"]["A"]["receiving"])
+            self.assertTrue(loads(guest.set_lan_available(True))["ok"])
+            self.wait_for(state, lambda value: value["guest_reconnect_ready"])
+            self.assertTrue(loads(guest.join(True))["ok"])
+            self.wait_for(state, lambda value: value.get("view", {}).get("controls", {}).get("B", {}).get("receiving"))
+
             self.assertTrue(loads(guest.leave())["ok"])
             self.wait_for(state, lambda value: value["status"] == "closed")
             self.wait_for(host.consume_snapshot, lambda view: view["controls"]["B"]["left"])
@@ -205,6 +308,20 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertEqual(resumed["seat"], "B")
             self.assertFalse(resumed["view"]["controls"]["B"]["left"])
             self.assertTrue(resumed["view"]["state"]["vehicles"]["B"]["parking_brake"])
+
+            self.assertTrue(loads(host.set_lan_available(False))["ok"])
+            offline = self.wait_for(state, lambda value: value.get("host_reconnect", False))
+            self.assertTrue(offline["host_active"])
+            self.assertFalse(offline["host_returnable"])
+            self.assertFalse(loads(host.input(1.0, 0.0, 0.0, False))["ok"])
+            self.assertTrue(loads(host.set_lan_available(True))["ok"])
+            self.wait_for(state, lambda value: value["host_returnable"])
+            self.assertEqual(loads(host.host_invite())["invitation"], data["invitation"])
+            self.assertTrue(loads(host.return_to_host(True))["ok"])
+            restored = self.wait_for(state, lambda value: (
+                value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
+            ))
+            self.assertTrue(restored["view"]["state"]["vehicles"]["B"]["parking_brake"])
 
     def test_android_host_and_windows_peer_complete_cargo_and_share_central_settlement(self):
         scene, simulation = build_delivery("short", ai_truck=None)

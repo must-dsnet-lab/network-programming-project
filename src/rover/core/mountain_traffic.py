@@ -514,6 +514,19 @@ class MountainTrafficSimulation:
         if vehicle.truck.speed_mps != 0.0:
             self._vehicles[vehicle_id] = replace(vehicle, truck=replace(vehicle.truck, speed_mps=0.0))
 
+    def halt_and_park(self, vehicle_id: TruckId) -> None:
+        """Stop and park a disconnected truck at its current pose."""
+        vehicle = self.vehicle(vehicle_id)
+        impact = vehicle.impact
+        moving = vehicle.truck.speed_mps != 0.0
+        rebounding = impact is not None and (impact.rebound_x_mps != 0.0 or impact.rebound_y_mps != 0.0)
+        if moving or rebounding or not vehicle.parking_brake:
+            self._vehicles[vehicle_id] = replace(
+                vehicle, parking_brake=True,
+                truck=replace(vehicle.truck, speed_mps=0.0) if moving else vehicle.truck,
+                impact=replace(impact, rebound_x_mps=0.0, rebound_y_mps=0.0) if rebounding else impact,
+            )
+
     def _check_parked_truck(self, other: TruckState, *, passing_uphill: bool = False) -> float | None:
         """Return the sheltered truck's lowest station when the through lane is clear."""
         if not self.road.bay_start_m <= other.s_m <= self.road.bay_end_m:

@@ -9,7 +9,9 @@ from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QTableWidget
 
+from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.desktop.local_network import LocalIPv4
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig
 from rover.desktop.mountain_lan_session import DeliveryLanSession
@@ -236,6 +238,145 @@ class TestTianmenAccountUi(unittest.TestCase):
             restored = connect.call_args.args[0]
         self.assertEqual(restored.login, login)
         self.assertIsNone(restored.password)
+
+    def test_started_local_driver_keeps_control_when_only_teammate_disconnects(self):
+        session = self._session()
+        _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.elapsed_s = 1.0
+        config = DeliveryLanConfig("127.0.0.1", 19477, "A", Path("ca.pem"), "room credential")
+        connection = Mock(config=config, host=None, room=None, done=Event(), feedback=Queue())
+        controls = {"A": {"connected": True, "receiving": True}, "B": {"connected": True, "receiving": True}}
+        connection.consume_snapshot.return_value = {"state": encode_delivery_snapshot(authoritative), "controls": controls}
+        session.connection = connection
+        session._poll()
+        local_input = MountainDriveInput(0.5, 0.0, 0.0)
+        controls["B"] = {"connected": False, "receiving": False, "fault_latched": True}
+        with patch.object(session.window, "_driver_input", return_value=local_input):
+            session._poll()
+
+        self.assertEqual(connection.submit_input.call_args.args[0], local_input)
+        self.assertFalse(session.window.connection_error)
+
+    def test_lost_guest_link_has_direct_reconnect_with_same_invite_and_explicit_reset(self):
+        from rover.protocol.tianmen_accounts import TianmenLogin
+
+        session = self._session()
+        session._profile = profile = Mock()
+        session._login = login = TianmenLogin(username="driver_b", token="test-token")
+        _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.elapsed_s = 1.0
+        config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("guest-ca.pem"), "room credential",
+                                   accounts=profile, username=login.username)
+        connection = Mock(config=config, host=None, room=None, done=Event(), feedback=Queue(), login_expired=False)
+        snapshot = {"state": encode_delivery_snapshot(authoritative),
+                    "controls": {seat: {"connected": True, "receiving": True} for seat in ("A", "B")}}
+        connection.consume_snapshot.return_value = snapshot
+        session.connection = connection
+        session._poll()
+        window = session.window
+        connection.done.set()
+        connection.consume_snapshot.return_value = None
+        connection.error = "房间连接已中断。"
+        session._poll()
+
+        self.assertTrue(window.reconnect_button.isVisible())
+        window.reconnect_reset.setChecked(True)
+        with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
+            window.reconnect_button.click()
+        self.assertIs(session.window, window)
+        restored = connect.call_args.args[0]
+        self.assertEqual((restored.ca_file, restored.host, restored.seat, restored.credential, restored.login),
+                         (config.ca_file, config.host, config.seat, config.credential, login))
+        self.assertTrue(restored.reset_fault)
+        connect.return_value.start.assert_called_once()
+        self.assertFalse(window.reconnect_button.isEnabled())
+        connect.return_value.done = Event()
+        connect.return_value.feedback = Queue()
+        connect.return_value.config = restored
+        connect.return_value.room = None
+        protected = {"state": snapshot["state"],
+                     "controls": {**snapshot["controls"],
+                                  "B": {"connected": True, "receiving": False, "fault_latched": True}}}
+        connect.return_value.consume_snapshot.return_value = protected
+        session._poll()
+        connect.return_value.close.assert_not_called()
+        connect.return_value.activate_input.assert_called_once()
+        connect.return_value.consume_snapshot.return_value = snapshot
+        session._poll()
+        self.assertFalse(window.reconnect_button.isVisible())
+        self.assertFalse(window.connection_error)
+
+    def test_live_guest_transport_requires_reconnect_when_host_reports_its_network_unavailable(self):
+        self._assert_live_guest_must_reconnect(pause_reason="host_network_unavailable")
+
+    def test_live_guest_transport_requires_reconnect_when_own_udp_protection_latches(self):
+        self._assert_live_guest_must_reconnect(own_fault=True)
+
+    def _assert_live_guest_must_reconnect(self, *, pause_reason=None, own_fault=False):
+        session = self._session()
+        _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.elapsed_s = 1.0
+        config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("guest-ca.pem"), "room credential")
+        connection = Mock(config=config, host=None, room=None, done=Event(), feedback=Queue(), login_expired=False)
+        controls = {seat: {"connected": True, "receiving": True} for seat in ("A", "B")}
+        snapshot = {"state": encode_delivery_snapshot(authoritative), "controls": controls}
+        connection.consume_snapshot.return_value = snapshot
+        session.connection = connection
+        session._poll()
+
+        snapshot["pause_reason"] = pause_reason
+        controls["B"].update(receiving=False, fault_latched=own_fault)
+        session._poll()
+        connection.close.assert_called_once_with(keep_room=False)
+        self.assertTrue(session.window.reconnect_button.isVisible())
+        self.assertFalse(session.window.reconnect_button.isEnabled())
+        connection.done.set()
+        session._poll()
+        self.assertTrue(session.window.reconnect_button.isEnabled())
+
+    def test_disappearing_host_bind_address_pauses_room_and_requires_manual_reconnect(self):
+        from ipaddress import IPv4Address
+        from rover.protocol.tianmen_accounts import TianmenLogin
+
+        session = self._session()
+        session._profile = profile = Mock()
+        session._login = login = TianmenLogin(username="driver_a", token="test-token")
+        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event(), lan_available=True)
+        room.set_lan_available.side_effect = lambda available: setattr(room, "lan_available", available)
+        config = DeliveryLanConfig("192.168.1.50", 19477, "A", None, "room credential",
+                                   accounts=profile, username=login.username)
+        connection = Mock(config=config, host=None, room=room, done=Event(), feedback=Queue(), login_expired=False)
+        _, authoritative = build_delivery("short", ai_truck=None)
+        authoritative.elapsed_s = 1.0
+        connection.consume_snapshot.return_value = {"state": encode_delivery_snapshot(authoritative),
+                    "controls": {seat: {"connected": True, "receiving": True} for seat in ("A", "B")}}
+        session.connection = connection
+        lan = LocalIPv4("WLAN", IPv4Address(config.host), True)
+        with patch("rover.desktop.mountain_lan_session.local_ipv4_addresses", return_value=[lan]) as addresses:
+            session._poll()
+            window = session.window
+            addresses.return_value = []
+            session._check_host_lan()
+            room.set_lan_available.assert_called_once_with(False)
+            self.assertTrue(window.reconnect_button.isVisible())
+            self.assertFalse(window.reconnect_button.isEnabled())
+            connection.close.assert_called_once_with(keep_room=True)
+            connection.done.set()
+            addresses.return_value = [lan]
+            session._check_host_lan()
+            room.set_lan_available.assert_called_with(True)
+            self.assertTrue(window.reconnect_button.isEnabled())
+            self.assertIs(session.connection, connection)
+        with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
+            window.reconnect_button.click()
+        self.assertIs(session.window, window)
+        self.assertEqual(connect.call_args.args[0].ca_file, room.ca_file)
+        self.assertEqual(len(connect.call_args.args), 1)  # Reuse the room and its listener.
+        connect.return_value.config = connect.call_args.args[0]
+        connect.return_value.room = None
+        session.close(notify=False, keep_host_room=True)
+        self.assertIn(room, session._retired_rooms)
+        room.close.assert_not_called()
 
     def test_history_queries_central_service_for_logged_in_user(self):
         from rover.protocol.tianmen_accounts import TianmenLogin

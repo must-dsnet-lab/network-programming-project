@@ -69,6 +69,58 @@ class TestMountainLanRoom(unittest.TestCase):
             self._wait_for(guest, lambda view: view["seat"] == "A")
             self.assertEqual(provision.call_args.args, (root, _HOST))
 
+    def test_local_host_keeps_tls_identity_and_udp_when_advertised_address_is_unavailable(self):
+        advertised = "192.0.2.10"
+        with TemporaryDirectory(prefix="rover-room-loopback-") as directory, ExitStack() as resources:
+            config = DeliveryLanConfig(advertised, _available_base_port(), "A", None, "owner")
+            options = DeliveryLanHost("short", "normal", Path(directory), "guest", bind_host="0.0.0.0")
+            host = DeliveryLanConnection(config, options, connection_host=_HOST)
+            resources.callback(host.close, wait=True)
+            host.start()
+            host.activate_input()
+            connected = self._wait_for(host, lambda view: view["controls"]["A"]["receiving"])
+            self.assertEqual(connected["seat"], "A")
+            self.assertEqual(host.config.host, advertised)
+
+    def test_host_lan_loss_pauses_authoritative_clock_even_if_local_sockets_survive(self):
+        with TemporaryDirectory(prefix="rover-room-lan-pause-") as directory, ExitStack() as resources:
+            port = _available_base_port()
+            host = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "A", None, "owner"),
+                                         DeliveryLanHost("short", "normal", Path(directory), "invite"))
+            resources.callback(host.room.close, wait=True)
+            resources.callback(host.close, wait=True, keep_room=True)
+            host.start()
+            self._wait_for(host, lambda view: view["seat"] == "A")
+            peer = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "B", host.ca_file, "invite"))
+            resources.callback(peer.close, wait=True)
+            peer.start()
+            host.activate_input()
+            peer.activate_input()
+            self._wait_for(host, lambda view: view["state"]["elapsed_s"] > 0.0)
+            host.request_action("park")
+            peer.request_action("park")
+            self._wait_for(host, lambda view: all(
+                not vehicle["parking_brake"] for vehicle in view["state"]["vehicles"].values()))
+
+            host.room.set_lan_available(False)
+            self.assertTrue(host.done.wait(4.0))
+            self.assertTrue(peer.done.wait(4.0))
+            reconnect = DeliveryLanConnection(replace(host.config, ca_file=host.ca_file))
+            resources.callback(reconnect.close, wait=True)
+            reconnect.start()
+            frozen = self._wait_for(reconnect, lambda view: view.get("pause_reason") == "host_network_unavailable")
+            sleep(0.16)
+            still_frozen = self._wait_for(reconnect, lambda view: view.get("pause_reason") == "host_network_unavailable")
+            self.assertEqual(still_frozen["state"]["elapsed_s"], frozen["state"]["elapsed_s"])
+            self.assertTrue(all(vehicle["parking_brake"] for vehicle in frozen["state"]["vehicles"].values()))
+
+            host.room.set_lan_available(True)
+            waiting = self._wait_for(reconnect, lambda view: view.get("pause_reason") == "drivers_disconnected")
+            self.assertEqual(waiting["state"]["elapsed_s"], frozen["state"]["elapsed_s"])
+            reconnect.activate_input()
+            resumed = self._wait_for(reconnect, lambda view: view["state"]["elapsed_s"] > frozen["state"]["elapsed_s"])
+            self.assertTrue(all(vehicle["parking_brake"] for vehicle in resumed["state"]["vehicles"].values()))
+
     def test_cancelled_room_finishes_even_before_its_listener_starts(self):
         provision = Mock(side_effect=AssertionError("cancelled room must not load certificates"))
         config = DeliveryLanConfig(_HOST, 19477, "A", None, "owner")
@@ -435,6 +487,7 @@ class TestMountainLanRoom(unittest.TestCase):
             stopped = self._wait_for(host, lambda view: not view["controls"]["B"]["connected"])
             saved = stopped["state"]["vehicles"]["B"]
             self.assertEqual(saved["truck"]["speed_mps"], 0.0)
+            self.assertTrue(saved["parking_brake"])
             self.assertFalse(stopped["controls"]["B"]["fault_latched"])
             self.assertTrue(stopped["controls"]["A"]["receiving"])
             self.assertFalse(host.room.done.is_set())
@@ -461,6 +514,7 @@ class TestMountainLanRoom(unittest.TestCase):
                 recovered = self._wait_for(host, lambda view: view["controls"]["B"]["receiving"])
                 self.assertFalse(recovered["controls"]["B"]["fault_latched"])
                 self.assertEqual(recovered["state"]["vehicles"]["B"], saved)
+                self.assertEqual(client.request_delivery_action(driver.session, "park")["outcome"], "released")
                 deadline = monotonic() + 2.0
                 while True:
                     driver.send(target)

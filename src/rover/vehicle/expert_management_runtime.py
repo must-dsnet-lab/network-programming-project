@@ -497,6 +497,7 @@ def expert_management_listener(
     control_blocked: Callable[[], bool] | None = None,
     authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
     claim_account_seat: Callable[[str], bool] | None = None,
+    reuse_address: bool = False,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
         raise ValueError("operation_timeout_s must be positive and finite")
@@ -506,7 +507,9 @@ def expert_management_listener(
         authenticate_account_ticket=authenticate_account_ticket, claim_account_seat=claim_account_seat,
     )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
-    with parallel_tls_server(cert_dir, address, runtime.serve, tcp_nodelay=True, **options) as bound_address:
+    with parallel_tls_server(
+        cert_dir, address, runtime.serve, tcp_nodelay=True, reuse_address=reuse_address, **options,
+    ) as bound_address:
         runtime.address = bound_address
         try:
             print(f"Expert management TLS listening on {bound_address}", flush=True)

@@ -46,9 +46,13 @@ class MemoryListener:
 
     def __init__(self):
         self.incoming = Queue()
+        self.socket_options = []
+
+    def setsockopt(self, level, name, value):
+        self.socket_options.append((level, name, value))
 
     def bind(self, _address):
-        pass
+        self.options_at_bind = tuple(self.socket_options)
 
     def listen(self, _backlog):
         pass
@@ -85,9 +89,9 @@ class TestParallelTlsServer(unittest.TestCase):
         self.first_handshake_saw_eof = Event()
         self.cert_dir = Path("certs")
         self.listener = MemoryListener()
-        socket_factory = self.enterContext(patch("rover.transport.parallel_tls_server.socket.socket"))
-        socket_factory.return_value = self.listener
-        socket_factory.shutdown.side_effect = lambda client, how: client.shutdown(how)
+        self.socket_factory = self.enterContext(patch("rover.transport.parallel_tls_server.socket.socket"))
+        self.socket_factory.return_value = self.listener
+        self.socket_factory.shutdown.side_effect = lambda client, how: client.shutdown(how)
         ssl_context = self.enterContext(patch("rover.transport.parallel_tls_server.ssl.SSLContext"))
         ssl_context.return_value.wrap_socket.side_effect = self.wrap_socket
 
@@ -151,6 +155,18 @@ class TestParallelTlsServer(unittest.TestCase):
             client.sendall(b"H")
             self.assertEqual(client.recv(1), b"A")
             self.assertEqual(client.server.socket_options, [(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)])
+
+    def test_address_reuse_is_opt_in_and_precedes_bind_on_posix_only(self):
+        enabled = ((socket.SOL_SOCKET, socket.SO_REUSEADDR, 1),)
+        for platform, reuse, expected in (("posix", True, enabled), ("posix", False, ()), ("nt", True, ())):
+            with self.subTest(platform=platform, reuse_address=reuse):
+                listener = MemoryListener()
+                self.socket_factory.return_value = listener
+                with (
+                    patch("rover.transport.parallel_tls_server.os_name", platform),
+                    parallel_tls_server(self.cert_dir, ("127.0.0.1", 0), lambda _tls: None, reuse_address=reuse),
+                ):
+                    self.assertEqual(listener.options_at_bind, expected)
 
     def test_when_full_third_client_does_not_take_an_active_lane(self):
         def handle_connection(tls):

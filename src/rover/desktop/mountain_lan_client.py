@@ -42,6 +42,8 @@ _AUTHORITY_ERRORS = {
     "seat_left": "该座位暂由 AI 驾驶，请通过新连接重新接还车辆。",
     "seat_not_left": "该座位已被另一名驾驶员接还。",
     "wrong_seat_session": "当前连接没有该驾驶座位的退出权限。",
+    "host_network_unavailable": "房主网络已中断，房间已暂停。",
+    "drivers_disconnected": "等待驾驶员重新连接。",
 }
 
 
@@ -87,6 +89,7 @@ class DeliveryLanHost:
     certificate_store: Path
     guest_credential: str = field(repr=False)
     certificate_provider: Callable[[Path, str], Path] | None = field(default=None, repr=False, compare=False)
+    bind_host: str | None = None
 
 
 class _LanError(ConnectionError):
@@ -212,6 +215,7 @@ class DeliveryLanRoom:
         self._stop = Event()
         self._terminal = Event()
         self._detached = Event()
+        self._lan_offline = Event()
         self._lifecycle_lock = Lock()
         self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
 
@@ -233,6 +237,16 @@ class DeliveryLanRoom:
 
     def local_driver_left(self) -> None:
         self._detached.set()
+
+    def set_lan_available(self, available: bool) -> None:
+        if available:
+            self._lan_offline.clear()
+        else:
+            self._lan_offline.set()
+
+    @property
+    def lan_available(self) -> bool:
+        return not self._lan_offline.is_set()
 
     @property
     def can_resume(self) -> bool:
@@ -276,11 +290,12 @@ class DeliveryLanRoom:
                     return None
 
             with mountain_remote_server(
-                directory, trusted, bind_host=config.host, simulation=simulation,
+                directory, trusted, bind_host=host.bind_host or config.host, simulation=simulation,
                 management_ports=(config.base_port, config.base_port + 1),
                 control_ports=(config.base_port + 2, config.base_port + 3), on_status=self._observe,
                 verify_account_ticket=verify_ticket if accounts is not None else None,
                 on_event=archive.enqueue if archive is not None else None,
+                host_network_available=lambda: self.lan_available,
             ):
                 if archive is not None:
                     assert login is not None
@@ -325,7 +340,7 @@ class DeliveryLanConnection:
     """Share fresh input and read-only snapshots with a desktop or mobile UI."""
 
     def __init__(self, config: DeliveryLanConfig, host: DeliveryLanHost | None = None,
-                 *, periodic_udp: bool = False) -> None:
+                 *, periodic_udp: bool = False, connection_host: str | None = None) -> None:
         if host is None and config.ca_file is None and config.ca_pem is None:
             raise ValueError("请选择房主发来的 CA 证书。")
         if config.accounts is not None and config.login is None and (not config.username or not config.password):
@@ -335,6 +350,7 @@ class DeliveryLanConnection:
         self._password = config.password
         self._login = config.login
         self.config = replace(config, password=None, login=None)
+        self._connection_host = connection_host or config.host
         self.host = host
         self._periodic_udp = periodic_udp
         self.room = DeliveryLanRoom(config, host) if host is not None else None
@@ -445,6 +461,8 @@ class DeliveryLanConnection:
         try:
             with ExitStack() as resources:
                 config = self.config
+                management_address = self._connection_host, config.management_address[1]
+                control_address = self._connection_host, config.control_address[1]
                 if self._stop.is_set():
                     return
                 ca_pem = config.ca_pem
@@ -472,7 +490,7 @@ class DeliveryLanConnection:
                 if self._stop.is_set():
                     return
                 client = resources.enter_context(connect_expert_management(
-                    config.management_address, ca_file=self.ca_file if ca_pem is None else None,
+                    management_address, ca_file=self.ca_file if ca_pem is None else None,
                     server_hostname=config.host, client_id=config.seat, credential=config.credential,
                     timeout_s=1.0, ca_pem=ca_pem, account_ticket=account_ticket,
                     authentication_timeout_s=8.0 if account_ticket is not None else None,
@@ -503,7 +521,7 @@ class DeliveryLanConnection:
                             if not settled:
                                 resume_grant = _require(resumed, "本车交还失败")["generation"]
                         if not settled:
-                            driver = _Driver(client, udp, config.control_address, session=session,
+                            driver = _Driver(client, udp, control_address, session=session,
                                              reset_fault=config.reset_fault, resume_grant=resume_grant)
                             if self._periodic_udp:
                                 udp_errors = resources.enter_context(self._periodic_sender(driver))
