@@ -13,7 +13,7 @@
 
 长途从山脚总站出发。中途和短途从山路上的两个站点出发，山顶工程站为三种任务共用。每趟先设一个固定会车湾，供两辆大车完成可重复的避让。历史换班与第二次会车见短路线验收记录。 [短路线换班与返程](#短路线换班与返程)
 
-**模式选择。** 「本机驾驶」支持单人开 A（AI 开 B）、单人开 B（AI 开 A），以及同机双窗。选好路线、难度和起始窗口，即可直接打开 A、B 两个驾驶窗口。返回大厅后可沿用或调整本机设置。「局域网联机」用于两台电脑各开一辆车。房主设置路线和难度，队友导入邀请文件或手动加入。 [Windows 独立包与局域网运输](#tianmen-windows-lan)
+**模式选择。** Windows 的「本机驾驶」支持单人开 A（AI 开 B）、单人开 B（AI 开 A），以及同机双窗。选好路线、难度和起始窗口，即可直接打开 A、B 两个驾驶窗口。返回大厅后可沿用或调整本机设置。「局域网联机」由两台可互访的 Windows 或 Android 设备分别驾驶 A、B。房主设置路线和难度，队友导入房间邀请。Windows 也提供手动加入入口。 [Windows 与 Android 局域网运输](#tianmen-windows-lan)
 
 **观察席（后续）。** 计划给局域网房间加入观看、求助和接手申请。确认交接时要求整车在会车湾内、车速为零、驻车制动已通过 `P` 接合，授权切换后仍保持驻车。
 
@@ -500,19 +500,32 @@ python -X utf8 -B -m examples.demo_mountain_remote --check
 一次 Windows 回环复跑中，两车同时行驶。停止发送 A 车 UDP 后，约 0.55 秒收到 A 车锁存、速度归零的遥测。B 车同期继续行驶约 0.48 m。另核对了互换车辆凭据和控制报文会被拒绝、A 车可复位后重新授权并显式使能，以及断开 A 车 TLS 时 B 车仍继续行驶。
 
 <a id="tianmen-windows-lan"></a>
+<a id="windows-独立包与局域网运输"></a>
 
-### Windows 独立包与局域网运输
+### Windows 与 Android 局域网运输
 
-解压完整的 `RoverMountainDelivery-Windows-x64.zip`，两台电脑各自双击其中的 `RoverMountainDelivery.exe`。需要指定软件绘制时可从 PowerShell 运行 `.\RoverMountainDelivery.exe --renderer software`。
+| 用户端 | 打开方式 | 驾驶与联机入口 |
+| --- | --- | --- |
+| Windows x64 | 完整解压 `RoverMountainDelivery-Windows-x64.zip`，保留 EXE 同目录的 `_internal`，双击 `RoverMountainDelivery.exe` | 「本机驾驶」可运行单人或同机双窗。「局域网联机」可创建或加入房间，并查看个人联机历史。需要软件绘制时，可运行 `.\RoverMountainDelivery.exe --renderer software`。 |
+| Android ARM64 | 安装天门山运输用户 APK，进入「天门山 · 局域网运输」 | 导入账号配置，注册后登录，可创建或导入邀请加入房间。驾驶窗口使用触屏、平面道路图和两车状态。单人、同机双窗、本机 CSV 和个人联机历史入口目前在 Windows 用户端提供。 |
 
-1. **房主。** 在大厅选「局域网联机」，然后选「创建房间」。选路线、难度、本机的局域网 IPv4、房间基准端口和本人的驾驶座位。同一个 EXE 同时运行房主的驾驶窗口和房间服务。创建后点「导出邀请文件」，把 `.rover-room` 私发给队友，再点「进入驾驶」。邀请含房主 IPv4、基准端口、队友座位及其凭据、公开 CA。房主在本机保管 CA 的签发密钥和服务器私钥，队友用邀请里的公开 CA 校验房主证书。
-2. **队友。** 两台电脑接入可互访的同一个局域网。在另一台电脑运行同一 EXE，打开「局域网联机」→「加入队友」。默认使用「邀请文件」，点「导入邀请文件」打开收到的 `.rover-room`，核对房间和座位后点「加入房间」。如选择「手动输入」，房主点「复制加入信息」和「保存公开 CA」并私发两份材料，队友填写房主 IPv4、房间基准端口、驾驶座位、座位凭据，并选择公开 CA，再点「加入房间」。这两种方式均使用房主设置的路线和难度。连接失败时可在原表单核对信息并重试。不同电脑可以使用相同的默认端口，通过各自的 IPv4 选择房间。同一电脑的房间需使用互不重叠的端口组。
-3. **运输。** A 满载上山，B 空载下山。开局驾驶窗显示「正在等待队友加入」或「正在等待队友准备就绪」，此时两车保持驻车，可关窗取消等待。房主收到两个座位各自发来的有效驾驶指令后推进运输时钟。全景、仪表和两车位置取自同一仿真。驻车与作业仍用 `P`、`L`，由房主根据车速、位置和本车状态裁决。
-4. **主动退出与结算。** 开局后关闭驾驶窗会向房间申请退出。房间服务确认后，该驾驶员返回大厅，另一端收到「队友已退出，AI 接管」提示。房间沿用这辆车的当前状态，由 AI 继续会车、行驶和装卸。原驾驶员用同一座位重新加入后，AI 在当前车位停车并接合驻车。驾驶员取得新授权后，按 `P` 解除驻车再起步。房主先退驾驶席时，天门山 EXE 继续运行，队友仍用原房间。房主可在局域网房间页点「返回我的房间」。若两人在结算前都主动退出，房间立即判负。已有结算时，两人可各自返回大厅，原结算继续有效。
-5. **断线与重连。** 管理连接断开时，房主撤销该座位的控制并使车辆停车。启用控制后连续 0.5 秒未收到有效驾驶指令会触发看门狗。开局后另一辆车仍可驾驶，其路线可能受停在路上的车辆阻挡。断线的一方可用原邀请重新加入仍在线的房间。若本车已保护锁存，加入时勾选「重连时显式复位本车」。`P` 控制驻车制动，故障锁存由超时保护自动维护，并通过显式复位解除。重新操作后才会起步。
-6. **待物理双机验收。** 用两台电脑跑完一轮短途，对照会车、两端装卸和结算。另开一轮，先让队友关窗，核对房主提示和 AI 接手，再用原邀请回到同一座位，确认 AI 停车、驻车已接合以及解除驻车后继续驾驶。交换角色后再让房主先关驾驶窗，队友确认房间继续运行，再退出以验证本轮判负。最后实际断开队友 Wi-Fi，观察单车停车、另一辆车仍可驾驶，以及重连后按需复位。
+1. **连接开发端。** 开发端在可互访的 IPv4 上启动账号服务，给两个玩家发送同一份 `tianmen-accounts.json`。Windows 在「局域网联机」的登录界面导入，Android 在大厅点「导入账号服务配置」。各自登录后再建房或加入。账号配置用于连接开发端，房间邀请用于定位房主和座位。 [三维统一账号部署](#tianmen-central-accounts)
+2. **房主建房。** 选择路线、难度、实际局域网 IPv4、房间基准端口和自己的驾驶座位。Windows 房主导出邀请后点「进入驾驶」。Android 房主进入驾驶后点「导出房间邀请」。房主私发 `.rover-room` 给队友，邀请包含房主 IPv4、基准端口、队友座位及其凭据、公开 CA。房主本机保存 CA 签发密钥和服务器私钥。
+3. **队友加入。** 导入 `.rover-room`，核对房主和座位，再点「加入房间」。Windows 也可选择「手动输入」，填写房主 IPv4、基准端口、座位、座位凭据，并选择房主私发的公开 CA。房主设置的路线和难度随实际房间同步。不同设备可以用相同的基准端口，本机同时运行的房间各用一组可用端口。
+4. **运输与结算。** 两车开局保持驻车。房主收到 A、B 各自的有效驾驶指令后启动运输计时。A 满载上山卸货，B 空载下山装货，两端从房主的同一仿真读取车辆位置、仪表、作业和结算。Windows 用 `P` 驻车、`L` 装卸，Android 使用「驻车／解除驻车」「装卸货」及触屏驾驶键。Android 点「限速」可选 6、14、24、36 或 48 km/h，默认 24 km/h。房主根据车速、位置和驻车状态裁决作业。
 
-默认端口为 A 管理 TCP 19477、B 管理 TCP 19478、A 驾驶 UDP 19479、B 驾驶 UDP 19480。管理连接使用房主的公开 CA 校验证书，房主验证座位凭据。驾驶 UDP 报文使用对应授权代次、控制窗口、序号及 HMAC。两车状态与作业回复沿各自的 TLS 连接回送。客户端先接收带路线与难度的场景快照，驾驶窗首次绘制结束后再使能控制。装卸与驻车指令在房主确认收到本车签名指令后发送。
+以基准端口 `19477` 为例，A、B 管理 TLS 分别使用 TCP `19477`、`19478`，A、B 驾驶分别使用 UDP `19479`、`19480`。客户端用公开 CA 校验房主证书，房主校验账号座位票据与邀请凭据。UDP 指令包含授权代次、控制窗口、序号和 HMAC，房主按座位裁决。客户端读取含路线和难度的场景快照，两车状态及作业回复沿各自的 TLS 连接返回。Windows 驾驶窗首次绘制后再申请控制，房主确认收到本车签名指令后才接收驻车和装卸操作。
+
+| 状态 | 车辆与房间行为 | 驾驶员操作 |
+| --- | --- | --- |
+| 开局后只有一名驾驶员断线 | 失联车停车并接合驻车，仍参与碰撞判定。在线驾驶员可以继续操控本车。有效 UDP 控制中断达到约 0.5 秒时触发看门狗。 | 恢复网络后点「重连本局」。若提示保护锁存，勾选显式复位。归还驾驶后手动解除驻车。 |
+| 房主失去局域网连接，或两席都失去有效驾驶连接 | 两车驻车，暂停仿真和运输计时。房主断网会使两席原有控制授权与签名窗口失效。 | 先恢复建房时的网络和 IPv4，再用「重连本局」返回原房间。房主地址变更后需要按新地址建房并重新发邀请。 |
+| 一名驾驶员主动退出 | 退席后 AI 接管原车，继承当前会车、驾驶和作业进度。房主退出驾驶席后可保留原房间。 | 队友用原账号和邀请重新加入，房主可点「返回我的房间」。AI 停车交还后，原驾驶员手动解除驻车。 |
+| 两名驾驶员在完成前都主动退出 | 房间以 `both_left` 结算。完成作业后再离开，保留原结算。 | 返回大厅查看记录或创建下一局。 |
+
+**Android 同端口重建。** 房主准备结束原房间时，回到大厅点「关闭自建房间」，等提示「已关闭自建房间」后再建下一局。0.3.3 新开的房间可以在正常关闭后沿用同一基准端口。升级前的 TCP 关闭状态仍由平板系统回收。如果基准端口对应四个端口中仍有一个占用，选一组可用的端口。每个新房间都生成自己的邀请。 [Android 实测与断线复测](development-roadmap.md#mountain-lan-reconnect)
+
+**验收范围。** Windows 与 Android 已有短途完整运输、对局入库、断网和返场的现场记录。复验时核对两端装卸、结算、原驾驶员返场后的驻车状态，并另开一局检查双方主动退出的结果。两台独立 Windows 及受限校园网的验收另记。 [当前交付验收](development-roadmap.md#tianmen-network-roadmap)
 
 **Windows 入站。** 天门山 EXE 的房间由房主监听，队友通过出站连接加入。早期独立车端的自动配置适用于 `RoverVehicleAdmin.exe`。运行 `RoverMountainDelivery.exe` 的电脑需要有匹配本次 EXE 完整路径、当前网络配置文件和房间端口的入站权限。使用受信任的家庭 Wi-Fi 或自有热点时，可在房主端针对本次应用放行对应 TCP 和 UDP，Windows 防火墙保持开启。更换解包路径后可重新核对规则。若后续把放行接入建房流程，可复用旧车端的规则检查、管理员授权与失败回滚，按当前三维 EXE、选中 IPv4、网络配置和本房间的四个端口建立规则。 [Windows 防火墙应用规则](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules#applications-rules)
 
@@ -556,7 +569,7 @@ $env:PYTHONPATH = Join-Path (Get-Location) 'src'
 python -m rover.vehicle.tianmen_accounts --bind 127.0.0.1 --port 19476 --data-dir local/tianmen-accounts
 ```
 
-保持账号服务窗口运行。玩家解压 Windows 独立包后双击 `RoverMountainDelivery.exe`，选择「局域网联机」。首次选择开发端生成的 `tianmen-accounts.json` 后会进入登录页，随后可以复用该配置。也可以把这份公开配置放到 EXE 同目录，双击包内的 `start_tianmen_player.cmd` 直接打开玩家端。源码验证可在仓库根目录运行下方命令。重复启动三维程序时分别使用不同账号。
+保持账号服务窗口运行。Windows 玩家解压独立包后双击 `RoverMountainDelivery.exe`，在「局域网联机」中选择开发端生成的 `tianmen-accounts.json`。后续打开登录界面可复用已导入的配置。也可以把这份配置放在 EXE 同目录，通过 `start_tianmen_player.cmd` 启动。Android 玩家在大厅导入同一份配置后登录。两席用不同账号。源码验证可在仓库根目录运行下方命令。
 
 ```powershell
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
@@ -567,7 +580,7 @@ python -m examples.demo_mountain_prototype --delivery
 1. **注册与驾驶。** 从大厅选择「局域网联机」，在独立的登录界面注册或登录。用户名以英文字母或数字开头，最多 64 个字符，可用点、横线和下划线。密码至少 12 个字符。注册后登录，才进入建房或加入页面。账号配置把两个玩家连到开发端的 TLS 服务。房主随后创建运输房间并导出 `.rover-room`，队友用邀请中的房主地址、端口和座位连到房间。房间 ID 用于开发端归档，玩家用邀请文件定位房间。房主运行两辆车的仿真并向开发端上报记录。两个驾驶窗标题显示 A/B 的用户名。
 2. **鉴权与返场。** 客户端通过配置里的公开 CA 验证账号服务，密码经 TLS 交给账号服务。登录状态保存在内存。建房、加入和返场使用本次登录申请有效期 30 秒的一次性座位票据，房主同时验证座位凭据。两名用户不能占用同一座位，同一账号在同一房间只绑定一个座位。登录过期或服务重启时，回到登录界面。
 3. **切换到双机。** 管理电脑使用实际 WLAN IPv4 启动账号服务，向两台三维客户端分发该次生成的 `tianmen-accounts.json`。玩家在联机入口选择这份配置。房主另行导出当前房间的邀请。管理电脑需要允许选定的账号服务 TCP 端口入站，三维房主按房间端口办理入站。数据库和签发私钥保留在管理电脑。
-4. **玩家查自己的记录。** 登录后的房间页面选择「我的联机记录」。客户端向开发端查询，开发端根据登录身份返回本人参与的房间和结算。用两个参赛账号和一个未参赛账号分别查看。关闭账号服务再启动后，原账号重新登录仍可查看已有记录。
+4. **玩家查自己的记录。** Windows 登录后的房间页面可选「我的联机记录」。客户端向开发端查询，开发端根据登录身份返回本人参与的房间和结算。用两个参赛账号和一个未参赛账号分别查看。关闭账号服务再启动后，原账号重新登录仍可查看已有记录。Android 参与的联机局同样由房主上报，开发端可核对相应记录。
 5. **开发端检查记录。** 在部署账号服务的电脑上，用 DB Browser 打开 `--data-dir` 内的 `accounts.sqlite3`。在「浏览数据」选 `accounts` 查账号，选 `tianmen_rooms` 查房间配置、状态和结算，选 `tianmen_room_members` 查参与者，选 `tianmen_room_events` 查开局、退席、AI 接管、断线恢复和结束事件。也可运行下方只读命令查看最近的房间记录。先结束旧版账号服务，再以原目录启动新版服务，新跑的联机局才有房间和结算记录。
 
 ```powershell
@@ -601,3 +614,78 @@ powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\open_tia
 补齐开发端脚本与自动更新 CSV 后，Windows 离屏全量回归运行 963 项，962 项通过，1 项跳过。同机验证 PowerShell 5.1 在其他目录启动实际 TLS 服务，并用 DB Browser 3.13.1 只读打开包含空格和中文的隔离数据库。新 Windows x64 包通过 ZIP 完整性校验，核对了包内 CSV 源码与当前实现一致，并从解压目录通过独立进程启动检查。
 
 加入玩家端账号配置导入和三个双击入口后，Windows 上账号、房间及本机记录专项通过 53 项。在未设置账号配置环境变量的离屏 Qt 验证中，从联机入口选择临时开发端配置后，通过真实 TLS 注册登录，重新启动后能复用配置。开发端双击入口通过跨工作目录和中文空格路径测试。新版 Windows x64 包通过 ZIP 完整性、内置源码核对和解包后独立启动检查。
+
+<a id="tianmen-preview-release"></a>
+
+### 美化前用户包发布
+
+同一预发布包含 Windows x64 ZIP 和 Android ARM64 APK。两个用户包对应同一个已合并的 Git 提交。Windows 包支持本机驾驶及局域网联机，Android 0.3.3 使用既有调试签名，供侧载测试。局域网联机由部署人员启动账号服务，每位玩家导入当场的账号配置。 [三维统一账号部署](#tianmen-central-accounts)
+
+1. 在 GitHub 已合并的 PR 页面复制合并提交 SHA。在一个干净的 Git 检出目录中执行下方命令。`$releaseCommit` 使用这个合并提交，构建、标签和 Release 说明都引用同一个 SHA。
+
+   ```powershell
+   $releaseCommit = (Read-Host '粘贴 GitHub PR 合并提交的完整 SHA').Trim()
+   $tag = 'v0.3.3-tianmen-preview'
+   if ($releaseCommit -notmatch '^[0-9a-fA-F]{40}$') { throw '请粘贴完整的合并提交 SHA。' }
+   if (git status --porcelain) { throw '请使用干净的 Git 检出目录。' }
+   git fetch origin
+   if ($LASTEXITCODE -ne 0) { throw '获取远端分支失败。' }
+   git merge-base --is-ancestor $releaseCommit origin/main
+   if ($LASTEXITCODE -ne 0) { throw '这个提交尚未进入 origin/main。' }
+   git switch --detach $releaseCommit
+   if ($LASTEXITCODE -ne 0) { throw '切换发布提交失败。' }
+   git show -s --oneline HEAD
+   ```
+
+2. 在已准备 Python 3.12 x64、PyInstaller 和 OpenSSL 3 x64 的 Windows 上构建。以下使用 `D:\RoverRelease` 存放发布文件和 Windows 构建缓存，可将 `$releaseRoot` 指向其他有空间的本机目录。构建器默认使用仓库的 `.venv` 并寻找 Git for Windows 中的 OpenSSL。也可传 `-PythonExecutable`、`-OpenSsl` 和 `-OpenSslLicense` 指定现有构建环境。`RemoteSigned` 只应用于本次启动的 PowerShell 子进程。 [Windows 构建依赖](../scripts/requirements-windows-build.txt)
+
+   ```powershell
+   $releaseRoot = Join-Path 'D:\RoverRelease' "$tag-$($releaseCommit.Substring(0, 8))"
+   $winOut = Join-Path $releaseRoot 'windows'
+   $winWork = Join-Path $releaseRoot 'windows-work'
+   $windowsZip = Join-Path $releaseRoot 'RoverMountainDelivery-Windows-x64.zip'
+   New-Item -ItemType Directory -Force -Path (Join-Path $releaseRoot 'tmp') | Out-Null
+   $env:TEMP = Join-Path $releaseRoot 'tmp'
+   $env:TMP = $env:TEMP
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\scripts\build_windows_desktop.ps1 `
+     -MountainDelivery -OutputDirectory $winOut -WorkDirectory $winWork
+   if ($LASTEXITCODE -ne 0) { throw 'Windows 用户包构建失败。' }
+   Copy-Item -LiteralPath .\scripts\start_tianmen_player.cmd -Destination (Join-Path $winOut 'RoverMountainDelivery')
+   tar.exe -a -cf $windowsZip -C $winOut RoverMountainDelivery
+   if ($LASTEXITCODE -ne 0) { throw 'Windows ZIP 创建失败。' }
+   tar.exe -tf $windowsZip | Select-String 'RoverMountainDelivery.exe|start_tianmen_player.cmd|rover-openssl/LICENSE'
+   if ($LASTEXITCODE -ne 0) { throw 'Windows ZIP 校验失败。' }
+   ```
+
+   Windows ZIP 保留整个 `RoverMountainDelivery` 目录，包含 EXE、启动脚本、`_internal` 及打包的 OpenSSL 许可证。相同输出位置若已有构建目录，换一个空的 `$winOut` 后重试。
+
+3. 用已有 Android SDK、JDK、Python 3.12、Gradle 和签名缓存构建用户 APK。下面的 D 盘目录是脚本默认示例，使用其他本机布局时可传入 `-BuildRoot`、`-AndroidSdk`、`-JavaHome`、`-Python` 或 `-Gradle`。需要覆盖安装到已有用户时，沿用上一版的构建签名密钥。
+
+   ```powershell
+   $androidBuildRoot = 'D:\Code\.codex-local\rover-android-preflight'
+   $androidApk = Join-Path $releaseRoot 'RoverTianmenDelivery-Android-ARM64-0.3.3.apk'
+   powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\examples\android_tianmen_preflight\build.ps1 `
+     -Guest -BuildRoot $androidBuildRoot
+   if ($LASTEXITCODE -ne 0) { throw 'Android 用户包构建失败。' }
+   Copy-Item -LiteralPath (Join-Path $androidBuildRoot 'RoverTianmenDelivery-Android.apk') -Destination $androidApk
+   Get-FileHash -Algorithm SHA256 -LiteralPath $windowsZip, $androidApk
+   ```
+
+4. 在干净目录解压 Windows ZIP，手动启动并验证大厅、本机驾驶和退出。在 JDK 已加入 `PATH` 的终端检查 APK 签名、包名 `org.rover.tianmen.delivery`、版本 0.3.3 和 ARM64。以下路径按本机安装的 Android SDK Build Tools 调整。在平板侧载后复验一次建房、加入、关闭和同端口重建。保留最终两个文件的 SHA-256。账号配置按实际网络单独交给玩家，房间邀请私发，数据库、私钥、签名库、座位凭据和本地启动配置留在部署或构建电脑。
+
+   ```powershell
+   $androidTools = 'D:\Code\Android_Development\sdk\build-tools\36.0.0'
+   & (Join-Path $androidTools 'aapt.exe') dump badging $androidApk | Select-String '^package:|^native-code:'
+   if ($LASTEXITCODE -ne 0) { throw 'APK 元数据检查失败。' }
+   & (Join-Path $androidTools 'apksigner.bat') verify --print-certs $androidApk
+   if ($LASTEXITCODE -ne 0) { throw 'APK 签名验证失败。' }
+   ```
+
+5. 通过验收后，推送指向该提交的标签。在仓库 **Releases → Draft a new release** 选择它，上传这两份用户文件并勾选 **This is a pre-release**，最后发布。Release 说明填写提交 SHA、两份文件的 SHA-256、账号配置获取方式、已验证范围和待验收项目。 [GitHub Release 操作](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository#creating-a-release)
+
+   ```powershell
+   git tag -a -m 'Tianmen pre-visual preview 0.3.3' $tag $releaseCommit
+   if ($LASTEXITCODE -ne 0) { throw '创建发布标签失败。' }
+   git push origin "refs/tags/$tag"
+   if ($LASTEXITCODE -ne 0) { throw '推送发布标签失败。' }
+   ```

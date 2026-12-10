@@ -381,3 +381,77 @@ demo_udp_telemetry_receiver.main()
 [实验部署](../README.md#control-outage-lab) · [验收矩阵](../README.md#advanced-acceptance-status) · [验收补充](verification.md)
 
 </details>
+
+<a id="tianmen-lan-protocol"></a>
+
+## 天门山三维联机协议与运行机制
+
+### 连接与座位认证
+
+| 通道 | 默认端口 | 运行职责 |
+| --- | --- | --- |
+| 账号服务 TCP/TLS | 开发端 `19476` | 注册、登录、签发及兑换座位票据、接收房间事件、提供个人联机记录。 |
+| 房间管理 TCP/TLS | 房主 A 座 `P`（`19477`），B 座 `P+1`（`19478`） | 座位认证、建立会话、驾驶授权及续期、签发控制窗口、驻车及装卸、退出及复位、读取三维实时快照。 |
+| 驾驶意图 UDP | 房主 A 座 `P+2`（`19479`），B 座 `P+3`（`19480`） | 当前驾驶员发送带消息认证码的驾驶意图。房主按各座位的有效授权裁决。 |
+
+`P` 是房间基准端口，允许 `1024` 至 `65532`。Windows 或 Android 玩家可创建房间，房间内的仿真由房主进程运行。开发端账号服务与房间可以部署在不同设备。三维玩家从房间 TLS 快照读取实时状态，本文上方的 [UDP 遥测](#udp-telemetry) 对应已有的二维实验链路。 [房间入口](../src/rover/desktop/mountain_lan_client.py) · [账号协议](../src/rover/protocol/tianmen_accounts.py)
+
+账号配置 `tianmen-accounts.json` 保存 `version`、`host`、`port`、`ca_pem`。房间邀请 `.rover-room` 保存 `version`、房主 IPv4 `host`、`base_port`、`seat`、座位 `credential` 及房间公开 CA `ca_pem`。两条 TLS 连接各自校验证书链和服务地址。邀请携带座位凭据，应仅发给受邀玩家。账号口令用于向账号服务注册或登录，房间私钥留在房主设备。 [账号配置与票据作用域](../src/rover/protocol/tianmen_accounts.py) · [邀请格式](../src/rover/desktop/mountain_lan_invite.py) · [TLS 连接](../src/rover/desktop/secure_connection.py)
+
+1. 玩家通过 `register_tianmen_account` 注册，通过 `login_tianmen_account` 获得登录令牌。房主用令牌与两席作用域调用 `open_tianmen_room`，登记房间编号、路线和难度。
+2. 驾驶端根据座位及邀请凭据计算作用域，调用 `issue_seat_ticket`。账号服务签发 **30 秒内可成功兑换一次**的票据。相同作用域和未过期是兑换条件。
+3. 驾驶端向对应座位的房间 TLS 连接发送 `authenticate`，包含 `client_id`、`credential`、`account_ticket`。房主核对座位凭据，并调用 `redeem_tianmen_room_seat_ticket`，让账号服务核对房间发布凭据、座位及作用域，返回已验证的用户名。`open_session` 建立驾驶会话后，房主用该用户名绑定座位。同一账号在同一房间只能占一个座位，重连需要原账号和新票据。 [账号服务](../src/rover/vehicle/tianmen_accounts.py) · [双座位验证](../src/rover/vehicle/mountain_remote.py) · [房间归档客户端](../src/rover/desktop/tianmen_room_archive_client.py)
+
+### 报文和时间参数
+
+TCP/TLS 上每条应用记录由 **4 字节大端正文长度**和 UTF-8 JSON 正文组成，正文最大 `4096` 字节。管理消息使用 `version=2`、`type`、`request_id`，回包用相同的 `request_id` 对应请求。账号操作每次通过一条 TLS 连接交换请求和 `tianmen_account_result`。房间连接则持续承载同一座位的会话，认证和建会话分别返回 `authentication_result`、`session_opened`，后续操作用 `session_id` 定位会话。 [TCP 记录边界](../src/rover/transport/tcp_records.py) · [管理报文编码](../src/rover/protocol/expert_management_codec.py) · [房间管理客户端](../src/rover/desktop/expert_management_client.py)
+
+| 房间请求 | 关键字段及作用 |
+| --- | --- |
+| `query_authority`、`acquire_authority`、`set_authority_enabled`、`renew_authority` | 查询、取得、启用和续期驾驶权限。启用和续期带 `generation`，启用成功后经 TLS 收到 `control_key`。 |
+| `issue_control_window`、`reset_control` | 用当前 `generation` 申请 `window_id` 和 `lifetime_s`。故障锁存后由独立的 `reset_control` 请求复位。 |
+| `mountain_snapshot` | 回包包含 `seat`、`state`、`controls`、`pause_reason`。`state` 包含车辆、路线、难度、累计时间和结算，`controls` 包含各席会话、有效控制、锁存、AI、离席及已验证用户名状态。 |
+| `mountain_action`、`mountain_leave`、`mountain_resume` | `action=park` 或 `cargo` 请求驻车切换或装卸。主动退出走 `mountain_leave`，重新领取已离席座位走 `mountain_resume`，其中 `reset_fault` 表示是否同时请求复位。 |
+
+驾驶 UDP 使用 `version=3`、`type=authenticated_control_command`，一个数据报承载一个 UTF-8 JSON，最大 `1200` 字节。字段包括 `session_id`、`generation`（`epoch`、`number`）、`window_id`、`seq`、`drive_input`、`mac`。`drive_input` 包含 `throttle`、`brake`、`steering`、`reverse`、`gear` 和 `forward_speed_limit_mps`。`mac` 是对其余字段排序并紧凑编码后计算的 HMAC-SHA256。UDP 逐帧发送最新意图，接收端检查完整性和时效，无逐包回执。 [控制报文编码](../src/rover/protocol/control_codec.py) · [HMAC](../src/rover/protocol/control_auth.py) · [车辆输入准入](../src/rover/vehicle/control_guard.py)
+
+| 时间参数 | 当前实现和到期行为 |
+| --- | --- |
+| 账号登录令牌 | 自签发起 `4` 小时。过期后需要重新登录，才能使用依赖令牌的账号服务操作。 |
+| 座位票据 | `30` 秒。成功兑换即消耗，每次认证或重连重新申请。 |
+| 驾驶授权租约 | `3.0` 秒。客户端每约 `1.0` 秒经 TLS 续期，期满撤销当前授权。 |
+| UDP 控制窗口 | `0.25` 秒。客户端约在有效期一半时申请下一窗口，新窗口替换旧窗口。 |
+| UDP 看门狗 | `0.5` 秒。启用后等待首个有效意图，收到后从最后一次接受重新计时。持续无有效意图时锁存，清空可执行目标。 |
+| 客户端节奏 | 正常循环约每 `0.05` 秒发送驾驶意图。独立 UDP 发送模式下约每 `0.10` 秒查询快照。界面输入超过 `0.20` 秒未刷新时，客户端改发空闲输入。 |
+
+账号服务与房主各自用单调时钟计算时效。驾驶授权的 `epoch` 对应该座位的授权状态实例，`number` 随新授予递增。房主只接受当前会话、当前授权代、当前未过期窗口且 `seq` 严格递增的有效包，并以这些包刷新看门狗。账号令牌与票据负责身份入口，授权租约负责控制权存续，控制窗口与看门狗约束单条控制的时效及输入中断时的保护。 [授权状态](../src/rover/vehicle/control_authority.py) · [授权租约](../src/rover/vehicle/expert_control.py) · [窗口](../src/rover/vehicle/control_window.py) · [看门狗](../src/rover/vehicle/control_watchdog.py)
+
+### 权威状态、掉线与重连
+
+正常开局需要两席收到有效驾驶输入。对局开始后，单席失去有效输入时，房主停车并驻车，另一名仍有效控制的驾驶员可以继续。两席都无有效真人控制时，房主暂停仿真和局内计时，状态标记为 `drivers_disconnected`。房主当前房间的局域网不可用时，状态标记为 `host_network_unavailable`，房主停住两车并撤销控制授权。恢复网络后需重新取得授权，旧授权下的驾驶指令被丢弃。驻车与装卸请求同样由房主核对座位和有效控制状态，暂停期间拒绝执行。 [房主仿真与守卫](../src/rover/vehicle/mountain_remote.py)
+
+主动退席由 `mountain_leave` 明确记录，一席退出后由 AI 代驾，两席均主动退出时房主按 `both_left` 结束并判负。仅失联的座位停在现场等待。回到房间后，普通失联座位重新申请授权，已由 AI 接替的座位先请求领回。若已触发故障锁存，驾驶员需明确请求复位且车辆处于允许复位的静止状态。重连并重新取得控制后保留驻车，驾驶员主动解除后起步。 [房间保护及接回流程](../src/rover/vehicle/mountain_remote.py) · [客户端恢复流程](../src/rover/desktop/mountain_lan_client.py)
+
+```mermaid
+sequenceDiagram
+    participant D as 驾驶端
+    participant A as Windows 账号服务
+    participant R as 权威房间
+    R->>A: TLS 登记房间
+    D->>A: TLS 登录并申请短期座位票据
+    A-->>D: 返回座位票据
+    D->>R: 房间 TLS 认证座位凭据及票据
+    R->>A: 兑换票据并确认用户名
+    D->>R: 建立会话并启用驾驶授权
+    D->>R: TLS 申请控制窗口
+    D-->>R: UDP 发送带消息认证码的驾驶意图
+    D->>R: TLS 请求实时快照
+    R-->>D: 返回权威状态
+    R->>A: TLS 按序上报座位事件和结算
+```
+
+### 中央 SQLite 与事件证据
+
+房主通过 `record_tianmen_room_event` 上报 `room_id`、`publisher_key`、`sequence`、`event`、`data`，序号从 `1` 开始。账号服务校验发布凭据，在同一数据库事务内追加事件并更新连续序号，拒绝跳号与同号不同内容。相同序号、类型和内容重复送达时返回成功。房主在收到确认前保留待同步事件，按原序号重试。关闭时仍未确认的记录会提示同步问题，待上传队列保存在房主进程内。 [有序发布](../src/rover/desktop/tianmen_room_archive_client.py) · [SQLite 归档及校验](../src/rover/vehicle/tianmen_room_archive.py)
+
+`tianmen_room_events` 保存已验证驾驶员的 `seat_state`（连接、AI、退席及锁存变化）以及 `started`、`finished`、`closed`。`tianmen_rooms` 保存房间状态和结算，无结算即关闭的房间记作 `aborted`。`tianmen_room_members` 把账号与该局座位关联，`list_tianmen_player_matches` 按登录身份筛选个人历史。中央记录可用于事后查证座位、开始和结算的变化。玩家通过活跃房间的快照获取实时坐标，断线重连沿用仍在运行的房间状态。 [账号部署及个人查询](final-mountain-transport-scenario.md#tianmen-central-accounts) · [安卓建房及复测记录](development-roadmap.md#android-tianmen-host)
