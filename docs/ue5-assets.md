@@ -34,6 +34,36 @@ Get-Item -LiteralPath "$out\Start-Tianmen-Graybox.cmd", "$out\Build\Windows\Tian
 
 记录源码版本、是否含未提交改动、是否由全新克隆构建、工具版本和测试范围。源码副本的预检与发布标签的克隆复验分开登记。
 
+<a id="ue5-isolated-upgrade"></a>
+
+### 5.9 独立副本
+
+1.2 的运行基线是 UE 5.8.4。保留原版和固定试驾入口，按 [Epic 多版本安装说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/install-unreal-engine) 将 5.9 安装到另一目录。先在单独的输出目录操作。完整车模需要先复制本机的 `Authoring/Content`，不要共享可写目录或复用旧引擎缓存。两版可在同一台机器上分别复验。
+
+```powershell
+$next = 'F:\RoverUE5\TianmenGraybox\Preflight\Engine59\Twin'
+$dash = 'F:\RoverUE5\TianmenGraybox\Preflight\CabLayout\DashboardReview'
+$build = '.\tools\tianmen_ue5\prepare_graybox.ps1'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $build -OutputRoot $next `
+    -PrepareOnly -TargetVersion 5.9 -RequireTwinTruck -DashboardInput $dash
+if ($LASTEXITCODE) { throw 'Project preparation failed' }
+```
+
+`-PrepareOnly` 仅准备源码、配置与工程描述，允许安装前指定目标版本，不能证明 UE 5.9 可打开关卡或打包。正式构建读取引擎的 `Engine/Build/Build.version`。任一现有工程描述与引擎版本不一致时先停止，换用新的输出目录。源码模板和默认引擎保留在 5.8。
+
+```powershell
+$engine59 = 'F:\Epic Games\UE_5.9'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $build -OutputRoot $next `
+    -EngineRoot $engine59 -RequireTwinTruck -DashboardInput $dash -Python $pythonPath -CompileJobs 3
+if ($LASTEXITCODE) { throw 'Check the isolated build logs' }
+$game59 = Join-Path $next 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
+& $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game59 --output "$next\Logs\Lobby"
+```
+
+无本机素材时请改用空目录并省略两条构建命令的 `-RequireTwinTruck -DashboardInput $dash`。检查两次结算与进程回收，按[性能复验](mountain-engine-migration.md#ue5-stage-results)对照同机位 2560 × 1600 行驶、会车、双屏与镜面。另查材质、碰撞与引擎告警。保留回退包，验收完成后再切换日用入口。
+
+2026-12-14 基于 `53c2a70` 复验。Windows PowerShell 下运行 `python -B -X utf8 -m unittest tests.test_tianmen_ue_build tests.test_tianmen_ue_graybox`，13 项通过。5.9 副本的两个描述文件和 683 个复制输入已检查，结果在 `Preflight/Engine59/Evidence`。5.8.4 用新构建脚本从空输出目录生成了不含私有镜片及车模的灰盒包，冒烟检查通过。离屏大厅两局均各结算一次、各运行 240.433 仿真秒并正常退出，结果在 `Preflight/Integration12/Evidence/PublicLobby`。两项检查分别覆盖工程准备和旧版引擎回归。
+
 ## 2. 源码与生成文件
 
 | 范围 | 版本管理与恢复 |

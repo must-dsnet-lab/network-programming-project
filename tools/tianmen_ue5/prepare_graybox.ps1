@@ -7,7 +7,10 @@ param(
     [int]$CompileJobs = 2,
     [string]$RenderingConfig,
     [string]$DashboardInput,
-    [switch]$RequireTwinTruck
+    [switch]$RequireTwinTruck,
+    [switch]$PrepareOnly,
+    [ValidateSet('5.8', '5.9')]
+    [string]$TargetVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,12 +20,23 @@ if ($outputPath.StartsWith($repoRoot + '\', [StringComparison]::OrdinalIgnoreCas
     throw 'Choose an output directory outside the source worktree.'
 }
 
-$engine = (Resolve-Path -LiteralPath $EngineRoot).Path
-$editorCmd = Join-Path $engine 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
-$build = Join-Path $engine 'Engine/Build/BatchFiles/Build.bat'
-$uat = Join-Path $engine 'Engine/Build/BatchFiles/RunUAT.bat'
-foreach ($engineFile in @($editorCmd, $build, $uat)) {
-    if (-not (Test-Path -LiteralPath $engineFile -PathType Leaf)) { throw "Missing Unreal tool: $engineFile" }
+if ($TargetVersion) {
+    if (-not $PrepareOnly -or $PSBoundParameters.ContainsKey('EngineRoot')) {
+        throw 'Use -TargetVersion only with -PrepareOnly and without -EngineRoot.'
+    }
+    $association = $TargetVersion
+} else {
+    $engine = (Resolve-Path -LiteralPath $EngineRoot).Path
+    $version = Get-Content -LiteralPath (Join-Path $engine 'Engine/Build/Build.version') -Raw | ConvertFrom-Json
+    $association = '{0}.{1}' -f $version.MajorVersion, $version.MinorVersion
+}
+if (-not $PrepareOnly) {
+    $editorCmd = Join-Path $engine 'Engine/Binaries/Win64/UnrealEditor-Cmd.exe'
+    $build = Join-Path $engine 'Engine/Build/BatchFiles/Build.bat'
+    $uat = Join-Path $engine 'Engine/Build/BatchFiles/RunUAT.bat'
+    foreach ($engineFile in @($editorCmd, $build, $uat)) {
+        if (-not (Test-Path -LiteralPath $engineFile -PathType Leaf)) { throw "Missing Unreal tool: $engineFile" }
+    }
 }
 
 $projectRoot = Join-Path $outputPath 'Project'
@@ -35,6 +49,19 @@ $stageRoot = Join-Path $projectRoot 'Saved/StagedBuilds/Windows'
 $buildRoot = Join-Path $outputPath 'Build'
 $project = Join-Path $projectRoot 'TianmenGraybox.uproject'
 $authoringProject = Join-Path $authoringRoot 'TianmenGraybox.uproject'
+if ($association -notin @('5.8', '5.9')) { throw "Unsupported Unreal version: $association" }
+if ($association -ne '5.8' -and $outputPath -eq 'F:\RoverUE5\TianmenGraybox') {
+    throw 'Use a separate -OutputRoot for a new engine version.'
+}
+# Reject cross-version reuse before creating files or importing any content.
+foreach ($descriptor in @($project, $authoringProject)) {
+    if (Test-Path -LiteralPath $descriptor) {
+        $existing = Get-Content -LiteralPath $descriptor -Raw | ConvertFrom-Json
+        if ($existing.EngineAssociation -ne $association) {
+            throw "Engine mismatch for $descriptor. Use a fresh -OutputRoot for UE $association."
+        }
+    }
+}
 $builder = Join-Path $PSScriptRoot 'editor/build_graybox.py'
 $dashboardBuilder = Join-Path $PSScriptRoot 'editor/build_runtime_dashboard.py'
 $map = '/Game/Tianmen/Maps/Lvl_TianmenGraybox'
@@ -71,7 +98,7 @@ function Invoke-Step {
 }
 
 New-Item -ItemType Directory -Force -Path $projectRoot, $importRoot, $logRoot, $cacheRoot, $tempRoot, $authoringRoot | Out-Null
-foreach ($entry in @('TianmenGraybox.uproject', 'Config', 'Source')) {
+foreach ($entry in @('Config', 'Source')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $entry) -Destination $projectRoot -Recurse -Force -Exclude (Split-Path $localLenses -Leaf)
 }
 if ($hasTwinTruck) {
@@ -88,7 +115,9 @@ if ($hasTwinTruck) {
 }
 # Authoring and cooking use the installed editor without loading the native game
 # module. Both projects share the name and package paths expected by the build.
-$authoringDescriptor = Get-Content -LiteralPath $project -Raw | ConvertFrom-Json
+$authoringDescriptor = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'TianmenGraybox.uproject') -Raw | ConvertFrom-Json
+$authoringDescriptor.EngineAssociation = $association
+$authoringDescriptor | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $project -Encoding ASCII
 $authoringDescriptor.PSObject.Properties.Remove('Modules')
 $authoringDescriptor | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $authoringProject -Encoding ASCII
 Copy-Item -LiteralPath (Join-Path $projectRoot 'Config') -Destination $authoringRoot -Recurse -Force
@@ -97,6 +126,10 @@ Get-Content -LiteralPath $authoringConfig |
     Where-Object { $_ -notmatch '^GlobalDefaultGameMode=' } |
     Set-Content -LiteralPath "$authoringConfig.tmp" -Encoding ASCII
 Move-Item -LiteralPath "$authoringConfig.tmp" -Destination $authoringConfig -Force
+if ($PrepareOnly) {
+    Write-Host "Prepared project files for UE $association in $outputPath. No editor or compiler was run."
+    return
+}
 
 $processSettings = @{
     'PYTHONPATH' = Join-Path $repoRoot 'src'
