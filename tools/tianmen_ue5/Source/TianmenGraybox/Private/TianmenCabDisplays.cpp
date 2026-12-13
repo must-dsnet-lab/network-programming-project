@@ -1,5 +1,6 @@
 #include "TianmenCabDisplays.h"
 #include "TianmenCabNavigationHints.h"
+#include "TianmenDeliveryLink.h"
 
 #include "Algo/BinarySearch.h"
 #include "CanvasItem.h"
@@ -290,6 +291,80 @@ FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese)
     if (Vehicle.bParked) { return bChinese ? TEXT("P 驻车") : TEXT("P PARK"); }
     if (Vehicle.bReverse) { return bChinese ? TEXT("R 倒车") : TEXT("R REVERSE"); }
     return bChinese ? TEXT("D 前进") : TEXT("D DRIVE");
+}
+
+FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese)
+{
+    const auto Label = [bChinese](const TCHAR* Chinese, const TCHAR* English)
+    {
+        return bChinese ? Chinese : English;
+    };
+    FTaskAssignmentView Task;
+    const auto& A = Frame.A;
+    const auto& B = Frame.B;
+    Task.Destination = Label(TEXT("山顶工程站"), TEXT("SUMMIT WORKSITE"));
+    Task.Cargo = A.bServiced ? Label(TEXT("已卸货"), TEXT("UNLOADED"))
+        : A.bLoaded ? Label(TEXT("满载"), TEXT("LOADED")) : Label(TEXT("空载"), TEXT("EMPTY"));
+    Task.Teammate = B.bServiced ? Label(TEXT("B 车已装货"), TEXT("B LOADED"))
+        : B.bParked ? Label(TEXT("B 车已驻车"), TEXT("B PARKED"))
+        : B.SpeedMps > 0.0 ? Label(TEXT("B 车行驶中"), TEXT("B MOVING"))
+        : Label(TEXT("B 车已停稳"), TEXT("B STOPPED"));
+    const bool bPassing = Frame.Phase == TEXT("passing");
+    const bool bReady = Frame.Phase == TEXT("ready_to_pass");
+    const bool bWaiting = Frame.Phase == TEXT("waiting");
+    const bool bMerge = Frame.Phase == TEXT("ready_to_merge");
+    const bool bYield = Frame.YieldingTruck == TEXT("A");
+    if (Frame.bDone)
+    {
+        Task.NextStep = Frame.bSuccess ? Label(TEXT("运输完成"), TEXT("DELIVERY COMPLETE"))
+            : Label(TEXT("运输失败"), TEXT("DELIVERY FAILED"));
+    }
+    else if (A.bServiced)
+    {
+        Task.NextStep = Label(TEXT("等待 B 车装货"), TEXT("WAIT FOR B TO LOAD"));
+    }
+    else if (A.bInZone)
+    {
+        if (A.SpeedMps > 0.0) { Task.NextStep = Label(TEXT("制动停车"), TEXT("BRAKE TO STOP")); }
+        else if (!A.bParked) { Task.NextStep = Label(TEXT("P 驻车"), TEXT("P PARK")); }
+        else
+        {
+            Task.NextStep = Label(TEXT("E 卸货"), TEXT("E UNLOAD"));
+            Task.bIsUnloadStep = true;
+        }
+    }
+    else if (bWaiting && bYield)
+    {
+        Task.NextStep = A.bParked ? Label(TEXT("P 松闸后入湾"), TEXT("P RELEASE AND ENTER BAY"))
+            : Label(TEXT("入湾停稳后按 P"), TEXT("STOP IN BAY AND PRESS P"));
+    }
+    else if (bWaiting && Frame.YieldingTruck == TEXT("B"))
+    {
+        Task.NextStep = Label(TEXT("湾前等 B 车入湾"), TEXT("WAIT FOR B TO ENTER BAY"));
+    }
+    else if ((bReady || bPassing) && bYield)
+    {
+        Task.NextStep = Label(TEXT("等 B 车通过"), TEXT("WAIT FOR B TO PASS"));
+    }
+    else if (bMerge && bYield)
+    {
+        Task.NextStep = A.bParked ? Label(TEXT("P 松闸后出湾"), TEXT("P RELEASE AND MERGE"))
+            : Label(TEXT("低速并回主路"), TEXT("MERGE SLOWLY"));
+    }
+    else if (A.bParked) { Task.NextStep = Label(TEXT("P 解除驻车"), TEXT("P RELEASE BRAKE")); }
+    else if (bReady || bPassing) { Task.NextStep = Label(TEXT("低速会车"), TEXT("PASS SLOWLY")); }
+    else { Task.NextStep = Label(TEXT("驶往卸货区"), TEXT("DRIVE TO UNLOAD BAY")); }
+
+    if (!Frame.bDone && !A.bServiced && !B.bServiced)
+    {
+        if (bWaiting) { Task.Teammate += Label(TEXT(" · 待会车"), TEXT(" / APPROACH")); }
+        else if (bReady) { Task.Teammate += Label(TEXT(" · 准备会车"), TEXT(" / READY TO PASS")); }
+        else if (bPassing) { Task.Teammate += Label(TEXT(" · 会车中"), TEXT(" / PASSING")); }
+        else if (bMerge) { Task.Teammate += Label(TEXT(" · 可并线"), TEXT(" / MERGE")); }
+        else if (Frame.Phase == TEXT("complete")) { Task.Teammate += Label(TEXT(" · 会车完成"), TEXT(" / PASSED")); }
+        else if (Frame.Phase == TEXT("aborted")) { Task.Teammate += Label(TEXT(" · 会车中断"), TEXT(" / ABORTED")); }
+    }
+    return Task;
 }
 
 bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,

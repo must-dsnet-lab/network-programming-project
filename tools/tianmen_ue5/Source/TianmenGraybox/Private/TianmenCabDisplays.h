@@ -4,6 +4,7 @@
 
 class UFont;
 class UTextureRenderTarget2D;
+struct FTianmenDeliveryFrame;
 
 namespace TianmenCabDisplays
 {
@@ -30,6 +31,7 @@ struct FTaskAssignmentView
 };
 
 FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);
+FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese);
 
 struct FRoadSample
 {

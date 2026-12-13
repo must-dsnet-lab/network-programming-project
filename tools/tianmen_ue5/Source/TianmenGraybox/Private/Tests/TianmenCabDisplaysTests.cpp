@@ -1,6 +1,7 @@
 #include "../TianmenCabDisplays.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
+#include "../TianmenDeliveryLink.h"
 #include "Misc/AutomationTest.h"
 
 using namespace TianmenCabDisplays;
@@ -19,6 +20,64 @@ bool FTianmenCabTaskGearLabelTest::RunTest(const FString& Parameters)
     Vehicle.bParked = true;
     TestEqual(TEXT("The parking brake takes precedence"), TaskGearLabel(Vehicle, true), FString(TEXT("P 驻车")));
     TestEqual(TEXT("The English fallback preserves the gear state"), TaskGearLabel(Vehicle, false), FString(TEXT("P PARK")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenCabDeliveryTaskTest, "Tianmen.CabScreens.DeliveryTask",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenCabDeliveryTaskTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame Frame;
+    Frame.A.bLoaded = true;
+    Frame.Phase = TEXT("waiting");
+    auto Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("Short trip destination"), Task.Destination, FString(TEXT("山顶工程站")));
+    TestEqual(TEXT("Truck A starts loaded"), Task.Cargo, FString(TEXT("满载")));
+    TestTrue(TEXT("Release the parking brake to start"), Task.NextStep.Contains(TEXT("P")));
+    Frame.A.bParked = false;
+    Frame.YieldingTruck = TEXT("A");
+    TestTrue(TEXT("A enters the bay when selected"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+    Frame.A.bParked = true;
+    Frame.Phase = TEXT("passing");
+    Frame.B.bParked = false;
+    Frame.B.SpeedMps = 2.0;
+    Task = DeliveryTask(Frame, true);
+    TestTrue(TEXT("B motion and passing phase share a line"),
+        Task.Teammate.Contains(TEXT("B 车行驶中")) && Task.Teammate.Contains(TEXT("会车中")));
+    TestFalse(TEXT("Do not advise releasing P during a pass"), Task.NextStep.Contains(TEXT("P")));
+    Frame.Phase = TEXT("ready_to_merge");
+    TestTrue(TEXT("A can leave the bay"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("出湾")));
+    Frame.YieldingTruck = TEXT("B");
+    Frame.Phase = TEXT("waiting");
+    TestTrue(TEXT("A must wait for B"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("等 B 车")));
+    Frame.Phase = TEXT("ready_to_pass");
+    TestTrue(TEXT("A can release P when B yields"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("P")));
+
+    Frame.Phase = TEXT("complete");
+    TestFalse(TEXT("Old yielding role stops applying"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("等 B 车")));
+    Frame.A.bInZone = true;
+    Frame.A.bParked = false;
+    Frame.A.SpeedMps = 0.02;
+    TestEqual(TEXT("Stop fully before offering P"), DeliveryTask(Frame, true).NextStep, FString(TEXT("制动停车")));
+    Frame.A.SpeedMps = 0.0;
+    TestEqual(TEXT("Park in the destination"), DeliveryTask(Frame, true).NextStep, FString(TEXT("P 驻车")));
+    Frame.A.bParked = true;
+    Task = DeliveryTask(Frame, true);
+    TestTrue(TEXT("Unload highlight only after parking"), Task.bIsUnloadStep && Task.NextStep == TEXT("E 卸货"));
+    Frame.A.bLoaded = false;
+    Frame.A.bServiced = true;
+    Task = DeliveryTask(Frame, true);
+    TestFalse(TEXT("Never offer unloading twice"), Task.bIsUnloadStep);
+    TestEqual(TEXT("Service complete"), Task.Cargo, FString(TEXT("已卸货")));
+    TestTrue(TEXT("Wait for teammate"), Task.NextStep.Contains(TEXT("B")));
+    Frame.B.bServiced = Frame.B.bLoaded = true;
+    Frame.bDone = Frame.bSuccess = true;
+    Task = DeliveryTask(Frame, true);
+    TestTrue(TEXT("B service is visible"), Task.Teammate.Contains(TEXT("已装货")));
+    TestEqual(TEXT("Success takes precedence"), Task.NextStep, FString(TEXT("运输完成")));
+    Frame.bSuccess = false;
+    TestEqual(TEXT("Failure and English fallback"), DeliveryTask(Frame, false).NextStep, FString(TEXT("DELIVERY FAILED")));
     return true;
 }
 

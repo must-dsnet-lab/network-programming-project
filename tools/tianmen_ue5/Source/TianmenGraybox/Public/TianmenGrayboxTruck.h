@@ -19,6 +19,9 @@ class UTextRenderComponent;
 class UTextureRenderTarget2D;
 class UMaterialInterface;
 class UFont;
+struct FTianmenDeliveryDriver;
+struct FTianmenDeliveryFrame;
+struct FTianmenDeliveryPose;
 
 namespace TianmenDrive { struct Geometry; }
 namespace TianmenCabDisplays { struct FRoute; }
@@ -46,6 +49,7 @@ public:
     bool IsInCabView() const { return bCabView; }
     bool IsInOverview() const { return bOverhead; }
     bool IsParked() const { return bParkingBrake; }
+    const FTianmenDeliveryFrame* GetDeliveryFrame() const;
     FString GetObstacle() const { return Obstacle; }
     bool HasRoadSupport() const { return bHasRoadSupport; }
     double GetImpactStrength() const { return ImpactStrength; }
@@ -67,6 +71,13 @@ private:
     static constexpr double TwinSteeringWheelLockDegrees = 720.0;
 
     void SetParkingBrake();
+    TSharedPtr<FTianmenDeliveryDriver> Delivery;
+    bool StartDelivery(ATianmenGrayboxTruck* Other);
+    void TickDelivery(float DeltaSeconds, const APlayerController& Player);
+    void ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds);
+    void QueueDeliveryAction(const TCHAR* Action);
+    void ServiceDelivery();
+    void LeaveDelivery();
     void SwitchView();
     void ToggleOverview();
     void RefreshView();

@@ -108,6 +108,45 @@ $report = Join-Path $out 'Logs\bridge.json'
 
 Python 在 `127.0.0.1` 上绑定临时 UDP 端口，用子进程环境传递端口和本次令牌。UE 以 `-NullRHI` 启动并请求 A/B 初始位置、朝向、车身尺寸、载货、驻车及任务。检查 `bridge.json` 中的 `ok`、`replies`、`exit_code` 和本次日志 `TIANMEN_BRIDGE_OK`。诊断期间仿真不前进，不接管驾驶，不访问现有房间或账号库。从大厅开局、AI 会车、全程驾驶、跨设备重连及双车结算另见[阶段路线](development-roadmap.md#tianmen-ue5-roadmap)。
 
+<a id="ue5-local-delivery"></a>
+
+### 1.2 大厅与 UE5 单机短途
+
+Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅默认查找本机 `Preflight/CabLayout` 下的试驾包。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
+
+```powershell
+$game = Join-Path $out 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
+$env:ROVER_TIANMEN_UE_GAME = $game
+& $pythonPath -B -X utf8 -m examples.demo_mountain_prototype --delivery
+```
+
+1. 选择「UE5 短途试驾」，普通难度。A 车满载从 5175 米处上山，AI 驾驶空载 B 车从 5950 米处下山。按 `P` 松闸，轻点 `Shift` 升到 6 或 14 km/h，长按降档。`W/S` 前进与倒车，`A/D` 转向，右键保舵，空格制动。`F` 切换车内外，`V` 全图，`C` 回正视角。
+2. 按任务屏提示在指定会车湾让行。先到入口的一方入湾停稳、驻车，另一方通过后再并线。整车进入山顶卸货区，先停稳，再按 `P` 驻车、`E` 卸货。等待 B 车完成山下装货，双车结算后返回大厅。此模式关闭独立试驾的传送与复位键。
+3. 按 `Esc` 或大厅的结束按钮中途退出。失焦后停车，再按 `P` 恢复。中断的对局不写成绩。已结算的对局沿用本机 SQLite 和 CSV，每局一次。此入口不访问局域网房间、账号或中央库。
+
+**状态如何同步**
+
+[大厅工作线程](../src/rover/desktop/mountain_delivery_session.py)启动一个 UE 子进程。[本机通信](../src/rover/desktop/tianmen_ue_process.py)使用独立的回环 UDP 端口和一次性会话令牌。[UE](../tools/tianmen_ue5/Source/TianmenGraybox/Private/TianmenDeliveryLink.cpp) 以 v2 输入包提交递增序号、焦点、踏板、制动、转向、限速、按钮序号和结算确认。[Python](../src/rover/core/tianmen_ue_session.py) 以 60 Hz 推进双方，返回同序号的姿态、载荷、驻车、入区、作业、会车阶段、让行车及终局状态。UE 直接应用该姿态，按回包更新车轮、货物和任务屏。驻车与作业操作重发到确认，重复包不重复执行。
+
+失焦或超过 350 ms 无有效控制即停止推进并保护停车，恢复后丢弃保护前的按钮操作。超过 5 秒失联即结束该局。大厅收到终局确认且子进程正常退出后才交付结果。下面的复验命令使用离屏 Qt、真实 UE 进程和临时历史库，自动驾驶 A 车连续两局。只在此验收模式下加速仿真，不能据此估算实际帧率或手驾表现。
+
+```powershell
+& $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --output "$out\Logs\Lobby"
+& $pythonPath -B -X utf8 -m unittest tests.test_tianmen_ue_session tests.test_tianmen_ue_process tests.test_tianmen_ue_lobby
+```
+
+**2026-12-14 本机验收**
+
+基于 `50c0566` 和本轮修改，UE 5.8.4 Win64 Development、Python 3.12.10 与 PySide6。固定试驾目录 41 个运行文件的 SHA-256 与验收包一致。原独立试驾冒烟、1.1 初始快照和 `Automation RunTests Tianmen` 的 9 项测试通过。离屏 `python -B -X utf8 -m unittest discover -s tests -t . -v` 运行 1041 项，报告 4 个跳过项。加载证书依赖、切回 Windows Qt 平台后 `tests.test_android_room_tls` 与 `tests.test_mountain_gpu_renderer` 共 9 项通过。
+
+| 检查 | 结果 |
+| --- | --- |
+| 固定目录、离屏大厅、NullRHI | 两轮各 240.433 仿真秒，等待 57.383 秒。先后完成会车、A 卸货、B 装货。两次 UE 正常退出，两轮各新增一条记录，临时库与 CSV 一致。 |
+| 输入与错误恢复 | 打包程序发出松闸、加速和模拟失焦，收到驻车且车速归零。另在行驶中终止验收子进程、取消、阻断回环消息，三次均停止且未结算。 |
+| 2560 × 1600 离屏加速回放 | 双车零碰撞、耐久均 100%。补齐任务字体后同机位复拍，“驶往卸货区”显示完整。会车阶段出现一次 VSM 非 Nanite 标记队列溢出，后续按同一路段复测实速行驶。 |
+
+本机证据保存在 `Preflight/Integration12/Evidence`，含 `FixedLobby/delivery-lobby.json`、`Stops/interruption.json`、`automation.log` 和 `render`。自动回放使用原策略驾驶 A，尚待真人验证完整短途、真实窗口切换与手动会车。此轮不包含 UE 跨设备联机。
+
 <a id="ue5-stage-results"></a>
 
 ### 0.2 性能验收与复验记录

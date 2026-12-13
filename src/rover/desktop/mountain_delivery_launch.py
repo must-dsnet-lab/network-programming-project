@@ -21,6 +21,7 @@ _STYLE = """
 QDialog { background: #142224; }
 QLabel { color: #e8eddf; }
 QLabel#modeDescription { color: #bbcdc4; }
+QLabel#ueError { color: #f0bc79; }
 QPushButton#modeChoice { padding: 12px 16px; text-align: left; font-weight: 700; }
 QPushButton#modeChoice:hover, QPushButton:checked { background: #45645b; }
 QLabel#details { color: #bbcdc4; background: #203235; padding: 11px; border-radius: 6px; }
@@ -74,19 +75,48 @@ class DeliveryLaunchDialog(QDialog):
         home_layout.addStretch(1)
         self.local_button = QPushButton("本机驾驶", objectName="modeChoice")
         self.local_button.clicked.connect(self._show_local_setup)
+        self.ue_button = QPushButton("UE5 短途试驾", objectName="modeChoice")
         self.lan_button = QPushButton("局域网联机", objectName="modeChoice")
         for button, description in (
             (self.local_button, "离线运行。单人带 AI，或在这台电脑上打开两个驾驶窗口。"),
+            (self.ue_button, "本机 · 普通难度 · 775 米。你驾驶 A 车，AI 驾驶 B 车。"),
             (self.lan_button, "两台电脑各开一辆车。一位真人创建房间，另一位加入。"),
         ):
             home_layout.addWidget(button)
             home_layout.addWidget(QLabel(description, objectName="modeDescription", wordWrap=True))
             home_layout.addSpacing(6)
+        self.ue_error = QLabel(objectName="ueError", wordWrap=True)
+        self.ue_error.setTextFormat(Qt.TextFormat.PlainText)
+        self.ue_error.hide()
+        home_layout.addWidget(self.ue_error)
         self.history_button = QPushButton("本机记录")
         self.history_button.setAutoDefault(False)
         home_layout.addWidget(self.history_button, alignment=Qt.AlignmentFlag.AlignLeft)
         home_layout.addStretch(1)
         self._pages.addWidget(self._home)
+
+        self._ue_drive = QWidget()
+        ue_layout = QVBoxLayout(self._ue_drive)
+        ue_layout.setContentsMargins(0, 0, 0, 0)
+        ue_layout.setSpacing(14)
+        ue_title = QLabel("UE5 短途试驾 · A 车上山")
+        ue_title.setFont(desktop_font(17, bold=True))
+        ue_layout.addWidget(ue_title)
+        ue_layout.addWidget(QLabel(
+            "试驾在独立窗口运行。途中在会车湾让行，到达山顶工点后停车、驻车并卸货。双车作业完成后在这里结算。",
+            objectName="modeDescription", wordWrap=True,
+        ))
+        ue_layout.addWidget(QLabel(
+            "Shift 轻点升档，长按降档\n"
+            "W 前进　S 倒车　A / D 转向　空格制动\n"
+            "P 切换驻车　E 装卸　Esc 退出试驾",
+            objectName="details", wordWrap=True,
+        ))
+        ue_layout.addStretch()
+        self.ue_stop_button = QPushButton("结束试驾并返回大厅")
+        self.ue_stop_button.setAutoDefault(False)
+        ue_layout.addWidget(self.ue_stop_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        self._pages.addWidget(self._ue_drive)
 
         self._local_setup = QWidget()
         setup_layout = QVBoxLayout(self._local_setup)
@@ -167,9 +197,17 @@ class DeliveryLaunchDialog(QDialog):
         self.continue_button.setDefault(True)
         self.route_input.setFocus()
 
+    def show_ue_drive(self) -> None:
+        self.choice = DeliveryChoice("short", "normal", "B")
+        self.local_button.setDefault(False)
+        self.ue_stop_button.setText("结束试驾并返回大厅")
+        self.ue_stop_button.setEnabled(True)
+        self._pages.setCurrentWidget(self._ue_drive)
+
     def prepare_setup(self) -> None:
         """Return to mode selection, keeping the current local form values."""
         self.choice = None
+        self.ue_error.hide()
         self._pages.setCurrentWidget(self._home)
         self.local_button.setDefault(True)
         self.local_button.setFocus()

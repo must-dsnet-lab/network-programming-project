@@ -1,14 +1,17 @@
 """Run a Tianmen lobby and present one result for each shared simulation."""
 
+from collections.abc import Callable
+import logging
 from pathlib import Path
 import sqlite3
 import sys
-from threading import Thread
+from threading import Event, Thread
 from uuid import uuid4
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, Qt, Signal
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
+from rover.core.mountain_traffic import DeliveryResult
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_delivery_result import DeliveryResultDialog
@@ -18,10 +21,12 @@ from rover.desktop.tianmen_local_history import LocalDeliveryHistory, LocalHisto
 
 class DeliverySession(QObject):
     _history_saved = Signal(str, bool, bool)
+    _ue_finished = Signal(object, object, str)
 
     def __init__(
         self, app: QApplication, *, animate: bool = True, render_backend: RenderBackend = "software",
         history_path: Path | None = None,
+        ue_runner: Callable[[Event], DeliveryResult | None] | None = None,
     ) -> None:
         super().__init__(app)
         self._app = app
@@ -29,6 +34,11 @@ class DeliverySession(QObject):
         self._render_backend = render_backend
         self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         self.launcher.accepted.connect(self._start_drive)
+        self.launcher.ue_button.clicked.connect(self._start_ue)
+        self.launcher.ue_stop_button.clicked.connect(self._stop_ue)
+        self._ue_runner = ue_runner
+        self._ue_stop: Event | None = None
+        self._ue_finished.connect(self._finish_ue, Qt.ConnectionType.QueuedConnection)
         self.launcher.lan_button.clicked.connect(self._open_lan)
         self.launcher.history_button.clicked.connect(self._show_history)
         self._lan = None
@@ -43,6 +53,59 @@ class DeliverySession(QObject):
         self._result_timer = QTimer(self)
         self._result_timer.setInterval(100)
         self._result_timer.timeout.connect(self.show_result_if_ready)
+
+    def _start_ue(self) -> None:
+        if self._ue_stop is not None or self.drive is not None or self.result_dialog is not None:
+            return
+        self.launcher.show_ue_drive()
+        self._start_history_attempt()
+        self._ue_stop = stop = Event()
+        notify = self._ue_finished
+        runner = self._ue_runner
+
+        def drive() -> None:
+            result, error = None, ""
+            try:
+                if runner is None:
+                    from rover.desktop.tianmen_ue_process import run_ue_delivery
+
+                    result = run_ue_delivery(stop)
+                else:
+                    result = runner(stop)
+            except RuntimeError as exc:
+                error = str(exc) or "无法启动 UE5 试驾。"
+            except Exception as exc:
+                # An unexpected worker failure must not strand the lobby in its active page.
+                logging.getLogger(__name__).error("UE5 delivery worker failed (%s)", type(exc).__name__)
+                error = "UE5 试驾异常中断，请重试。"
+            try:
+                notify.emit(stop, result, error)
+            except RuntimeError:
+                # The main window was closed while the UE process was exiting.
+                pass
+
+        Thread(target=drive, name="tianmen-ue-delivery", daemon=False).start()
+
+    def _stop_ue(self) -> None:
+        if self._ue_stop is not None:
+            self._ue_stop.set()
+            self.launcher.ue_stop_button.setText("正在结束试驾…")
+            self.launcher.ue_stop_button.setEnabled(False)
+
+    def _finish_ue(self, stop: Event, result: DeliveryResult | None, error: str) -> None:
+        if self._ue_stop is not stop:
+            return
+        self._ue_stop = None
+        if self.launcher.isMinimized():
+            self.launcher.showNormal()
+        if result is None:
+            self._history_match_id = None
+            self._show_lobby()
+            if error and not stop.is_set():
+                self.launcher.ue_error.setText(error)
+                self.launcher.ue_error.show()
+            return
+        self._show_result(result, self.launcher)
 
     def _open_lan(self) -> None:
         if self._lan is None:
@@ -69,13 +132,10 @@ class DeliverySession(QObject):
         self._history_match_id = uuid4().hex
         self.history_status = ""
 
-    def _save_local_result(self) -> None:
+    def _save_local_result(self, result: DeliveryResult | None) -> None:
         match_id = self._history_match_id
         choice = self.launcher.choice
-        if match_id is None or choice is None or self.drive is None or self.history_status:
-            return
-        result = self.drive.simulation.delivery_result
-        if result is None:
+        if match_id is None or choice is None or result is None or self.history_status:
             return
         self.history_status = "本机记录保存中…"
         history = self._history
@@ -153,7 +213,10 @@ class DeliverySession(QObject):
         if parent is None:
             return
         self._result_timer.stop()
-        self._save_local_result()
+        self._show_result(result, parent)
+
+    def _show_result(self, result: DeliveryResult, parent: QWidget) -> None:
+        self._save_local_result(result)
         self.result_dialog = DeliveryResultDialog(result, parent)
         if self.history_status:
             layout = self.result_dialog.layout()
@@ -167,7 +230,14 @@ class DeliverySession(QObject):
         dialog = self.result_dialog
         self.result_dialog = None
         dialog.deleteLater()
-        if dialog.action == "retry":
+        if self.drive is None:
+            # The UE child has exited. A retry needs a new process and match ID.
+            self._history_match_id = None
+            if dialog.action == "retry":
+                self._start_ue()
+            else:
+                self._show_lobby()
+        elif dialog.action == "retry":
             self.drive.reset()
             self._start_history_attempt()
             for window in self._windows():
@@ -195,7 +265,8 @@ class DeliverySession(QObject):
 
     def _close_drive(self) -> None:
         self._result_timer.stop()
-        self._save_local_result()
+        if self.drive is not None:
+            self._save_local_result(self.drive.simulation.delivery_result)
         self._history_match_id = None
         drive = self.drive
         for window in self._windows():
@@ -213,6 +284,9 @@ class DeliverySession(QObject):
             result.deleteLater()
 
     def dispose(self) -> None:
+        if self._ue_stop is not None:
+            self._ue_stop.set()
+            self._ue_stop = None
         if self._lan is not None:
             self._lan.close(wait=True, notify=False)
         self._close_result()

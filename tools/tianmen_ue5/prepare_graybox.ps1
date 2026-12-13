@@ -138,6 +138,15 @@ try {
         if (-not (Select-String -LiteralPath "$logRoot/runtime-dashboard-import.log" -SimpleMatch -Quiet 'TIANMEN_RUNTIME_DASHBOARD_ASSETS_OK')) {
             throw 'The dashboard importer did not confirm the saved meshes and materials.'
         }
+        if (Test-Path -LiteralPath (Join-Path $DashboardInput 'RuntimeMaterials/DashboardChinese.ttf')) {
+            $fontBuilder = Join-Path $PSScriptRoot 'editor/import_dashboard_font.py'
+            # The font factory requires the editor's Slate application, even with NullRHI.
+            Invoke-Step 'Refreshing the dashboard font' $editorCmd (@($authoringProject,
+                "-ExecutePythonScript=$fontBuilder", '-NoCrashDialog', "-ABSLOG=$logRoot/dashboard-font.log") + $headless)
+            if (-not (Select-String -LiteralPath "$logRoot/dashboard-font.log" -SimpleMatch -Quiet 'Tianmen dashboard Chinese font ready')) {
+                throw 'The dashboard font could not be updated. Check dashboard-font.log.'
+            }
+        }
     }
     Invoke-Step 'Compiling the Win64 game' $build @('TianmenGraybox', 'Win64', 'Development',
         "-Project=$project", "-MaxParallelActions=$CompileJobs", '-NoUBA', '-NoHotReloadFromIDE', "-Log=$buildLog")

@@ -1,0 +1,146 @@
+"""Single-player Tianmen delivery driven by the UE client, without a GUI or transport."""
+
+from math import atan, degrees, remainder, tau
+
+from rover.core.mountain_simulation import MAX_STEP_S, MountainDriveInput, TruckState
+from rover.core.mountain_traffic import BayPassingPhase, DeliveryResult, TruckId
+from rover.core.tianmen_delivery import build_delivery
+from rover.core.tianmen_scene import TIANMEN_TRUCK_TURN_RADIUS_M, TIANMEN_TRUCK_WHEELBASE_M
+
+
+_PEDAL_PRESS_PER_S = 1.4
+_SPEED_BANDS_KMH = (0, 6, 14, 24, 36, 48)
+_HOLD = MountainDriveInput(0.0, 1.0, 0.0)
+_MAX_ANGLE = atan(TIANMEN_TRUCK_WHEELBASE_M / TIANMEN_TRUCK_TURN_RADIUS_M)
+
+
+def _ai_steer(before: TruckState, after: TruckState, dt_s: float) -> float:
+    # B's pilot runs inside step() and can change the cargo state. Infer the
+    # rendered wheel angle from the actual turn rather than calling it twice.
+    distance = (before.speed_mps + after.speed_mps) * dt_s / 2
+    if distance < 1e-6 or after.speed_mps == 0:
+        return 0.0
+    delta = remainder(before.heading_rad - after.heading_rad, tau)
+    angle = atan(delta * TIANMEN_TRUCK_WHEELBASE_M / distance)
+    return max(-1.0, min(1.0, angle / _MAX_ANGLE))
+
+
+class TianmenUESession:
+    """One short delivery, with A under player control and B under the existing pilot."""
+
+    def __init__(self) -> None:
+        _, self.simulation = build_delivery("short", difficulty="normal", ai_truck="B")
+        self._pedal = 0.0
+        self._reverse_requested = False
+        self._steer = 0.0
+        self._b_steer = 0.0
+
+    @property
+    def result(self) -> DeliveryResult | None:
+        return self.simulation.delivery_result
+
+    def halt(self) -> None:
+        if self.result is None:
+            self.simulation.halt_and_park("A")
+            self._pedal = self._steer = 0.0
+            self._reverse_requested = False
+
+    def _manual_controls(
+        self, dt_s: float, throttle: float, steer: float, brake: bool, limit: int,
+    ) -> MountainDriveInput:
+        vehicle = self.simulation.vehicle("A")
+        truck = vehicle.truck
+        reverse = throttle < 0 and limit != 0
+        if throttle and truck.speed_mps > 0 and reverse != truck.reversing:
+            brake = True
+
+        # Preserve the desktop's physical pedal position when changing speed
+        # bands. Normalize within the selected range to keep full hill torque.
+        band = _SPEED_BANDS_KMH.index(limit) / (len(_SPEED_BANDS_KMH) - 1)
+        if reverse != self._reverse_requested:
+            self._pedal = 0.0
+        self._reverse_requested = reverse
+        if brake or vehicle.parking_brake:
+            self._pedal = 0.0
+        else:
+            self._pedal = min(abs(throttle) * band, self._pedal + _PEDAL_PRESS_PER_S * band * dt_s)
+
+        # UE's right turn is positive. The simulation uses left-positive
+        # steering and the same speed-dependent response as the desktop.
+        self._steer = steer
+        factor = max(0.32, 4.0 / max(4.0, truck.speed_mps))
+        return MountainDriveInput(
+            self._pedal / band if band else 0.0, float(brake), -steer * factor, reverse=reverse,
+            forward_speed_limit_mps=limit / 3.6,
+        )
+
+    def advance(
+        self, dt_s: float, *, throttle: float, steer: float, brake: bool, limit: int,
+        action: str = "", autopilot: bool = False,
+    ) -> None:
+        """Apply one input frame, normally 1/60 s. Autopilot is for headless verification."""
+        if self.result is not None:
+            return
+        if type(dt_s) not in (float, int) or not 0 < dt_s <= MAX_STEP_S:
+            raise ValueError("expected one positive simulation step")
+        if any(type(x) not in (int, float) or not -1 <= x <= 1 for x in (throttle, steer)):
+            raise ValueError("throttle and steer must be in [-1, 1]")
+        if type(limit) is not int or limit not in _SPEED_BANDS_KMH:
+            raise ValueError("unknown speed band")
+        if type(brake) is not bool or type(autopilot) is not bool or action not in ("", "park", "service"):
+            raise ValueError("invalid control or action")
+
+        sim = self.simulation
+        if action == "park":
+            sim.toggle_parking_brake("A")
+        elif action == "service":
+            sim.service_cargo("A")
+            if self.result is not None:
+                return
+
+        if autopilot:
+            controls = sim.delivery_controls("A")
+            self._pedal = 0.0
+            self._steer = -controls.steering
+        else:
+            controls = self._manual_controls(dt_s, throttle, steer, brake, limit)
+
+        before = sim.vehicle("B").truck
+        sim.step(controls, _HOLD, dt_s)
+        self._b_steer = _ai_steer(before, sim.vehicle("B").truck, dt_s)
+
+    def _vehicle_state(self, role: TruckId, steer: float) -> dict:
+        sim = self.simulation
+        vehicle = sim.vehicle(role)
+        truck = vehicle.truck
+        origin = sim.road.samples[0]
+        return {
+            "x_cm": (truck.x_m - origin.x_m) * 100,
+            "y_cm": (origin.y_m - truck.y_m) * 100,
+            "z_cm": (truck.z_m - origin.z_m) * 100,
+            "yaw_deg": degrees(remainder(-truck.heading_rad, tau)),
+            "pitch_deg": degrees(truck.pitch_rad),
+            "s_m": truck.s_m,
+            "speed_mps": truck.speed_mps,
+            "steer": steer,
+            "health": vehicle.health,
+            "reversing": truck.reversing,
+            "parked": vehicle.parking_brake,
+            "loaded": vehicle.loaded,
+            "serviced": vehicle.cargo_serviced,
+            "in_zone": sim.in_destination(role),
+        }
+
+    def snapshot(self) -> dict:
+        result = self.result
+        # An early delivery can disable bay instructions without ending the round.
+        phase = self.simulation.passing_phase or BayPassingPhase.COMPLETE
+        return {
+            "elapsed_s": self.simulation.elapsed_s,
+            "phase": phase.value,
+            "yielding_truck": self.simulation.yielding_truck or "",
+            "done": result is not None,
+            "success": result is not None and result.succeeded,
+            "a": self._vehicle_state("A", self._steer),
+            "b": self._vehicle_state("B", self._b_steer),
+        }

@@ -69,9 +69,12 @@ void ATianmenGrayboxHUD::DrawHUD()
     DrawText(Speed, FLinearColor::White, 33.0f, 27.0f, nullptr, 1.32f);
     DrawText(TEXT("W/S  drive/reverse    A/D  steer    Right mouse  hold steering    Shift  limit    P  park"),
         FLinearColor::White, 33.0f, 53.0f);
-    DrawText(TEXT("F  cab    V  full route    Left drag  orbit    C  center    Space  brake    R  reset"),
+    const bool bDelivery = Truck->GetDeliveryFrame() != nullptr;
+    DrawText(bDelivery ? TEXT("F  cab    V  full route    Left drag  orbit    C  center    Space  brake")
+        : TEXT("F  cab    V  full route    Left drag  orbit    C  center    Space  brake    R  reset"),
         FLinearColor::White, 33.0f, 76.0f);
-    DrawText(TEXT("1-3  stations    4  bay    5  summit    6  hairpin    7  guardrail    8  open valley edge"),
+    DrawText(bDelivery ? TEXT("E  service while parked at destination    Esc  return to lobby")
+        : TEXT("1-3  stations    4  bay    5  summit    6  hairpin    7  guardrail    8  open valley edge"),
         FLinearColor::White, 33.0f, 98.0f);
     if (!Truck->GetObstacle().IsEmpty())
     {
@@ -127,6 +130,22 @@ void ATianmenGrayboxGameMode::InitializeScene()
     if (Truck == nullptr)
     {
         UE_LOG(LogTemp, Error, TEXT("Graybox player has no truck pawn after scene startup"));
+    }
+    if (FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")))
+    {
+        OpenScenario(Truck, TEXT("Short"));
+        const ATargetPoint* Summit = FindMarker(TEXT("Summit"));
+        if (Truck && Truck->HasRoadSupport() && Summit)
+        {
+            FActorSpawnParameters Spawn;
+            Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+            ParkedTruck = GetWorld()->SpawnActor<ATianmenGrayboxTruck>(ATianmenGrayboxTruck::StaticClass(),
+                Summit->GetActorLocation(), Summit->GetActorRotation(), Spawn);
+            if (ParkedTruck && Truck->StartDelivery(ParkedTruck)) { return; }
+        }
+        UE_LOG(LogTemp, Error, TEXT("TIANMEN_DELIVERY_START_FAILED"));
+        FPlatformMisc::RequestExitWithStatus(false, 1);
+        return;
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("TianmenBridgeProbe")))
     {

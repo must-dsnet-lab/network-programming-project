@@ -150,15 +150,16 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 #### UE5 开发与复现
 
-`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 在开发分支先做独立试驾与本机通信验证，大厅接入、完整运输和跨端联机分开验收。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
+`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 开发分支提供独立试驾和从原大厅进入的单机短途。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
 
 | 当前工作 | 复验目标 |
 | --- | --- |
 | 0.1 源码与资产 | [从空输出目录重建灰盒](docs/ue5-assets.md#ue5-clean-build)，检查缺少本机车模时能否进入试驾。完整车模单独按[资产清单](docs/ue5-assets.md)核对。 |
 | 0.2 性能 | 以 2560 × 1600 原生渲染为主，对照相同输出下的超分辨率及 1920 × 1080。记录驾驶时的帧时间和整卡显存。[测试条件与结果](docs/mountain-engine-migration.md#ue5-stage-results) |
 | 1.1 车辆与通信 | 固定地图尺度，统一占位车和 Twin 车身判定。用短途任务验证 Python 到 UE5 的本机快照。[接入约定](docs/mountain-engine-migration.md#ue5-integration-baseline) |
+| 1.2 大厅短途 | [从大厅运行 775 米短途](docs/mountain-engine-migration.md#ue5-local-delivery)。驾驶 A 车，与 B 车 AI 会车，两端装卸后在大厅结算并重开。 |
 
-2026-12-14 本机通过无素材灰盒重建、完整驾驶室包检查及 Python 到 UE5 的短途初始状态验证。2560 × 1600 原生行驶约 29–30 FPS，稳定 60 FPS 仍是优化目标。下一步从 PySide6 大厅发起短途并持续驾驶，完成会车、装卸、结算和返回大厅。
+配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，选择「UE5 短途试驾」。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、`E` 卸货。原版「本机驾驶」和「局域网联机」继续可用。当前独立试驾基线在 2560 × 1600 原生行驶约 29–30 FPS，稳定 60 FPS 仍是优化目标。
 
 [阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
 

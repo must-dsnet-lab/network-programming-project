@@ -15,6 +15,7 @@
 #include "Misc/Parse.h"
 #include "TianmenCabDial.h"
 #include "TianmenCabDisplays.h"
+#include "TianmenDeliveryLink.h"
 #include "TianmenGrayboxGameMode.h"
 
 namespace
@@ -286,9 +287,24 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
     View.bOffRoad = TravelSupport != ETravelSupport::Road;
     View.ChineseFont = RuntimeDashboardFont;
     View.ScenarioLabel = SceneLabel(Mode ? Mode->GetScenario() : NAME_None, RuntimeDashboardFont != nullptr);
-    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d"), *View.ScenarioLabel,
-        View.SpeedKmh, View.SpeedLimitKmh, View.bParked, View.bReverse, View.bOffRoad);
-    if (RuntimeTaskState != TaskState && TianmenCabDisplays::DrawTask(this, RuntimeTaskTarget, View))
+    TianmenCabDisplays::FTaskAssignmentView Assignment;
+    if (const auto* TaskFrame = GetDeliveryFrame())
+    {
+        View.SpeedKmh = TaskFrame->A.SpeedMps * 3.6;
+        View.bParked = TaskFrame->A.bParked;
+        View.bReverse = TaskFrame->A.bReversing;
+        Assignment = TianmenCabDisplays::DeliveryTask(*TaskFrame, View.ChineseFont != nullptr);
+        if (!View.bParked && !View.SpeedLimitKmh && !TaskFrame->A.bInZone && !TaskFrame->A.bServiced
+            && !TaskFrame->bDone && View.SpeedKmh < 0.1 && TaskFrame->YieldingTruck.IsEmpty())
+        {
+            Assignment.NextStep = View.ChineseFont ? TEXT("轻点 Shift 升档") : TEXT("TAP SHIFT TO SELECT SPEED");
+        }
+    }
+    // A parking or service acknowledgement can change either truck while the driver is stopped.
+    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s"), *View.ScenarioLabel,
+        View.SpeedKmh, View.SpeedLimitKmh, View.bParked, View.bReverse, View.bOffRoad,
+        *Assignment.NextStep, *Assignment.Destination, *Assignment.Cargo, *Assignment.Teammate);
+    if (RuntimeTaskState != TaskState && TianmenCabDisplays::DrawTask(this, RuntimeTaskTarget, View, Assignment))
     {
         RuntimeTaskState = TaskState;
     }

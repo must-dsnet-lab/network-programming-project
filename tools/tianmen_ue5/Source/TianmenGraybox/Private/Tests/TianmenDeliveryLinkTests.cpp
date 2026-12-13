@@ -1,0 +1,106 @@
+#include "../TianmenDeliveryLink.h"
+
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Dom/JsonObject.h"
+#include "IPAddress.h"
+#include "Misc/AutomationTest.h"
+#include "Serialization/JsonSerializer.h"
+#include "SocketSubsystem.h"
+#include "Sockets.h"
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenDeliveryLinkTest, "Tianmen.Delivery.Loopback",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
+{
+    ISocketSubsystem* Net = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
+    if (!TestNotNull(TEXT("Socket subsystem"), Net)) { return false; }
+    auto Server = Net->CreateUniqueSocket(NAME_DGram, TEXT("DeliveryTest"), FNetworkProtocolTypes::IPv4);
+    auto Endpoint = Net->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+    Endpoint->SetLoopbackAddress();
+    Endpoint->SetPort(0);
+    if (!TestTrue(TEXT("Test server can listen"), Server && Server->Bind(*Endpoint) && Server->SetNonBlocking(true)))
+    {
+        return false;
+    }
+    Server->GetAddress(*Endpoint);
+    const FString Token = FGuid::NewGuid().ToString(EGuidFormats::Digits);
+    FTianmenDeliveryLink Client;
+    TestFalse(TEXT("Reject unconfigured port"), Client.Open(0, Token));
+    TestFalse(TEXT("Reject bad token"), Client.Open(Endpoint->GetPort(), TEXT("bad")));
+    if (!TestTrue(TEXT("Open loopback link"), Client.Open(Endpoint->GetPort(), Token))) { return false; }
+
+    auto ClientAddr = Net->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
+    FString Packet;
+    auto ReadInput = [&]() -> TSharedPtr<FJsonObject>
+    {
+        int32 Count = 0;
+        uint8 Buffer[1024];
+        TSharedPtr<FJsonObject> Input;
+        if (Server->Wait(ESocketWaitConditions::WaitForRead, FTimespan::FromSeconds(1))
+            && Server->RecvFrom(Buffer, sizeof(Buffer), Count, *ClientAddr) && Count > 0)
+        {
+            const FUTF8ToTCHAR Text(reinterpret_cast<const ANSICHAR*>(Buffer), Count);
+            Packet = FString(Text.Length(), Text.Get());
+            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Packet), Input);
+        }
+        return Input;
+    };
+    Client.Send(1.0, -0.5, false, 14, true, 1, TEXT("park"), false);
+    auto Input = ReadInput();
+    if (!TestTrue(TEXT("Received input"), Input.IsValid())) { return false; }
+    // The Python bridge rejects floating-point values even if they round to an integer.
+    TestTrue(TEXT("Integer fields are written as JSON integers"), Packet.Contains(TEXT("\"v\":2,"))
+        && Packet.Contains(TEXT("\"seq\":1,")) && Packet.Contains(TEXT("\"limit\":14,"))
+        && Packet.Contains(TEXT("\"action_id\":1,")));
+    TestEqual(TEXT("First sequence"), Input->GetIntegerField(TEXT("seq")), 1);
+    TestEqual(TEXT("Input kind"), Input->GetStringField(TEXT("kind")), FString(TEXT("input")));
+    TestEqual(TEXT("Steering"), Input->GetNumberField(TEXT("steer")), -0.5);
+    TestEqual(TEXT("Action"), Input->GetStringField(TEXT("action")), FString(TEXT("park")));
+    Client.Send(1.0, 1.0, false, 14, false, 1, TEXT(""), false);
+    Input = ReadInput();
+    if (!TestTrue(TEXT("Received focus loss"), Input.IsValid())) { return false; }
+    TestEqual(TEXT("No throttle when unfocused"), Input->GetNumberField(TEXT("throttle")), 0.0);
+    TestEqual(TEXT("No steering when unfocused"), Input->GetNumberField(TEXT("steer")), 0.0);
+    TestTrue(TEXT("Stop when unfocused"), Input->GetBoolField(TEXT("brake")));
+
+    const TCHAR* Pose = TEXT(R"({"x_cm":10,"y_cm":-2,"z_cm":3,"yaw_deg":-90,"pitch_deg":0,)")
+        TEXT(R"("s_m":5175,"speed_mps":0,"steer":0,"health":100,"reversing":false,)")
+        TEXT(R"("parked":true,"loaded":true,"serviced":false,"in_zone":false})");
+    const FString First = FString::Printf(
+        TEXT(R"({"v":2,"kind":"state","token":"%s","seq":1,"action_ack":1,"elapsed_s":0,)")
+        TEXT(R"("phase":"waiting","yielding_truck":"B","done":false,"success":false,"a":%s,"b":%s})"), *Token, Pose, Pose);
+    auto Reply = [&](FSocket& Sender, const FString& Data)
+    {
+        FTCHARToUTF8 Bytes(*Data);
+        int32 Sent = 0;
+        TestTrue(TEXT("Reply sent"), Sender.SendTo(reinterpret_cast<const uint8*>(Bytes.Get()), Bytes.Length(),
+            Sent, *ClientAddr) && Sent == Bytes.Length());
+    };
+    FTianmenDeliveryFrame Frame;
+    auto Other = Net->CreateUniqueSocket(NAME_DGram, TEXT("OtherTest"), FNetworkProtocolTypes::IPv4);
+    if (!TestTrue(TEXT("Second sender"), Other.IsValid())) { return false; }
+    Reply(*Other, First);
+    Reply(*Server, First.Replace(*Token, TEXT("wrong")));
+    Reply(*Server, First.Replace(TEXT("\"seq\":1"), TEXT("\"seq\":3")));
+    Reply(*Server, First.Replace(TEXT("\"seq\":1"), TEXT("\"seq\":1.5")));
+    Reply(*Server, First.Replace(TEXT("\"health\":100"), TEXT("\"health\":101")));
+    Reply(*Server, First.Replace(TEXT("\"steer\":0"), TEXT("\"steer\":\"0\"")));
+    Reply(*Server, First.Replace(TEXT("\"done\":false"), TEXT("\"done\":0")));
+    Reply(*Server, First.Replace(TEXT("\"yielding_truck\":\"B\""), TEXT("\"yielding_truck\":\"C\"")));
+    TestFalse(TEXT("Foreign, malformed and future replies rejected"), Client.Receive(Frame));
+    Reply(*Server, First);
+    Reply(*Server, First.Replace(TEXT("\"seq\":1"), TEXT("\"seq\":2")));
+    Reply(*Server, First);
+    if (!TestTrue(TEXT("Read newest valid reply"), Client.Receive(Frame))) { return false; }
+    TestEqual(TEXT("Latest sequence"), Frame.Seq, 2);
+    TestEqual(TEXT("Action ack"), Frame.ActionAck, 1);
+    TestEqual(TEXT("B is yielding"), Frame.YieldingTruck, FString(TEXT("B")));
+    TestEqual(TEXT("Road position"), Frame.A.RoadCm, FVector(10, -2, 3));
+    TestTrue(TEXT("Other vehicle parked"), Frame.B.bParked);
+    Reply(*Server, First);
+    TestFalse(TEXT("Replay ignored"), Client.Receive(Frame));
+    TestEqual(TEXT("No rollback on failed read"), Frame.Seq, 2);
+    return true;
+}
+#endif

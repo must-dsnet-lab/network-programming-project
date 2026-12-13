@@ -11,6 +11,7 @@
 #include "GameFramework/PlayerInput.h"
 #include "HAL/PlatformTime.h"
 #include "InputCoreTypes.h"
+#include "Misc/CommandLine.h"
 #include "TianmenDriveModel.h"
 #include "TianmenGrayboxGameMode.h"
 #include "UObject/ConstructorHelpers.h"
@@ -215,12 +216,19 @@ void ATianmenGrayboxTruck::Tick(float DeltaSeconds)
         return;
     }
     ControlKeys.AdvanceClock(FPlatformTime::Seconds());
-    StepBudget += FMath::Min(double(DeltaSeconds), 0.10);
-    while (StepBudget >= TianmenDrive::FixedStepSeconds)
+    if (Delivery)
     {
-        AdvanceDriving(TianmenDrive::FixedStepSeconds, Player->IsInputKeyDown(EKeys::W),
-            Player->IsInputKeyDown(EKeys::S), Player->IsInputKeyDown(EKeys::SpaceBar));
-        StepBudget -= TianmenDrive::FixedStepSeconds;
+        TickDelivery(DeltaSeconds, *Player);
+    }
+    else
+    {
+        StepBudget += FMath::Min(double(DeltaSeconds), 0.10);
+        while (StepBudget >= TianmenDrive::FixedStepSeconds)
+        {
+            AdvanceDriving(TianmenDrive::FixedStepSeconds, Player->IsInputKeyDown(EKeys::W),
+                Player->IsInputKeyDown(EKeys::S), Player->IsInputKeyDown(EKeys::SpaceBar));
+            StepBudget -= TianmenDrive::FixedStepSeconds;
+        }
     }
     ApplyViewMouseInput(*Player, ViewportSize());
     UpdateCamera(DeltaSeconds, false);
@@ -353,6 +361,12 @@ void ATianmenGrayboxTruck::SetupPlayerInputComponent(UInputComponent* PlayerInpu
     PlayerInputComponent->BindKey(EKeys::MouseScrollUp, IE_Pressed, this, &ThisClass::ZoomOverviewIn);
     PlayerInputComponent->BindKey(EKeys::MouseScrollDown, IE_Pressed, this, &ThisClass::ZoomOverviewOut);
     PlayerInputComponent->BindKey(EKeys::N, IE_Pressed, this, &ThisClass::ToggleNavigationFold);
+    if (FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")))
+    {
+        PlayerInputComponent->BindKey(EKeys::E, IE_Pressed, this, &ThisClass::ServiceDelivery);
+        PlayerInputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &ThisClass::LeaveDelivery);
+        return;
+    }
     PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ThisClass::ResetScenario);
     PlayerInputComponent->BindKey(EKeys::One, IE_Pressed, this, &ThisClass::TestFullRoute);
     PlayerInputComponent->BindKey(EKeys::Two, IE_Pressed, this, &ThisClass::TestMiddleStation);
@@ -366,6 +380,7 @@ void ATianmenGrayboxTruck::SetupPlayerInputComponent(UInputComponent* PlayerInpu
 
 void ATianmenGrayboxTruck::SetParkingBrake()
 {
+    if (Delivery) { QueueDeliveryAction(TEXT("park")); return; }
     bParkingBrake = !bParkingBrake;
 }
 

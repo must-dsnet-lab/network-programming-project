@@ -534,7 +534,7 @@ Windows 源码自动复跑短途 AB，在 240.6 秒仿真时间内完成会车�
 
 2026-12-14 已完成 0.1、0.2 和 1.1 的[本机检查](mountain-engine-migration.md#ue5-stage-results)。双包验证了初始状态和车辆坐标。全程手动试驾、发行版克隆复验和稳定 60 FPS 目标继续跟进。
 
-**1.2 短途联调。** 从 PySide6 大厅进入 UE5 短途，玩家控制 A 车、AI 驾驶 B 车。按 775 米路线完成固定湾会车、两端分别驻车装卸、一次结算、回到大厅和重新开局。核对失焦、UE 意外退出和连接中断后没有残留驾驶输入。保留独立试驾入口供回归。
+**1.2 短途联调。** 已通过 5.8.4 [大厅连续两局与退出保护检查](mountain-engine-migration.md#ue5-local-delivery)。从 PySide6 大厅进入 775 米短途，玩家控制 A 车、AI 驾驶 B 车。固定湾会车、两端驻车装卸、单次结算、回到大厅和重新开局已自动复验。保留独立试驾入口。真人全程驾驶和实速会车时的虚拟阴影告警仍待核对。
 
 **引擎版本评估。** 1.2 沿用 5.8.4。可先在隔离工程试用 [5.8 的 Unreal MCP](https://dev.epicgames.com/documentation/unreal-engine/unreal-mcp-in-unreal-editor?application_version=5.8)，验证 Codex 能读取所选对象和地图。短途验收后再用独立副本评估 [5.9 的编辑器工具](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-9-release-notes)，重点检查视口圈注与机位书签、CPU/GPU 分析和资产定位、材质与蓝图修改。复验构建、缓存位置、镜面与双屏、同分辨率帧时间和显存、短途全程与退出清理，再决定是否升级。编辑器代理与运行时 AI 车辆分别验收。
 
