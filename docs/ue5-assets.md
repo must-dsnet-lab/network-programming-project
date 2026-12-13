@@ -1,0 +1,65 @@
+# 天门山 UE5 源码复现与素材清单
+
+[开发路线](development-roadmap.md#tianmen-ue5-roadmap) · [运行与验收](mountain-engine-migration.md#ue5-integration-baseline) · [Git 交接规则](development-standards.md#5-gitpr-与公开范围)
+
+**复现灰盒**需要项目源码、道路数据和开发工具。**复现本机完整驾驶室**还需原车蓝图及依赖、操作台网格和材质。**玩家试玩**使用对应版本的打包文件。三者分别记录版本、依赖和验收结果。`v0.3.3-tianmen-preview` 是迁移前的运输对照版，重建 UE5 要选择包含下列源码的版本。
+
+<a id="ue5-clean-build"></a>
+
+## 1. 从独立源码副本重建灰盒
+
+在 Windows 使用 UE 5.8（本机 5.8.4）、MSVC、Windows SDK 和 Python 3.12。按照 [README](../README.md#environment-setup) 配好虚拟环境。在未复制本机资产的源码副本根目录执行。使用另一个 Python 环境时，将 `$pythonPath` 改成该环境解释器的绝对路径。
+
+```powershell
+$pythonPath = (Resolve-Path -LiteralPath '.\.venv\Scripts\python.exe').Path
+$engine = 'F:\Epic Games\UE_5.8'
+$out = Join-Path 'F:\RoverUE5\TianmenGraybox\Preflight' ('SourceCheck-' + [guid]::NewGuid().ToString('N'))
+$env:PYTHONPATH = Join-Path (Get-Location) 'src'
+& $pythonPath -X utf8 -B -m unittest tests.test_tianmen_ue_graybox -q
+if ($LASTEXITCODE -ne 0) { throw 'Route tests failed' }
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\tianmen_ue5\prepare_graybox.ps1 `
+    -Python $pythonPath -EngineRoot $engine -OutputRoot $out -CompileJobs 2
+if ($LASTEXITCODE -ne 0) { throw "Review $out\Logs" }
+Get-Item -LiteralPath "$out\Start-Tianmen-Graybox.cmd", "$out\Build\Windows\TianmenGraybox.exe"
+```
+
+使用仓库外的空目录，避免复用已有的 `Authoring/Content`、烘焙结果或编译时本地镜片数据。省略 `-RequireTwinTruck` 与 `-DashboardInput`。构建脚本在没有本机车模的情况下排除原车镜片数据，检测到旧输出残留的镜片会中止编译。机器内存吃紧时使用 `-CompileJobs 1`。固定试驾入口和本地完整工程保持原位。保留本次 `$out` 以便继续[本机通信诊断](mountain-engine-migration.md#ue5-integration-baseline)。
+
+| 核对点 | 从输出目录检查 |
+| --- | --- |
+| 路线导出 | `Import/Tianmen_FullGraybox.glb` 与同名 JSON。检查路面、地形、水系、站点、会车湾及坐标原点。 |
+| 编辑器重开关卡 | `Logs/import.log` 出现 `TIANMEN_GRAYBOX_BUILD_OK`，`Authoring/Saved/TianmenGraybox/SceneValidation.json` 的 `collision_probes.failures` 为空。 |
+| 打包与运行 | `Logs/compile.log`、`Logs/cook.log` 对应本轮构建。`Logs/smoke.log` 出现 `TIANMEN_GRAYBOX_SMOKE_OK`，脚本正常退出且归档包存在。 |
+| 实际试驾 | 手动运行该输出目录的 `Start-Tianmen-Graybox.cmd`，确认占位车、站点、临崖和发卡弯。无渲染检查不能证明镜面清晰度、帧率或驾驶手感。 |
+
+记录源码版本、是否含未提交改动、是否由全新克隆构建、工具版本和测试范围。源码副本的预检与发布标签的克隆复验分开登记。
+
+## 2. 源码与生成文件
+
+| 范围 | 版本管理与恢复 |
+| --- | --- |
+| 车辆与显示 | [C++ 模块](../tools/tianmen_ue5/Source)和[Python 核心](../src/rover/core)随源码维护。模板含 `TianmenGraybox.uproject`、`Config/`、构建规则、[编辑器脚本](../tools/tianmen_ue5/editor)和[构建脚本](../tools/tianmen_ue5/prepare_graybox.ps1)。 |
+| 地图 | [路线采样](../src/rover/core/tianmen_alignment.py)和[高程网格](../src/rover/core/tianmen_elevation.py)保留来源及署名信息。由[导出器](../examples/export_tianmen_ue_graybox.py)生成模型和清单，再由 [UE 编辑器脚本](../tools/tianmen_ue5/editor/build_graybox.py)建关。复现无需在线获取原始 GPX 或整幅高程瓦片。 |
+| 工程与关卡 | 输出中的 `Project` 用于原生模块编译与打包，`Authoring` 用于编辑、生成和烘焙。构建会刷新描述符与配置、替换带 `TianmenGrayboxGenerated` 标签的对象。自制关卡、蓝图和手工布景保存到独立资产，保留可编辑源、依赖与经过恢复测试的备份。 |
+| 暂存和发行 | 编译中间件、缓存、烘焙目录、日志、截图和性能原始数据保留在仓库外。发行包按版本单独提供，保留校验值和运行说明。账号、密钥、邀请与本机数据库不随包分发。 |
+
+## 3. 本机完整驾驶室
+
+固定试驾目录是 `F:\RoverUE5\TianmenGraybox\Preflight\CabLayout`。以下相对路径以该目录为起点。依赖记录随版本复查，涉及原车数据的文件保留在受控本机目录。公开源码与打包分发分别核对 [Twinmotion 条款](https://www.twinmotion.com/eula)及各项独立许可，分发授权待确认的素材不列入公开交付。
+
+| 来源及用途 | 必要输入与检查 |
+| --- | --- |
+| Twinmotion EU Dump Truck 空载与满载 | `Authoring/Content/Tianmen/VehicleComparison/TwinTruck/BP_TwinmotionTruck_Local.uasset` 及网格、`LibraryCloud`、`Twinmotion` 下的依赖。用[迁移脚本](../tools/tianmen_ue5/editor/copy_twin_truck_assets.py)时从已有授权的来源工程读取硬引用，目标是独立工程的 `Content`。核对该次生成的 `Saved/TwinTruckAssetMigration.json` 中的 SHA-256，清单保留在本机。 |
+| 操作台、屏幕及车身 | `DashboardReview` 下的 `RuntimeDashboardPanels.glb`、`RuntimeDashboardDisplays.glb` 和 `RuntimeBodyWithoutDash.glb`。调整后的镜座另需 `RuntimeBodyWithAdjustedMirrors.glb`。由[操作台导入器](../tools/tianmen_ue5/editor/build_runtime_dashboard.py)生成 `/Game/Tianmen/Cab/RuntimeDashboard`。离线重塑台面和调整镜座的脚本另依赖 NumPy 与本地原始网格。 |
+| 台面塑料与屏幕 | `DashboardReview/RuntimeMaterials` 内的 `TwinDashboardPlastic_BC.png`、`TwinDashboardPlastic_N.png` 和 `TwinDashboardPlastic_R.png` 取自原车 Cab04。屏幕黑底由导入器生成。保留原纹理、裁切说明及人工确认的安装数据。 |
+| 后视镜 | 源码目录 `tools/tianmen_ue5/Source/TianmenGraybox/Private` 下的 `TianmenTwinMirrorPlacement.inl` 是镜座偏移配置，和[镜座脚本](../tools/tianmen_ue5/editor/build_adjusted_twin_mirrors.py)一同维护。同目录 `TianmenTwinMirrorLensData.inl` 内含从原车提取的反射面网格，按本地资产管理。灰盒源码复验时不带该文件。 |
+| 中文字体 | `DashboardReview/RuntimeMaterials/DashboardChinese.ttf` 及同目录 `DashboardChinese-OFL.txt`，许可记录为 SIL OFL 1.1。在运行[字体导入器](../tools/tianmen_ue5/editor/import_dashboard_font.py)的编辑器进程中，将 `ROVER_TIANMEN_CAB_DASHBOARD_INPUT` 设为 `DashboardReview` 的绝对路径。核对 `DashboardChinese` 与 `DashboardChineseFace`、随包版权与许可文本、中文显示及缺字情况。未导入时可能回退到英文。 |
+| 候选车与后续素材 | [Vinish、Fuso 与 Twin 选型记录](mountain-engine-migration.md#ue5-truck-comparison)。候选模型、参考视频和截图不属于灰盒构建依赖。对新素材记录作者、来源、具体许可、署名、修改、使用位置及替代方式。Fab 素材逐项核对其实际许可，参照 [Fab 标准许可](https://www.fab.com/eula)。 |
+
+复验本机完整包时，另建独立输出目录并先备齐上述模型、材质和字体。向同一构建脚本传入 `-RequireTwinTruck` 和 `-DashboardInput`，后者指向已备齐输入的 `DashboardReview` 副本。检查 `Logs/runtime-dashboard-import.log` 的 `TIANMEN_RUNTIME_DASHBOARD_ASSETS_OK`，再查烘焙和打包日志，实拍车身、四面镜、仪表与双屏。完整包和灰盒包分别记录，不能用一份结果代替另一份。
+
+## 4. 提交前检查
+
+- 运行 `git status --short --untracked-files=all` 和 `git check-ignore -v -- <路径>`。检查新增的手工文件、原始素材、自动生成目录和源代码中内嵌的数据。`.gitignore` 仅针对已知目录与镜面提取文件，没有按 `*.uasset`、`*.umap` 或 `*.inl` 整类忽略。已跟踪文件仍需逐项核对。
+- 确认适合进入源码库的自制蓝图与关卡没有间接携带本机原件。较大的自制二进制文件按需采用 Git LFS，核对团队配额和拉取步骤。GitHub 普通 Git 推送会阻止超过 100 MiB 的文件，Release 单附件须小于 2 GiB。[仓库大文件规则](https://docs.github.com/en/repositories/working-with-files/managing-large-files/about-large-files-on-github) · [Release 限制](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases)
+- 按[仓库规范](development-standards.md)核对可公开内容。未获分发授权的原件和派生素材不得借归档、LFS 或发行包绕过核对。完成提交后，再从该版本独立检出并复跑第 1 节。

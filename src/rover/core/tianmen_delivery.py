@@ -36,6 +36,10 @@ class DeliveryRoute:
         station_m = self.end_m if worksite else self.start_m
         return station_m - _STATION_HALF_LENGTH_M, station_m + _STATION_HALF_LENGTH_M
 
+    @property
+    def bay_zone(self) -> tuple[float, float]:
+        return self.bay_center_m - _BAY_HALF_LENGTH_M, self.bay_center_m + _BAY_HALF_LENGTH_M
+
 
 DELIVERY_ROUTES = (
     DeliveryRoute("short", "短途", "上段补给站", 5175.0, 5645.0),
@@ -52,11 +56,14 @@ def build_delivery(
     if itinerary is None:
         raise ValueError(f"unknown Tianmen delivery route: {route}")
     scene = tianmen_scene(scaled_truck=True)
+    # All routes occupy the same paved surface. Only the assigned bay and
+    # mission stations change with the itinerary.
     road = replace(
         scene.road,
-        samples=tuple(_widen_station(point, itinerary.start_m) for point in scene.road.samples),
-        bay_start_m=itinerary.bay_center_m - _BAY_HALF_LENGTH_M,
-        bay_end_m=itinerary.bay_center_m + _BAY_HALF_LENGTH_M,
+        samples=tuple(_widen_station(point) for point in scene.road.samples),
+        bay_start_m=itinerary.bay_zone[0],
+        bay_end_m=itinerary.bay_zone[1],
+        other_bays_m=tuple(route.bay_zone for route in DELIVERY_ROUTES if route != itinerary),
         _bay_taper_m=_BAY_TAPER_M,
         _bay_extra_width_m=_BAY_WIDTH_M,
         guardrail_gaps_m=_VALLEY_GUARDRAIL_GAPS_M,
@@ -67,8 +74,8 @@ def build_delivery(
     )
 
 
-def _widen_station(point: RoadPoint, station_m: float) -> RoadPoint:
-    distance = abs(point.s_m - station_m) - _STATION_HALF_LENGTH_M
+def _widen_station(point: RoadPoint) -> RoadPoint:
+    distance = min(abs(point.s_m - route.start_m) for route in DELIVERY_ROUTES) - _STATION_HALF_LENGTH_M
     weight = max(0.0, min(1.0, 1.0 - distance / _STATION_TAPER_M))
     blend = weight * weight * (3.0 - 2.0 * weight)
     return replace(point, width_m=point.width_m + max(0.0, _STATION_WIDTH_M - point.width_m) * blend)

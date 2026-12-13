@@ -29,6 +29,7 @@ from rover.core.mountain_simulation import (
     _vehicle_clearance,
 )
 from rover.core.tianmen_scene import (
+    TIANMEN_TRUCK,
     TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M,
     TIANMEN_TRUCK_TURN_RADIUS_M,
     TIANMEN_TRUCK_WHEELBASE_M,
@@ -177,19 +178,17 @@ class MountainTrafficSimulation:
         if self.delivery is not None:
             a_station_m, b_station_m = self.delivery.start_m, self.delivery.end_m
         lateral_m = PLAYER_LATERAL_M if self.delivery is None else 0.0
+        body = LARGE_TRUCK if self.delivery is None else TIANMEN_TRUCK
         impact = ImpactState() if self.delivery is not None else None
         self._vehicles = {
             "A": TrafficVehicle(
-                _at_road_point(self.road.at(a_station_m), lateral_m, LARGE_TRUCK),
+                _at_road_point(self.road.at(a_station_m), lateral_m, body),
                 loaded=True,
                 parking_brake=self.transport_demo,
                 impact=impact,
             ),
             "B": TrafficVehicle(
-                _at_road_point(
-                    self.road.at(b_station_m), -lateral_m,
-                    LARGE_TRUCK, reverse=True,
-                ),
+                _at_road_point(self.road.at(b_station_m), -lateral_m, body, reverse=True),
                 loaded=False,
                 parking_brake=self.transport_demo,
                 impact=impact,
@@ -542,13 +541,14 @@ class MountainTrafficSimulation:
 
         # Sample the passing truck's footprint along the through lane. The extra
         # margin covers half a sample interval and the turn at the approach.
-        reach_m = LARGE_TRUCK.length_m / 2 + AI_PASS_CLEARANCE_M
+        body = self.vehicle("A" if passing_uphill else "B").truck.dimensions
+        reach_m = body.length_m / 2 + AI_PASS_CLEARANCE_M
         start_m = lower_m - reach_m
         span_m = upper_m - lower_m + 2 * reach_m
         sample_count = ceil(span_m / AI_PASS_SAMPLE_M)
         for index in range(sample_count + 1):
             station_m = start_m + index * span_m / sample_count
-            passing = _at_road_point(self.road.at(station_m), -PLAYER_LATERAL_M, LARGE_TRUCK, reverse=not passing_uphill)
+            passing = _at_road_point(self.road.at(station_m), -PLAYER_LATERAL_M, body, reverse=not passing_uphill)
             if _vehicle_clearance(_footprint(passing), footprint) < AI_PASS_CLEARANCE_M + AI_PASS_INTERSAMPLE_MARGIN_M:
                 return None
         return lower_m
@@ -694,7 +694,12 @@ class MountainTrafficSimulation:
 
         stop_station = self._delivery_stop_station(vehicle_id, truck.s_m, mission_stop)
         room = direction * (stop_station - truck.s_m) - 1.0
-        if room <= 0.0 and truck.speed_mps == 0.0:
+        # On a grade the truck can stop just short of the planned bay centre.
+        # Do not chase that target once the other driver has been cleared.
+        hold_for_pass = vehicle_id == self.yielding_truck and self.passing_phase in (
+            BayPassingPhase.READY_TO_PASS, BayPassingPhase.PASSING,
+        )
+        if (room <= 0.0 or hold_for_pass) and truck.speed_mps == 0.0:
             if not vehicle.parking_brake:
                 self.toggle_parking_brake(vehicle_id)
             return stopped
@@ -733,7 +738,7 @@ class MountainTrafficSimulation:
         ):
             return (self.road.bay_start_m + self.road.bay_end_m) / 2
         if vehicle_id != self.yielding_truck and phase is BayPassingPhase.WAITING:
-            margin = LARGE_TRUCK.length_m / 2 + 5.0
+            margin = self.vehicle(vehicle_id).truck.dimensions.length_m / 2 + 5.0
             if vehicle_id == "A" and station_m <= self.road.bay_start_m:
                 return self.road.bay_start_m - margin
             if vehicle_id == "B" and station_m >= self.road.bay_end_m:
@@ -781,7 +786,8 @@ class MountainTrafficSimulation:
         if a.collision or b.collision:
             self.passing_phase = BayPassingPhase.ABORTED
             return
-        if phase is BayPassingPhase.WAITING and a.truck.s_m - b.truck.s_m > LARGE_TRUCK.length_m:
+        nose_to_tail = (a.truck.dimensions.length_m + b.truck.dimensions.length_m) / 2
+        if phase is BayPassingPhase.WAITING and a.truck.s_m - b.truck.s_m > nose_to_tail:
             a_tail = min(corner.point.s_m for corner in self._project_corners(a.truck))
             b_tail = max(corner.point.s_m for corner in self._project_corners(b.truck))
             if a_tail > b_tail + 1.0:

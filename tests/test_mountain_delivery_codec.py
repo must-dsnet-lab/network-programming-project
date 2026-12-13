@@ -67,6 +67,26 @@ class TestMountainDeliveryCodec(unittest.TestCase):
             apply_delivery_snapshot(view, broken)
         self.assertEqual(encode_delivery_snapshot(view), before)
 
+    def test_replica_preserves_old_and_new_host_dimensions_and_rejects_invalid_footprints(self):
+        _, view = build_delivery("short", ai_truck=None)
+        state = encode_delivery_snapshot(view)
+        for length, width in ((9.243, 2.60), (8.557013511657715, 2.53940486907959)):
+            for vehicle in state["vehicles"].values():
+                vehicle["truck"]["dimensions"] = {"length_m": length, "width_m": width}
+            apply_delivery_snapshot(view, state)
+            for seat in ("A", "B"):
+                body = view.vehicle(seat).truck.dimensions
+                self.assertAlmostEqual(body.length_m, length)
+                self.assertAlmostEqual(body.width_m, width)
+        truck = state["vehicles"]["A"]["truck"]
+        for invalid_width in (float("nan"), 7.0):
+            truck["dimensions"]["width_m"] = invalid_width
+            with self.assertRaises(ValueError):
+                apply_delivery_snapshot(view, state)
+        del truck["dimensions"]
+        apply_delivery_snapshot(view, state)
+        self.assertEqual(view.vehicle("A").truck.dimensions.length_m, 9.243)
+
     def test_finished_snapshot_fits_tls_record_after_many_shallow_guardrail_hits(self):
         _, sim = build_delivery("long", "easy", ai_truck=None)
         for i in range(65):

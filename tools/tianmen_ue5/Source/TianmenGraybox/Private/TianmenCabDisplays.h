@@ -1,0 +1,68 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+class UFont;
+class UTextureRenderTarget2D;
+
+namespace TianmenCabDisplays
+{
+struct FVehicleView
+{
+    FVector LocationCm = FVector::ZeroVector;
+    double HeadingDegrees = 0.0;
+    double SpeedKmh = 0.0;
+    int32 SpeedLimitKmh = 0;
+    bool bParked = false;
+    bool bReverse = false;
+    bool bOffRoad = false;
+    FString ScenarioLabel;
+    UFont* ChineseFont = nullptr;
+};
+
+struct FTaskAssignmentView
+{
+    FString NextStep;
+    FString Destination;
+    FString Cargo;
+    FString Teammate;
+    bool bIsUnloadStep = false;
+};
+
+FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);
+
+struct FRoadSample
+{
+    double ChainageM;
+    FVector LocationCm;
+};
+
+struct FStation
+{
+    FString Id;
+    FString Name;
+    FVector LocationCm;
+};
+
+struct FParkingBay
+{
+    double StartM;
+    double EndM;
+};
+
+struct FRoute
+{
+    TArray<FRoadSample> Samples;
+    TArray<FStation> Stations;
+    TArray<FParkingBay> Bays;
+};
+
+bool ParseRouteJson(const FString& Source, FRoute& OutRoute);
+bool LoadRoute(FRoute& OutRoute);
+FVector2D ProjectRelativeCm(const FVector& PointCm, const FVector& VehicleCm, const FVector2D& Forward);
+double FindNearestRoadChainageM(const FRoute& Route, const FVector& LocationCm);
+bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
+    const FTaskAssignmentView& Assignment = {});
+bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
+    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm);
+}

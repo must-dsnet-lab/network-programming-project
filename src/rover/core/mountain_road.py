@@ -49,6 +49,8 @@ class MountainRoad:
     apron_extension_m: float = 0.0
     apron_taper_m: float = 0.0
     guardrail_gaps_m: tuple[tuple[float, float], ...] = ()
+    # Physical pullouts that are not the meeting point assigned to this trip.
+    other_bays_m: tuple[tuple[float, float], ...] = ()
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
     _projection_blocks: tuple[tuple[float, float, float, float, tuple[tuple[RoadPoint, RoadPoint], ...]], ...] = field(
         init=False, repr=False,
@@ -136,11 +138,16 @@ class MountainRoad:
         return RoadProjection(point, lateral_m)
 
     def bounds(self, s_m: float) -> tuple[float, float]:
-        """Return signed right and left road edges, including the outer bay."""
+        """Return signed right and left road edges, including all outer bays."""
         point = self.at(s_m)
         half_width_m = point.width_m / 2.0
-        widening = _ramp(point.s_m, self.bay_start_m - self._bay_taper_m, self.bay_start_m)
-        widening -= _ramp(point.s_m, self.bay_end_m, self.bay_end_m + self._bay_taper_m)
+        start, end = self.bay_start_m, self.bay_end_m
+        for other_start, other_end in self.other_bays_m:
+            if other_start - self._bay_taper_m < point.s_m < other_end + self._bay_taper_m:
+                start, end = other_start, other_end
+                break
+        widening = _ramp(point.s_m, start - self._bay_taper_m, start)
+        widening -= _ramp(point.s_m, end, end + self._bay_taper_m)
         return -half_width_m - self._bay_extra_width_m * widening, half_width_m
 
     def has_guardrail(self, s_m: float) -> bool:

@@ -4,6 +4,8 @@
 
 [README 与当前待办](../README.md) · [开发路线与任务](development-roadmap.md) · [高级版运行函数索引](runtime-reference.md) · [验收补充](verification.md)
 
+天门山引擎版的工程入口、生成边界、素材复用和画质验收见 [UE5 开发规范](mountain-engine-migration.md#ue5-development-workflow)。
+
 ## 1. 开工与分工
 
 - 写清任务、目标行为、依赖、允许修改的范围和通过条件，记录当前分支及基线提交。先检查已有改动、冲突中的 PR、相关测试和实际入口，再决定是在现有模块补齐还是单独分支试验。

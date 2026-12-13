@@ -27,7 +27,7 @@ class TestTianmenCoach(unittest.TestCase):
 
         coach = self.scene.driving_simulation()
         truck = truck_scene.driving_simulation()
-        for sim, length, width in ((coach, 7.045, 2.05), (truck, 9.243, 2.60)):
+        for sim, length, width in ((coach, 7.045, 2.05), (truck, 8.557013511657715, 2.53940486907959)):
             corners = _footprint(sim.truck)
             self.assertAlmostEqual(hypot(corners[0][0] - corners[1][0], corners[0][1] - corners[1][1]), length)
             self.assertAlmostEqual(hypot(corners[1][0] - corners[2][0], corners[1][1] - corners[2][1]), width)

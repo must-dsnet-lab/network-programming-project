@@ -2,7 +2,7 @@
 
 Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Windows 与 Android 双车运输。玩家可以在一台 Windows 电脑上与 AI 驾驶，或在可互访的局域网里分别驾驶 A、B 两车。
 
-[当前三维版](#tianmen-preview) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
+[当前三维版](#tianmen-preview) · [UE5 开发与复现](#tianmen-ue5) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
 
 <a id="tianmen-preview"></a>
 
@@ -146,11 +146,36 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 项目负责人确认本机基本流程和驾驶体验。引擎迁移基线版本已自动复跑短途单人 A、单人 B、AB，以及中途和长途 AB，并验证两车分别先到会车湾、B 先到站独立装货。当时 Python 3.12、Qt 离屏的全量回归共 856 项通过。此后 PySide6 继续开发正式运输、GPU 和跨端联机。 [引擎迁移基线](docs/mountain-engine-migration.md) · [联机阶段的新证据](docs/verification.md#tianmen-previsual-verification)
 
+<a id="tianmen-ue5"></a>
+
+#### UE5 开发与复现
+
+`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 在开发分支先做独立试驾与本机通信验证，大厅接入、完整运输和跨端联机分开验收。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
+
+| 当前工作 | 复验目标 |
+| --- | --- |
+| 0.1 源码与资产 | [从空输出目录重建灰盒](docs/ue5-assets.md#ue5-clean-build)，检查缺少本机车模时能否进入试驾。完整车模单独按[资产清单](docs/ue5-assets.md)核对。 |
+| 0.2 性能 | 以 2560 × 1600 原生渲染为主，对照相同输出下的超分辨率及 1920 × 1080。记录驾驶时的帧时间和整卡显存。[测试条件与结果](docs/mountain-engine-migration.md#ue5-stage-results) |
+| 1.1 车辆与通信 | 固定地图尺度，统一占位车和 Twin 车身判定。用短途任务验证 Python 到 UE5 的本机快照。[接入约定](docs/mountain-engine-migration.md#ue5-integration-baseline) |
+
+2026-12-14 本机通过无素材灰盒重建、完整驾驶室包检查及 Python 到 UE5 的短途初始状态验证。2560 × 1600 原生行驶约 29–30 FPS，稳定 60 FPS 仍是优化目标。下一步从 PySide6 大厅发起短途并持续驾驶，完成会车、装卸、结算和返回大厅。
+
+[阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
+
+以下保留试驾各轮的人工复验清单。
+
+- [ ] **UE5 全图灰盒首轮。** 以 `v0.3.3-tianmen-preview` 为对照，核对长途全线路面、三处出发站、山顶工点和三处固定湾的几何。用灰盒货车实开急弯并试过代表湾，作为下一轮驾驶与场地验收的基线。 [试驾入口与验收](docs/mountain-engine-migration.md#ue5-full-graybox)
+- [ ] **UE5 第 1 轮 · 驾驶基础。** 手动试驾精细转向、左驾驾驶室、轻重撞击和无栏路缘下滑。 [手动试驾和复验](docs/mountain-engine-migration.md#ue5-driving-round)
+- [ ] **UE5 车模外形对比。** 在发卡弯按统一镜位对照车身、货斗和后视镜，确认后选定驾驶室及可动部件的开发底模。 [候选与尺寸测量](docs/mountain-engine-migration.md#ue5-truck-comparison)
+- [ ] **UE5 Twinmotion 正式试驾与高画质基线。** 已接入原车轮组、方向盘、驾驶室与双主镜，正式 Windows 包已验证 DX12／SM6、Lumen 及虚拟阴影贴图。负责人用固定入口实驾，确认转向、前方视野、仪表和后视镜。 [版本证据与试驾步骤](docs/mountain-engine-migration.md#ue5-twin-truck-high-quality)
+- [ ] **UE5 Twinmotion 驾驶室及镜头。** 以内饰原件为基准调整仪表、双屏、镜面和前窗视野。试驾时用 `F` 在驾驶室和追车之间切换，用 `V` 查看完整盘山道路，再复验转向与保舵。 [试验包与布局样板](docs/mountain-engine-migration.md#ue5-twin-cab-layout) · [镜头操作](docs/mountain-engine-migration.md#ue5-camera-views)
+- [ ] **UE5 美化前驾驶与玩法验收。** 打磨操控、路缘碰撞和左驾驾驶室白模。验证车内仪表与任务终端、固定会车湾短途、AI 小货车通行和四处站场预留。用碎石作业验证机械装货、卸货、暂存和入库的全过程。 [开发顺序与验收条件](docs/mountain-engine-migration.md#ue5-pre-art-work) · [运输目标与机械装卸](docs/mountain-engine-migration.md#ue5-haul-operation)
+
 <a id="mountain-pyside6-final"></a>
 
 #### PySide6 期末版分轮验收
 
-本轮沿用 PySide6 和天门山运输场景。每轮先做自动复跑，再由项目负责人亲自操作并确认，通过后进入下一轮。UE5 研究及迁移数据另行保留。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
+期末版沿用 PySide6 和天门山运输场景。以下是原版的自动复跑与人工验收记录，作为 UE5 恢复运输流程的对照。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
 
 - [ ] **第 1 轮 · 完整运输与弯道驾驶反馈。** 负责人已在 `c92b5d1` 实测确认三档难度差异、碰撞后的离壁反弹距离和结算统计。新增的屏幕撞击反馈待实玩验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
 - [ ] **第 2 轮 · 装卸站点与场景修订。** 各站配不同体量的建筑和对应的货物，满载敞篷车显示该趟物料。实玩核对装卸、贴岩弯的遮挡、有栏段重撞和无栏段坠落。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)

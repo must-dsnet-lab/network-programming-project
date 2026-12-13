@@ -1,0 +1,552 @@
+#include "TianmenCabDisplays.h"
+#include "TianmenCabNavigationHints.h"
+
+#include "Algo/BinarySearch.h"
+#include "CanvasItem.h"
+#include "Dom/JsonObject.h"
+#include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "Engine/Font.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Kismet/KismetRenderingLibrary.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Paths.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
+
+namespace TianmenCabDisplays
+{
+namespace
+{
+const FLinearColor Background(0.010f, 0.027f, 0.029f);
+const FLinearColor Panel(0.019f, 0.052f, 0.053f);
+const FLinearColor Rule(0.045f, 0.093f, 0.093f);
+const FLinearColor TextColor(0.94f, 0.98f, 0.98f);
+const FLinearColor Muted(0.64f, 0.80f, 0.81f);
+const FLinearColor Accent(0.28f, 0.92f, 0.81f);
+const FLinearColor UnloadAccent(1.0f, 0.74f, 0.24f);
+const FLinearColor Warning(1.0f, 0.52f, 0.20f);
+
+class FDashboardTextItem final : public FCanvasTextItem
+{
+public:
+    using FCanvasTextItem::FCanvasTextItem;
+    using FCanvasTextItem::GetTextSize;
+};
+
+class FDisplayCanvas
+{
+public:
+    FDisplayCanvas(UObject* InWorldContext, UTextureRenderTarget2D* Target, FVector2D DesignSize, UFont* ChineseFont)
+        : WorldContext(InWorldContext), Font(ChineseFont ? ChineseFont : UEngine::GetSmallFont()), bChinese(ChineseFont != nullptr)
+    {
+        if (WorldContext != nullptr && Target != nullptr)
+        {
+            FVector2D Size = FVector2D::ZeroVector;
+            UKismetRenderingLibrary::BeginDrawCanvasToRenderTarget(WorldContext, Target, Canvas, Size, Context);
+            Scale = Size / DesignSize;
+        }
+    }
+
+    ~FDisplayCanvas()
+    {
+        if (Canvas != nullptr)
+        {
+            UTextureRenderTarget2D* Target = Context.RenderTarget.Get();
+            UKismetRenderingLibrary::EndDrawCanvasToRenderTarget(WorldContext, Context);
+            if (Target != nullptr && Target->bAutoGenerateMips)
+            {
+                // Canvas resolves mip 0. Refresh the smaller levels after drawing it.
+                Target->UpdateResourceImmediate(false);
+            }
+        }
+    }
+
+    bool IsReady() const { return Canvas != nullptr; }
+    const TCHAR* Label(const TCHAR* Chinese, const TCHAR* English) const { return bChinese ? Chinese : English; }
+
+    void Box(FVector2D At, FVector2D Size, const FLinearColor& Color) const
+    {
+        Canvas->K2_DrawTexture(nullptr, At * Scale, Size * Scale, FVector2D::ZeroVector, FVector2D::UnitVector,
+            Color, BLEND_Opaque);
+    }
+
+    void Line(FVector2D Start, FVector2D End, float Width, const FLinearColor& Color) const
+    {
+        Canvas->K2_DrawLine(Start * Scale, End * Scale, static_cast<float>(Width * Scale.X), Color);
+    }
+
+    void Text(const FString& Value, FVector2D At, double Size, const FLinearColor& Color = TextColor,
+        bool bAlignRight = false, double MaxWidth = 0.0) const
+    {
+        if (Font == nullptr || Value.IsEmpty())
+        {
+            return;
+        }
+
+        const FVector2D ScreenPosition = At * Scale;
+        const FVector2D Pixel(FMath::RoundToDouble(ScreenPosition.X), FMath::RoundToDouble(ScreenPosition.Y));
+        const FText LabelText = FText::FromString(Value);
+        const auto DrawLabel = [&](FDashboardTextItem& Item)
+        {
+            if (MaxWidth > 0.0)
+            {
+                const double Limit = MaxWidth * Scale.X;
+                const double TextWidth = Item.GetTextSize(1.0f).X;
+                if (TextWidth > Limit) { Item.Scale *= Limit / TextWidth; }
+            }
+            if (bAlignRight)
+            {
+                Item.Position.X = FMath::RoundToDouble(Pixel.X - Item.GetTextSize(1.0f).X);
+            }
+            Canvas->DrawItem(Item);
+        };
+        if (Font->FontCacheType == EFontCacheType::Runtime)
+        {
+            // Request glyphs at the render target's size instead of enlarging a small cached font.
+            FSlateFontInfo RasterFont = Font->GetLegacySlateFontInfo();
+            RasterFont.Size = FMath::Max(1.0f, FMath::RoundToFloat(RasterFont.Size * Size * Scale.Y));
+            FDashboardTextItem Item(Pixel, LabelText, RasterFont, Color);
+            DrawLabel(Item);
+            return;
+        }
+
+        FDashboardTextItem Item(Pixel, LabelText, Font, Color);
+        Item.Scale = Scale * Size;
+        DrawLabel(Item);
+    }
+
+private:
+    UObject* WorldContext;
+    UFont* Font;
+    bool bChinese;
+    UCanvas* Canvas = nullptr;
+    FVector2D Scale = FVector2D::UnitVector;
+    FDrawToRenderTargetContext Context;
+};
+
+bool ReadVector(const FJsonObject& Object, const TCHAR* Field, FVector& OutVector)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+    if (!Object.TryGetArrayField(Field, Values) || Values->Num() != 3)
+    {
+        return false;
+    }
+
+    for (int32 Component = 0; Component < 3; ++Component)
+    {
+        if (!(*Values)[Component]->TryGetNumber(OutVector[Component]) || !FMath::IsFinite(OutVector[Component]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReadRoadSamples(const FJsonObject& Root, FRoute& Route)
+{
+    FVector Origin;
+    const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
+    if (!ReadVector(Root, TEXT("origin_rover_m"), Origin)
+        || !Root.TryGetArrayField(TEXT("road_samples"), Entries) || Entries->Num() < 2)
+    {
+        return false;
+    }
+
+    Route.Samples.Reserve(Entries->Num());
+    for (const TSharedPtr<FJsonValue>& Entry : *Entries)
+    {
+        const TSharedPtr<FJsonObject>* Sample = nullptr;
+        FRoadSample RoadSample;
+        if (!Entry->TryGetObject(Sample)
+            || !(*Sample)->TryGetNumberField(TEXT("s_m"), RoadSample.ChainageM)
+            || !FMath::IsFinite(RoadSample.ChainageM)
+            || (!Route.Samples.IsEmpty() && RoadSample.ChainageM <= Route.Samples.Last().ChainageM)
+            || !ReadVector(**Sample, TEXT("center_m"), RoadSample.LocationCm))
+        {
+            return false;
+        }
+
+        // Match build_graybox.py's collision probes and the imported mesh's handedness.
+        RoadSample.LocationCm = (RoadSample.LocationCm - Origin) * FVector(100.0, -100.0, 100.0);
+        Route.Samples.Add(RoadSample);
+    }
+    return true;
+}
+
+bool ReadStations(const FJsonObject& Root, FRoute& Route)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
+    if (!Root.TryGetArrayField(TEXT("stations"), Entries))
+    {
+        return false;
+    }
+
+    for (const TSharedPtr<FJsonValue>& Entry : *Entries)
+    {
+        const TSharedPtr<FJsonObject>* Fields = nullptr;
+        FStation Station;
+        double ChainageM;
+        if (!Entry->TryGetObject(Fields)
+            || !(*Fields)->TryGetStringField(TEXT("id"), Station.Id)
+            || !(*Fields)->TryGetStringField(TEXT("name"), Station.Name)
+            || !(*Fields)->TryGetNumberField(TEXT("station_m"), ChainageM)
+            || !FMath::IsFinite(ChainageM)
+            || ChainageM < Route.Samples[0].ChainageM || ChainageM > Route.Samples.Last().ChainageM)
+        {
+            return false;
+        }
+
+        const int32 After = Algo::LowerBoundBy(Route.Samples, ChainageM, &FRoadSample::ChainageM);
+        const FRoadSample& A = Route.Samples[FMath::Max(0, After - 1)];
+        const FRoadSample& B = Route.Samples[After];
+        const double Fraction = After == 0 ? 0.0 : (ChainageM - A.ChainageM) / (B.ChainageM - A.ChainageM);
+        Station.LocationCm = FMath::Lerp(A.LocationCm, B.LocationCm, Fraction);
+        Route.Stations.Add(MoveTemp(Station));
+    }
+    return true;
+}
+
+void ReadParkingBays(const FJsonObject& Root, FRoute& Route)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Entries = nullptr;
+    if (!Root.TryGetArrayField(TEXT("bays"), Entries)) { return; }
+
+    for (const TSharedPtr<FJsonValue>& Entry : *Entries)
+    {
+        const TSharedPtr<FJsonObject>* Fields = nullptr;
+        const TArray<TSharedPtr<FJsonValue>>* Zone = nullptr;
+        FParkingBay Bay{};
+        if (Entry->TryGetObject(Fields) && (*Fields)->TryGetArrayField(TEXT("zone_m"), Zone)
+            && Zone->Num() == 2 && (*Zone)[0]->TryGetNumber(Bay.StartM) && (*Zone)[1]->TryGetNumber(Bay.EndM)
+            && Bay.StartM >= Route.Samples[0].ChainageM && Bay.StartM < Bay.EndM
+            && Bay.EndM <= Route.Samples.Last().ChainageM)
+        {
+            Route.Bays.Add(Bay);
+        }
+    }
+}
+}
+
+bool ParseRouteJson(const FString& Source, FRoute& OutRoute)
+{
+    OutRoute = {};
+    TSharedPtr<FJsonObject> Root;
+    int32 SchemaVersion = 0;
+    FRoute Data;
+    if (!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(Source), Root) || !Root.IsValid()
+        || !Root->TryGetNumberField(TEXT("schema_version"), SchemaVersion) || SchemaVersion != 1
+        || !ReadRoadSamples(*Root, Data) || !ReadStations(*Root, Data))
+    {
+        return false;
+    }
+    ReadParkingBays(*Root, Data);
+    OutRoute = MoveTemp(Data);
+    return true;
+}
+
+bool LoadRoute(FRoute& OutRoute)
+{
+    OutRoute = {};
+    const FString Path = FPaths::Combine(FPaths::ProjectContentDir(), TEXT("Tianmen/Data/TianmenRoadDisplay.json"));
+    FString Source;
+    if (!FFileHelper::LoadFileToString(Source, *Path) || !ParseRouteJson(Source, OutRoute))
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Tianmen cab navigation source is unavailable: %s"), *Path);
+        return false;
+    }
+
+    UE_LOG(LogTemp, Display, TEXT("Tianmen cab navigation loaded %d road samples and %d stations"),
+        OutRoute.Samples.Num(), OutRoute.Stations.Num());
+    return true;
+}
+
+FVector2D ProjectRelativeCm(const FVector& PointCm, const FVector& VehicleCm, const FVector2D& Forward)
+{
+    const FVector2D Delta(PointCm - VehicleCm);
+    const FVector2D Right(-Forward.Y, Forward.X);
+    return FVector2D(Delta | Right, -(Delta | Forward));
+}
+
+double FindNearestRoadChainageM(const FRoute& Route, const FVector& LocationCm)
+{
+    double NearestChainageM = 0.0;
+    double NearestDistanceSquared = TNumericLimits<double>::Max();
+    for (const FRoadSample& Sample : Route.Samples)
+    {
+        // The switchbacks can share nearly identical XY coordinates at different heights.
+        const double DistanceSquared = FVector::DistSquared(Sample.LocationCm, LocationCm);
+        if (DistanceSquared < NearestDistanceSquared)
+        {
+            NearestDistanceSquared = DistanceSquared;
+            NearestChainageM = Sample.ChainageM;
+        }
+    }
+    return NearestChainageM;
+}
+
+FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese)
+{
+    if (Vehicle.bParked) { return bChinese ? TEXT("P 驻车") : TEXT("P PARK"); }
+    if (Vehicle.bReverse) { return bChinese ? TEXT("R 倒车") : TEXT("R REVERSE"); }
+    return bChinese ? TEXT("D 前进") : TEXT("D DRIVE");
+}
+
+bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
+    const FTaskAssignmentView& Assignment)
+{
+    constexpr double Width = 640.0;
+    constexpr double Height = 310.0;
+    constexpr double Divider = 416.0;
+    constexpr double TaskLeft = 22.0;
+    constexpr double VehicleLeft = Divider + 18.0;
+    constexpr double TaskWidth = Divider - TaskLeft - 20.0;
+    constexpr double VehicleWidth = Width - VehicleLeft - 22.0;
+    FDisplayCanvas Screen(WorldContext, Target, FVector2D(Width, Height), Vehicle.ChineseFont);
+    if (!Screen.IsReady())
+    {
+        return false;
+    }
+
+    Screen.Box(FVector2D::ZeroVector, FVector2D(Width, Height), Background);
+    Screen.Box(FVector2D(0, 0), FVector2D(Width, 56), Panel);
+    Screen.Box(FVector2D(0, 55), FVector2D(Width, 2), Rule);
+    Screen.Text(Screen.Label(TEXT("运输任务"), TEXT("TRANSPORT TASK")), FVector2D(TaskLeft, 6), 3.0);
+    Screen.Text(Screen.Label(TEXT("车况"), TEXT("VEHICLE")), FVector2D(VehicleLeft, 11), 2.4);
+    Screen.Line(FVector2D(Divider, 16), FVector2D(Divider, Height - 22), 2.0f, Rule);
+
+    const auto Field = [](const TCHAR* Label, const FString& Value, const TCHAR* Separator = TEXT("  "))
+    {
+        return FString::Printf(TEXT("%s%s%s"), Label, Separator, *Value);
+    };
+    const auto DrawTaskLine = [&](const FString& Text, double Y, double Size, const FLinearColor& Color = TextColor)
+    {
+        Screen.Text(Text, FVector2D(TaskLeft, Y), Size, Color, false, TaskWidth);
+    };
+    if (Assignment.NextStep.IsEmpty() && Assignment.Destination.IsEmpty())
+    {
+        DrawTaskLine(Screen.Label(TEXT("暂无运输任务"), TEXT("NO TRANSPORT TASK")), 106.0, 3.3);
+        if (!Vehicle.ScenarioLabel.IsEmpty())
+        {
+            DrawTaskLine(Field(Screen.Label(TEXT("场景"), TEXT("SITE")), Vehicle.ScenarioLabel), 173.0, 2.25, Muted);
+        }
+    }
+    else
+    {
+        const TCHAR* AssignmentSeparator = Screen.Label(TEXT("："), TEXT(": "));
+        double Y = 69.0;
+        if (!Assignment.NextStep.IsEmpty())
+        {
+            DrawTaskLine(Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Accent);
+            DrawTaskLine(Assignment.NextStep, Y + 31.0, 3.45,
+                Assignment.bIsUnloadStep ? UnloadAccent : TextColor);
+            Y += 87.0;
+        }
+        if (!Assignment.Destination.IsEmpty())
+        {
+            DrawTaskLine(Field(Screen.Label(TEXT("目的地"), TEXT("DESTINATION")), Assignment.Destination,
+                AssignmentSeparator), Y, 2.55);
+            Y += 54.0;
+        }
+        if (!Assignment.Cargo.IsEmpty())
+        {
+            DrawTaskLine(Field(Screen.Label(TEXT("货物"), TEXT("CARGO")), Assignment.Cargo,
+                AssignmentSeparator), Y, 2.0, Muted);
+            Y += 30.0;
+        }
+        if (!Assignment.Teammate.IsEmpty())
+        {
+            DrawTaskLine(Field(Screen.Label(TEXT("队友"), TEXT("TEAMMATE")), Assignment.Teammate,
+                AssignmentSeparator), Y, 2.0, Muted);
+        }
+    }
+
+    const auto DrawVehicleLine = [&](const FString& Text, double Y, double Size, const FLinearColor& Color)
+    {
+        Screen.Text(Text, FVector2D(VehicleLeft, Y), Size, Color, false, VehicleWidth);
+    };
+    DrawVehicleLine(TaskGearLabel(Vehicle, Vehicle.ChineseFont != nullptr), 79.0, 3.65, Accent);
+    const FString Limit = Vehicle.SpeedLimitKmh > 0
+        ? FString::Printf(TEXT("%d km/h"), Vehicle.SpeedLimitKmh)
+        : Screen.Label(TEXT("未设置"), TEXT("UNSET"));
+    DrawVehicleLine(Field(Screen.Label(TEXT("限速"), TEXT("LIMIT")), Limit), 137.0, 2.10, TextColor);
+    DrawVehicleLine(Field(Screen.Label(TEXT("车速"), TEXT("SPEED")),
+        FString::Printf(TEXT("%.1f km/h"), Vehicle.SpeedKmh)), 177.0, 2.10, Muted);
+    if (Vehicle.bOffRoad)
+    {
+        DrawVehicleLine(Screen.Label(TEXT("驶离路面"), TEXT("OFF ROAD")), 230.0, 2.35, Warning);
+    }
+    else if (!Vehicle.bParked && !Vehicle.bReverse && Vehicle.SpeedKmh < 0.5)
+    {
+        DrawVehicleLine(Screen.Label(TEXT("待起步"), TEXT("READY")), 230.0, 2.25, Muted);
+    }
+    return true;
+}
+
+bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
+    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm)
+{
+    constexpr double Width = 640.0;
+    constexpr double Height = 358.0;
+    FDisplayCanvas Screen(WorldContext, Target, FVector2D(Width, Height), Vehicle.ChineseFont);
+    if (!Screen.IsReady())
+    {
+        return false;
+    }
+
+    const FLinearColor MapBackground(0.006f, 0.016f, 0.023f);
+    Screen.Box(FVector2D::ZeroVector, FVector2D(Width, Height), MapBackground);
+    if (Route.Samples.Num() < 2)
+    {
+        Screen.Text(Screen.Label(TEXT("路线数据不可用"), TEXT("ROUTE DATA UNAVAILABLE")),
+            FVector2D(44, 144), 3.7);
+        return true;
+    }
+
+    constexpr double SidePanelWidth = 172.0;
+    const FLinearColor SidePanel(0.012f, 0.030f, 0.040f);
+    Screen.Box(FVector2D::ZeroVector, FVector2D(SidePanelWidth, Height), SidePanel);
+    Screen.Line(FVector2D(SidePanelWidth, 12), FVector2D(SidePanelWidth, Height - 12), 2.0f, Rule);
+
+    // Retain about 180 m of cross-road coverage in the narrower map viewport.
+    constexpr double PixelsPerCm = 0.024;
+    constexpr double LocalChainageRadiusM = 110.0;
+    const FVector2D OwnMarker((SidePanelWidth + Width) / 2, 275);
+    const double FocusChainageM = FindNearestRoadChainageM(Route, Vehicle.LocationCm);
+    const double Heading = FMath::DegreesToRadians(Vehicle.HeadingDegrees);
+    const FVector2D Forward(FMath::Cos(Heading), FMath::Sin(Heading));
+    const FNavigationHints Hints = Vehicle.bOffRoad ? FNavigationHints{}
+        : FindNavigationHints(Route, Vehicle.LocationCm, Forward, OtherTruckLocationsCm);
+    const auto DrawDistance = [&](const TCHAR* Label, const TOptional<int32>& Distance, double Y)
+    {
+        Screen.Text(Label, FVector2D(16, Y), 3.35, Muted);
+        const FString Value = Distance.IsSet() ? FString::Printf(TEXT("%d m"), *Distance) : TEXT("—");
+        Screen.Text(Value, FVector2D(16, Y + 38), 4.05, Distance.IsSet() ? TextColor : Muted);
+    };
+    DrawDistance(Screen.Label(TEXT("前车"), TEXT("TRUCK")), Hints.VehicleM, 10.0);
+    DrawDistance(Screen.Label(TEXT("急弯"), TEXT("BEND")), Hints.BendM, 124.0);
+    DrawDistance(Screen.Label(TEXT("停车湾"), TEXT("BAY")), Hints.BayM, 238.0);
+    const auto ToScreen = [&](const FVector& PointCm)
+    {
+        return OwnMarker + ProjectRelativeCm(PointCm, Vehicle.LocationCm, Forward) * PixelsPerCm;
+    };
+    const FBox2D MapBounds(FVector2D(SidePanelWidth + 23, 87), FVector2D(Width - 23, 330));
+
+    struct FMapLine
+    {
+        FVector2D A;
+        FVector2D B;
+        double HeightDeltaCm;
+        bool bLocal;
+    };
+    TArray<FMapLine, TInlineAllocator<160>> Lines;
+    FVector2D Previous = ToScreen(Route.Samples[0].LocationCm);
+    for (int32 Index = 1; Index < Route.Samples.Num(); ++Index)
+    {
+        const FVector& Sample = Route.Samples[Index].LocationCm;
+        const FVector2D Point = ToScreen(Sample);
+        if (MapBounds.IsInside(Previous) && MapBounds.IsInside(Point))
+        {
+            const double RoadHeight = (Route.Samples[Index - 1].LocationCm.Z + Sample.Z) * 0.5;
+            const double ChainageM = (Route.Samples[Index - 1].ChainageM + Route.Samples[Index].ChainageM) * 0.5;
+            const bool bLocal = FMath::Abs(ChainageM - FocusChainageM) <= LocalChainageRadiusM;
+            Lines.Add({Previous, Point, RoadHeight - Vehicle.LocationCm.Z, bLocal});
+        }
+        Previous = Point;
+    }
+    Lines.Sort([](const FMapLine& A, const FMapLine& B)
+    {
+        return A.HeightDeltaCm < B.HeightDeltaCm;
+    });
+    const FLinearColor RoadCasing(0.005f, 0.014f, 0.016f);
+    const FLinearColor LocalRoad(1.0f, 0.66f, 0.13f);
+    constexpr float RoadWidth = 22.0f;
+    constexpr float RoadCasingWidth = 32.0f;
+    for (const bool bLocal : {false, true})
+    {
+        for (const FMapLine& Segment : Lines)
+        {
+            if (Segment.bLocal == bLocal)
+            {
+                Screen.Line(Segment.A, Segment.B, RoadCasingWidth, RoadCasing);
+            }
+        }
+        for (const FMapLine& Segment : Lines)
+        {
+            if (Segment.bLocal != bLocal) { continue; }
+            const float Elevation = FMath::Clamp(static_cast<float>(Segment.HeightDeltaCm / 4800.0), -1.0f, 1.0f);
+            const FLinearColor ContextRoad = FMath::Lerp(FLinearColor(0.10f, 0.22f, 0.29f),
+                FLinearColor(0.36f, 0.37f, 0.30f), Elevation * 0.5f + 0.5f);
+            Screen.Line(Segment.A, Segment.B, RoadWidth, bLocal ? LocalRoad : ContextRoad);
+        }
+    }
+
+    if (Hints.RoadDirection != 0)
+    {
+        // Anchor the chevrons to road chainage so they move with the map.
+        constexpr double ArrowSpacingM = 24.0;
+        const double FirstArrowM = FMath::CeilToDouble((FocusChainageM - LocalChainageRadiusM) / ArrowSpacingM)
+            * ArrowSpacingM;
+        for (double AtM = FirstArrowM; AtM <= FocusChainageM + LocalChainageRadiusM; AtM += ArrowSpacingM)
+        {
+            const double AheadM = (AtM - FocusChainageM) * Hints.RoadDirection;
+            if (AheadM < 10.0 || AheadM > LocalChainageRadiusM - 4.0) { continue; }
+            const int32 After = Algo::LowerBoundBy(Route.Samples, AtM, &FRoadSample::ChainageM);
+            if (After == 0 || After == Route.Samples.Num()) { continue; }
+
+            const FRoadSample& A = Route.Samples[After - 1];
+            const FRoadSample& B = Route.Samples[After];
+            const FVector2D Start = ToScreen(A.LocationCm);
+            const FVector2D End = ToScreen(B.LocationCm);
+            if (!MapBounds.IsInside(Start) || !MapBounds.IsInside(End)) { continue; }
+            const double Along = (AtM - A.ChainageM) / (B.ChainageM - A.ChainageM);
+            const FVector2D Center = FMath::Lerp(Start, End, Along);
+            const FVector2D Direction = (End - Start).GetSafeNormal() * Hints.RoadDirection;
+            const FVector2D Wing(-Direction.Y * 7.0, Direction.X * 7.0);
+            const FVector2D Tip = Center + Direction * 9.0;
+            const FVector2D Tail = Center - Direction * 7.0;
+            Screen.Line(Tail - Wing, Tip, 5.5f, RoadCasing);
+            Screen.Line(Tail + Wing, Tip, 5.5f, RoadCasing);
+        }
+    }
+
+    const FStation* NearestStation = nullptr;
+    double StationDistanceSquared = TNumericLimits<double>::Max();
+    for (const FStation& Station : Route.Stations)
+    {
+        const FVector2D At = ToScreen(Station.LocationCm);
+        const double DistanceSquared = FVector::DistSquared(Station.LocationCm, Vehicle.LocationCm);
+        if (MapBounds.IsInside(At) && DistanceSquared < StationDistanceSquared)
+        {
+            NearestStation = &Station;
+            StationDistanceSquared = DistanceSquared;
+        }
+    }
+
+    if (NearestStation)
+    {
+        const FVector2D At = ToScreen(NearestStation->LocationCm);
+        Screen.Box(At - FVector2D(13, 13), FVector2D(26, 26), RoadCasing);
+        Screen.Box(At - FVector2D(8, 8), FVector2D(16, 16), TextColor);
+    }
+
+    const FLinearColor MarkerInset(0.27f, 0.45f, 0.49f);
+    // The map faces the same way as the truck. The cab is the upper compartment.
+    Screen.Box(OwnMarker + FVector2D(-18, -26), FVector2D(36, 56), RoadCasing);
+    Screen.Box(OwnMarker + FVector2D(-22, -17), FVector2D(44, 9), RoadCasing);
+    Screen.Box(OwnMarker + FVector2D(-22, 14), FVector2D(44, 10), RoadCasing);
+    Screen.Box(OwnMarker + FVector2D(-13, -21), FVector2D(26, 18), TextColor);
+    Screen.Box(OwnMarker + FVector2D(-10, -17), FVector2D(20, 5), MarkerInset);
+    Screen.Box(OwnMarker + FVector2D(-14, 0), FVector2D(28, 25), TextColor);
+    Screen.Box(OwnMarker + FVector2D(-9, 5), FVector2D(18, 15), MarkerInset);
+
+    constexpr double ScaleLabelRight = Width - 24.0;
+    constexpr double ScaleBarEnd = ScaleLabelRight - 124.0;
+    constexpr double ScaleBarStart = ScaleBarEnd - 2500.0 * PixelsPerCm;
+    Screen.Line(FVector2D(ScaleBarStart, 37), FVector2D(ScaleBarEnd, 37), 4.0f, Muted);
+    Screen.Line(FVector2D(ScaleBarStart, 29), FVector2D(ScaleBarStart, 39), 3.0f, Muted);
+    Screen.Line(FVector2D(ScaleBarEnd, 29), FVector2D(ScaleBarEnd, 39), 3.0f, Muted);
+    Screen.Text(TEXT("25 m"), FVector2D(ScaleLabelRight, 15), 3.1, Muted, true);
+    return true;
+}
+}
