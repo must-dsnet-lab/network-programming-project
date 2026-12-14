@@ -153,8 +153,17 @@ $buildLog = Join-Path $logRoot 'compile.log'
 $importLog = Join-Path $logRoot 'import.log'
 $cookLog = Join-Path $logRoot 'cook.log'
 $smokeLog = Join-Path $logRoot 'smoke.log'
-$headless = @('-Unattended', '-NoSplash', '-NoSound', '-NullRHI', '-NoPause', '-stdout', '-FullStdOutLogOutput',
-    '-DDC=InstalledNoZenLocalFallback', "-LocalDataCachePath=$cacheRoot")
+$commonArgs = @('-Unattended', '-NoSplash', '-NoSound', '-NoPause', '-stdout', '-FullStdOutLogOutput',
+    "-LocalDataCachePath=$cacheRoot")
+# 5.9 uses its installed Zen graph with data under the isolated cache root.
+if ($association -eq '5.8') { $commonArgs += '-DDC=InstalledNoZenLocalFallback' }
+$headless = $commonArgs + '-NullRHI'
+# Both the dashboard importer and the level builder recompile cab materials.
+# UE 5.9 needs a renderer for these commandlets, even on the asset-free path.
+$materialArgs = $headless
+if ($association -eq '5.9') {
+    $materialArgs = $commonArgs + @('-AllowCommandletRendering', '-RenderOffscreen')
+}
 
 Push-Location -LiteralPath $repoRoot
 try {
@@ -167,7 +176,7 @@ try {
             Copy-Item -LiteralPath (Join-Path $DashboardInput 'RuntimeMaterials/DashboardChinese-OFL.txt') -Destination $routeData -Force
         }
         Invoke-Step 'Importing the finished runtime dashboard' $editorCmd (@($authoringProject, '-run=pythonscript',
-            "-script=$dashboardBuilder", "-ABSLOG=$logRoot/runtime-dashboard-import.log") + $headless)
+            "-script=$dashboardBuilder", "-ABSLOG=$logRoot/runtime-dashboard-import.log") + $materialArgs)
         if (-not (Select-String -LiteralPath "$logRoot/runtime-dashboard-import.log" -SimpleMatch -Quiet 'TIANMEN_RUNTIME_DASHBOARD_ASSETS_OK')) {
             throw 'The dashboard importer did not confirm the saved meshes and materials.'
         }
@@ -183,7 +192,7 @@ try {
     }
     Invoke-Step 'Compiling the Win64 game' $build @('TianmenGraybox', 'Win64', 'Development',
         "-Project=$project", "-MaxParallelActions=$CompileJobs", '-NoUBA', '-NoHotReloadFromIDE', "-Log=$buildLog")
-    Invoke-Step 'Building the UE level' $editorCmd (@($authoringProject, '-run=pythonscript', "-script=$builder", "-ABSLOG=$importLog") + $headless)
+    Invoke-Step 'Building the UE level' $editorCmd (@($authoringProject, '-run=pythonscript', "-script=$builder", "-ABSLOG=$importLog") + $materialArgs)
     $mapFile = Join-Path $authoringRoot 'Content/Tianmen/Maps/Lvl_TianmenGraybox.umap'
     if (-not (Test-Path -LiteralPath $mapFile -PathType Leaf) -or
         -not (Select-String -LiteralPath $importLog -SimpleMatch -Quiet 'TIANMEN_GRAYBOX_BUILD_OK')) {

@@ -38,6 +38,14 @@ Get-Item -LiteralPath "$out\Start-Tianmen-Graybox.cmd", "$out\Build\Windows\Tian
 
 ### 5.9 独立副本
 
+**构建前检查**
+
+UE 5.9.0 的 Win64 构建工具拒绝 MSVC 14.51。只有这个工具集时，在 Visual Studio Installer 的「修改 → 单个组件」中并行安装「适用于 x64/x86 的 MSVC 生成工具 v14.50」，选择 14.50.35723 或更高的 14.50 补丁版。保留原工具集。不同引擎补丁以该版本 `Engine/Config/Windows/Windows_SDK.json` 的首选与禁用范围及 `Logs/compile.log` 为准。
+
+工具集目录名可能保留早期版本号。以 UnrealBuildTool 实际选中的编译器和 `cl.exe` 的产品版本为准。本机目录为 `14.50.35717`，实际选用 `14.50.35741`。游戏与编辑器目标沿用所选引擎的默认构建规则和头文件顺序。脚本支持的 5.8.4 对应 V7，5.9.0 对应 V8。两个工程都从模板读取 Enhanced Input 的玩家输入类与输入组件，避免打包后切换输入模式时找不到玩家输入。
+
+工程描述启用了 PythonScriptPlugin、EditorScriptingUtilities、Interchange、InterchangeAssets 和 ProceduralMeshComponent。编辑器内的 [Codex 接入](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 可选。5.9 下操作台导入和关卡生成都会重新编译材质，脚本为这两步启用离屏渲染，需能运行渲染器。字体导入、烘焙和无渲染冒烟测试仍使用 NullRHI。缓存检查以日志中 Zen 的数据目录为准，应在独立输出目录的 `Cache/Zen` 内。
+
 1.2 的运行基线是 UE 5.8.4。保留原版和固定试驾入口，按 [Epic 多版本安装说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/install-unreal-engine) 将 5.9 安装到另一目录。先在单独的输出目录操作。完整车模需要先复制本机的 `Authoring/Content`，不要共享可写目录或复用旧引擎缓存。两版可在同一台机器上分别复验。
 
 ```powershell
@@ -63,6 +71,20 @@ $game59 = Join-Path $next 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGr
 无本机素材时请改用空目录并省略两条构建命令的 `-RequireTwinTruck -DashboardInput $dash`。检查两次结算与进程回收，按[性能复验](mountain-engine-migration.md#ue5-stage-results)对照同机位 2560 × 1600 行驶、会车、双屏与镜面。另查材质、碰撞与引擎告警。保留回退包，验收完成后再切换日用入口。
 
 2026-12-14 基于 `53c2a70` 复验。Windows PowerShell 下运行 `python -B -X utf8 -m unittest tests.test_tianmen_ue_build tests.test_tianmen_ue_graybox`，13 项通过。5.9 副本的两个描述文件和 683 个复制输入已检查，结果在 `Preflight/Engine59/Evidence`。5.8.4 用新构建脚本从空输出目录生成了不含私有镜片及车模的灰盒包，冒烟检查通过。离屏大厅两局均各结算一次、各运行 240.433 仿真秒并正常退出，结果在 `Preflight/Integration12/Evidence/PublicLobby`。两项检查分别覆盖工程准备和旧版引擎回归。
+
+**2026-12-14 本机完整车模复验**
+
+基于 `61f21be` 加本轮兼容性修改，在 UE 5.9.0、Windows SDK 10.0.26100.0 下构建 Win64 Development 独立包。全图重开通过 311 个路面碰撞探针。773 个包烘焙完成，零错误。两条警告涉及复用的烘焙目录清理，另一条来自原车材质函数 `MF_Roughness` 的两个空引用。保留原资产，待人工核对车漆与内饰反光。
+
+```powershell
+& $pythonPath -B -X utf8 -m unittest tests.test_tianmen_ue_build tests.test_tianmen_ue_graybox tests.test_tianmen_ue_session tests.test_tianmen_ue_process tests.test_tianmen_ue_lobby -q
+if ($LASTEXITCODE) { throw 'Integration tests failed' }
+& $pythonPath -B tools/tianmen_ue5/benchmark.py --game $game59 --output "$next\Logs\Native59" --presets native --views DashboardDrive DriverStraight MirrorLeft MirrorRight DashboardBay DashboardHairpin
+```
+
+36 项 Python 测试和 9 项 Tianmen 引擎自动化通过。离屏大厅连续两局各结算一次并返回大厅，每局 240.433 仿真秒。取消、子进程异常、通信中断均停稳，未生成结算。DX12 加速回放双车完成短途，均无碰撞，耐久 100%。会车时出现一次 VSM 非 Nanite 标记队列溢出，需实速复查。
+
+在相同原生 2560 × 1600 六机位对照中，5.8.4 和 5.9.0 整卡显存采样峰值分别为 5375 和 5462 MiB。驾驶段两次帧时间 P50 / P95（毫秒）分别为 5.8.4 的 33.16 / 42.99、32.45 / 40.46 与 5.9.0 的 32.73 / 51.96、32.83 / 39.69。两版都没有达到稳定 60 FPS。记录位于本机 `Preflight/Engine59/Evidence` 的 `Native58`、`Native59`、`Repeat58`、`Repeat59`、`FinalLobby`、`Stops`、`input` 和 `render`。实键保舵、视角、动态画面与人工短途验收前继续保留 5.8.4 日用入口。
 
 ## 2. 源码与生成文件
 
