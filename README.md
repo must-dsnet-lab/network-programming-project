@@ -159,7 +159,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 1.1 车辆与通信 | 固定地图尺度，统一占位车和 Twin 车身判定。用短途任务验证 Python 到 UE5 的本机快照。[接入约定](docs/mountain-engine-migration.md#ue5-integration-baseline) |
 | 1.2 大厅短途 | [从大厅运行 775 米短途](docs/mountain-engine-migration.md#ue5-local-delivery)。驾驶 A 车，与 B 车 AI 会车，两端装卸后在大厅结算并重开。 |
 
-配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，选择「UE5 短途试驾」。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、`E` 卸货。原版「本机驾驶」和「局域网联机」继续可用。当前独立试驾基线在 2560 × 1600 原生行驶约 29–30 FPS，稳定 60 FPS 仍是优化目标。
+配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，选择「UE5 短途试驾」。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、`E` 卸货。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退。2560 × 1600 原生行驶基准本轮约 26–29 FPS，稳定 60 FPS 仍是优化目标。
 
 [阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
 

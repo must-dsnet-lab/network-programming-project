@@ -534,9 +534,11 @@ Windows 源码自动复跑短途 AB，在 240.6 秒仿真时间内完成会车�
 
 2026-12-14 已完成 0.1、0.2 和 1.1 的[本机检查](mountain-engine-migration.md#ue5-stage-results)。双包验证了初始状态和车辆坐标。全程手动试驾、发行版克隆复验和稳定 60 FPS 目标继续跟进。
 
-**1.2 短途联调。** 已通过 5.8.4 [大厅连续两局与退出保护检查](mountain-engine-migration.md#ue5-local-delivery)。从 PySide6 大厅进入 775 米短途，玩家控制 A 车、AI 驾驶 B 车。固定湾会车、两端驻车装卸、单次结算、回到大厅和重新开局已自动复验。保留独立试驾入口。真人全程驾驶和实速会车时的虚拟阴影告警仍待核对。
+**1.2 短途联调。** UE 5.8.4 和 5.9.0 已通过 [大厅连续两局与退出保护检查](mountain-engine-migration.md#ue5-local-delivery)。从 PySide6 大厅进入 775 米短途，玩家控制 A 车、AI 驾驶 B 车。固定湾会车、两端驻车装卸、单次结算、回到大厅和重新开局已自动复验。保留独立试驾入口。5.9.0 已完成实速离屏会车与结算检查。真人全程装卸、手动会车与窗口切换另验。
 
-**1.2 之后升级引擎。** 保留 5.8.4 基线，在[独立副本](ue5-assets.md#ue5-isolated-upgrade)迁移至 5.9。先检查构建、缓存位置、镜面与双屏、同分辨率帧时间和显存、短途全程与退出清理，再切换日用入口。对照 [5.9 发行说明](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-9-release-notes)，重点试验视口圈注与机位书签、CPU/GPU 分析、资产定位、材质与蓝图修改。按 [Epic 外部代理说明](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 单独验证编辑器内的 Codex，先核对选中对象和地图。继续用运输仿真驱动游戏中的 AI 车辆。
+**1.2 后的引擎升级。** [UE 5.9.0 独立副本](ue5-assets.md#ue5-isolated-upgrade)现为日用包。保留 5.8.4 回退，继续跟踪原生分辨率的慢帧、整卡显存和人工会车表现。对照 [5.9 发行说明](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-9-release-notes)，重点试验视口圈注与机位书签、CPU/GPU 分析、资产定位、材质与蓝图修改。按 [Epic 外部代理说明](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 单独验证编辑器内的 Codex，先核对选中对象和地图。继续用运输仿真驱动游戏中的 AI 车辆。
+
+**1.3 角色互换。** 下一步先在同一条短途上让玩家驾驶 B 车、AI 驾驶 A 车。验证空载下山、会车让行、山下装货和双车共同结算，再扩大路线与难度范围。
 
 ### 阶段验收
 

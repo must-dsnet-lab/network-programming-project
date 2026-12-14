@@ -74,7 +74,7 @@ private:
     TSharedPtr<FTianmenDeliveryDriver> Delivery;
     bool StartDelivery(ATianmenGrayboxTruck* Other);
     void TickDelivery(float DeltaSeconds, const APlayerController& Player);
-    void ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds);
+    void ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds, ETeleportType MoveType);
     void QueueDeliveryAction(const TCHAR* Action);
     void ServiceDelivery();
     void LeaveDelivery();

@@ -68,7 +68,7 @@ python -X utf8 -B -m unittest discover -s tests -t . -q
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\tianmen_ue5\prepare_graybox.ps1
 ```
 
-`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。本机日常试驾固定使用 `F:\RoverUE5\TianmenGraybox\Preflight\CabLayout\Start-Tianmen-Graybox.cmd`。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
+`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。本机日用目录为 `F:\RoverUE5\TianmenGraybox\Preflight\Engine59\Twin`，运行 `Start-Tianmen-Delivery.cmd` 进入大厅，`Start-Tianmen-Graybox.cmd` 仅供自由驾驶。`Preflight\CabLayout` 下同名入口保留 UE 5.8.4 回退包。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
 
 <a id="ue5-development-workflow"></a>
 
@@ -112,7 +112,7 @@ Python 在 `127.0.0.1` 上绑定临时 UDP 端口，用子进程环境传递端�
 
 ### 1.2 大厅与 UE5 单机短途
 
-Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅默认查找本机 `Preflight/CabLayout` 下的试驾包。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
+Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅默认查找本机 `Preflight/Engine59/Twin` 下的 5.9.0 试驾包。指定 `ROVER_TIANMEN_UE_GAME` 可换用其他版本。两个版本共用工作区的 Python，独立运行包、日志和临时目录按版本分开。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
 
 ```powershell
 $game = Join-Path $out 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
@@ -126,12 +126,13 @@ $env:ROVER_TIANMEN_UE_GAME = $game
 
 **状态如何同步**
 
-[大厅工作线程](../src/rover/desktop/mountain_delivery_session.py)启动一个 UE 子进程。[本机通信](../src/rover/desktop/tianmen_ue_process.py)使用独立的回环 UDP 端口和一次性会话令牌。[UE](../tools/tianmen_ue5/Source/TianmenGraybox/Private/TianmenDeliveryLink.cpp) 以 v2 输入包提交递增序号、焦点、踏板、制动、转向、限速、按钮序号和结算确认。[Python](../src/rover/core/tianmen_ue_session.py) 以 60 Hz 推进双方，返回同序号的姿态、载荷、驻车、入区、作业、会车阶段、让行车及终局状态。UE 直接应用该姿态，按回包更新车轮、货物和任务屏。驻车与作业操作重发到确认，重复包不重复执行。
+[大厅工作线程](../src/rover/desktop/mountain_delivery_session.py)启动一个 UE 子进程。[本机通信](../src/rover/desktop/tianmen_ue_process.py)使用独立的回环 UDP 端口和一次性会话令牌。[UE](../tools/tianmen_ue5/Source/TianmenGraybox/Private/TianmenDeliveryLink.cpp) 以 v2 输入包提交递增序号、焦点、踏板、制动、转向、限速、按钮序号和结算确认。[Python](../src/rover/core/tianmen_ue_session.py) 以 60 Hz 推进双方，返回同序号的姿态、载荷、驻车、入区、作业、会车阶段、让行车及终局状态。实速驾驶在相邻两步间插值车身位置和朝向，最多引入一个物理步的显示延迟（约 16.7 ms）。停车、换向和位置突变直接对齐当前状态。速度、操作、碰撞和结算仍取仿真值。UE 只在首次定位时传送，之后保持连续运动，避免驾驶室随车移动时产生错误的运动模糊。驻车与作业操作重发到确认，重复包不重复执行。
 
-失焦或超过 350 ms 无有效控制即停止推进并保护停车，恢复后丢弃保护前的按钮操作。超过 5 秒失联即结束该局。大厅收到终局确认且子进程正常退出后才交付结果。下面的复验命令使用离屏 Qt、真实 UE 进程和临时历史库，自动驾驶 A 车连续两局。只在此验收模式下加速仿真，不能据此估算实际帧率或手驾表现。
+失焦或超过 350 ms 无有效控制即停止推进并保护停车，恢复后丢弃保护前的按钮操作。超过 5 秒失联即结束该局。大厅收到终局确认且子进程正常退出后才交付结果。下面的复验命令使用离屏 Qt、真实 UE 进程和临时历史库，自动驾驶 A 车连续两局。默认用 NullRHI 加速回放。加 `--realtime` 后使用 DX12 以 2560 × 1600 离屏运行，保留驾驶眼点与实速时钟，逐局核对会车、结算和 VSM 队列告警。两种检查都沿用真实大厅的结算流程，手动驾驶另验。
 
 ```powershell
 & $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --output "$out\Logs\Lobby"
+& $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --output "$out\Logs\Realtime" --realtime
 & $pythonPath -B -X utf8 -m unittest tests.test_tianmen_ue_session tests.test_tianmen_ue_process tests.test_tianmen_ue_lobby
 ```
 
@@ -146,6 +147,16 @@ $env:ROVER_TIANMEN_UE_GAME = $game
 | 2560 × 1600 离屏加速回放 | 双车零碰撞、耐久均 100%。补齐任务字体后同机位复拍，“驶往卸货区”显示完整。会车阶段出现一次 VSM 非 Nanite 标记队列溢出，后续按同一路段复测实速行驶。 |
 
 本机证据保存在 `Preflight/Integration12/Evidence`，含 `FixedLobby/delivery-lobby.json`、`Stops/interruption.json`、`automation.log` 和 `render`。自动回放使用原策略驾驶 A，尚待真人验证完整短途、真实窗口切换与手动会车。此轮不包含 UE 跨设备联机。
+
+#### UE 5.9.0 日用复验（2026-12-14）
+
+Windows、Python 3.12.10、PySide6 6.12.0、Win64 Development，项目版本见[构建与回退说明](ue5-assets.md#ue5-isolated-upgrade)。原实驾反馈确认剧烈抖动消失。自动检查使用同一仿真时钟与驾驶眼点，焦点由程序模拟。UE 的检查模式会等回包，日用模式有 10 ms 的发包间隔下限。高于 100 FPS 的同步表现和真人完整短途仍需单独验证。
+
+- 加速回放在两车交会时复现非 Nanite 标记队列溢出。关闭批处理或仅将定向光的 `r.Shadow.Virtual.ResolutionLodBiasDirectional` 从 −1.5 调到 −1.375，仍各触发一次。实测 −1.25 通过，代价是定向光阴影采样稍疏。只在独立运输进程遇到可伸缩性设置的 −1.5 时调整。编辑器、单车自由驾驶、用户覆盖值和 VSM 告警保持原样。
+- 用 `--realtime` 在原包和校验后的 NVMe 副本各连续跑两局。四局均完成会车和双车装卸，均未再记录该告警。每局只写一条临时历史，CSV 与 SQLite 一致。仿真 240.43–240.48 秒，含启动约 246–247 秒。整卡显存每秒采样峰值分别 4297、4524 MiB。日志与结果见 `Realtime`、`RealtimeNVMe`。加速对照图在 `OriginalDiag`、`RenderFinal`，加速画面不用于判断手驾运动模糊。
+- `benchmark.py --presets native` 在内置盘独立运行。六机位均为 2560 × 1600、100% 场景分辨率、软件 Lumen 和虚拟阴影，均无队列溢出。整卡峰值 5067 MiB。36 km/h 行驶帧时间 P50 / P95 两次为 34.56 / 41.18、38.07 / 46.70 ms，见 `Native59` 和 `Repeat59`。
+- 在同盘交替测试调整阴影前后的 5.9 可执行程序。行驶 P50 / P95（ms）按运行顺序为 `BeforeA` 33.77 / 43.58、`AfterA` 37.75 / 48.05、`AfterB` 36.11 / 45.68、`BeforeB` 35.95 / 44.05。新包这组慢帧耗时偏高。独立行驶未进入双车阴影设置分支，不能据此归因，后续按 GPU 耗时分项检查。
+- `python -B -X utf8 -m unittest discover -s tests -t . -v` 报告 1051 项、4 个跳过项，无失败。原生 Qt 环境补齐可选依赖后，`tests.test_android_room_tls` 与 `tests.test_mountain_gpu_renderer` 共 9 项通过。UE 相关 Python 专项 43 项、引擎自动化 9 项、试驾包冒烟和回环快照通过。另验失焦、取消、进程异常和通信中断，均停车且未误结算。
 
 <a id="ue5-stage-results"></a>
 
@@ -177,7 +188,7 @@ $env:ROVER_TIANMEN_UE_GAME = $game
 用下列命令复验。`$game` 指向本机完整试驾包内层可执行文件，`$pythonPath` 指向 Python 3.12。每次使用新目录，`summary.json` 汇总各组，详细记录和截图按镜位命名。`--gpu` 默认为 0，多显卡时指定游戏所用的 NVIDIA 显卡编号。
 
 ```powershell
-$trial = 'F:\RoverUE5\TianmenGraybox\Preflight\CabLayout'
+$trial = 'F:\RoverUE5\TianmenGraybox\Preflight\Engine59\Twin'
 $game = Join-Path $trial 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
 $result = Join-Path $trial ('Review\Profile-' + [guid]::NewGuid().ToString('N'))
 & $pythonPath -B tools/tianmen_ue5/benchmark.py --game $game --output "$result\Drive" `

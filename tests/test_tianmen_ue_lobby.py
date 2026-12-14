@@ -181,6 +181,30 @@ class TestTianmenUELobby(unittest.TestCase):
         self.assertIsNone(session.result_dialog)
         self.assertFalse(self.history.exists())
 
+    def test_realtime_check_requires_a_rendered_pass_and_rejects_shadow_overflow(self):
+        from examples import check_tianmen_ue_delivery as check
+
+        log = self.history.with_suffix(".log")
+        args = ["ue.exe", f"-ABSLOG={log}"]
+        passing = ("Creating D3D12 RHI with Max Feature Level SM6\n"
+                   "TIANMEN_DELIVERY phase=passing elapsed=104.52\n")
+        shadow = "LogConfig: Set CVar [[r.Shadow.Virtual.Enable:1]]\n"
+        complete = "TIANMEN_DELIVERY phase=complete elapsed=240.43 done=1 success=1\n"
+        log.write_text(complete, encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "pass"):
+            check._verify_realtime(args, 245.0, 240.43)
+        log.write_text(passing + complete, encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "shadow"):
+            check._verify_realtime(args, 245.0, 240.43)
+        log.write_text(shadow + passing + complete, encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "accelerated"):
+            check._verify_realtime(args, 35.0, 240.43)
+        self.assertEqual(check._verify_realtime(args, 245.0, 240.43), log.name)
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write("LogRenderer: Warning: [VSM] Non-Nanite Marking Job Queue overflow.\n")
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            check._verify_realtime(args, 245.0, 240.43)
+
     def test_offscreen_check_runs_two_rounds_in_temporary_history_and_rejects_a_live_process(self):
         from examples import check_tianmen_ue_delivery as check
 

@@ -46,7 +46,7 @@ UE 5.9.0 的 Win64 构建工具拒绝 MSVC 14.51。只有这个工具集时，�
 
 工程描述启用了 PythonScriptPlugin、EditorScriptingUtilities、Interchange、InterchangeAssets 和 ProceduralMeshComponent。编辑器内的 [Codex 接入](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 可选。5.9 下操作台导入和关卡生成都会重新编译材质，脚本为这两步启用离屏渲染，需能运行渲染器。字体导入、烘焙和无渲染冒烟测试仍使用 NullRHI。缓存检查以日志中 Zen 的数据目录为准，应在独立输出目录的 `Cache/Zen` 内。
 
-1.2 的运行基线是 UE 5.8.4。保留原版和固定试驾入口，按 [Epic 多版本安装说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/install-unreal-engine) 将 5.9 安装到另一目录。先在单独的输出目录操作。完整车模需要先复制本机的 `Authoring/Content`，不要共享可写目录或复用旧引擎缓存。两版可在同一台机器上分别复验。
+1.2 最初在 UE 5.8.4 上完成。下列命令记录本机升级过程。日用包已切换到 5.9.0，重新构建时将 `$next` 换成新的独立目录，避免覆盖现有包。保留原版和固定试驾入口，按 [Epic 多版本安装说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/install-unreal-engine) 将 5.9 安装到另一目录。先在单独的输出目录操作。完整车模需要先复制本机的 `Authoring/Content`，不要共享可写目录或复用旧引擎缓存。两版可在同一台机器上分别复验。
 
 ```powershell
 $next = 'F:\RoverUE5\TianmenGraybox\Preflight\Engine59\Twin'
@@ -84,7 +84,14 @@ if ($LASTEXITCODE) { throw 'Integration tests failed' }
 
 36 项 Python 测试和 9 项 Tianmen 引擎自动化通过。离屏大厅连续两局各结算一次并返回大厅，每局 240.433 仿真秒。取消、子进程异常、通信中断均停稳，未生成结算。DX12 加速回放双车完成短途，均无碰撞，耐久 100%。会车时出现一次 VSM 非 Nanite 标记队列溢出，需实速复查。
 
-在相同原生 2560 × 1600 六机位对照中，5.8.4 和 5.9.0 整卡显存采样峰值分别为 5375 和 5462 MiB。驾驶段两次帧时间 P50 / P95（毫秒）分别为 5.8.4 的 33.16 / 42.99、32.45 / 40.46 与 5.9.0 的 32.73 / 51.96、32.83 / 39.69。两版都没有达到稳定 60 FPS。记录位于本机 `Preflight/Engine59/Evidence` 的 `Native58`、`Native59`、`Repeat58`、`Repeat59`、`FinalLobby`、`Stops`、`input` 和 `render`。实键保舵、视角、动态画面与人工短途验收前继续保留 5.8.4 日用入口。
+在相同原生 2560 × 1600 六机位对照中，5.8.4 和 5.9.0 整卡显存采样峰值分别为 5375 和 5462 MiB。驾驶段两次帧时间 P50 / P95（毫秒）分别为 5.8.4 的 33.16 / 42.99、32.45 / 40.46 与 5.9.0 的 32.73 / 51.96、32.83 / 39.69。两版都没有达到稳定 60 FPS。记录位于本机 `Preflight/Engine59/Evidence` 的 `Native58`、`Native59`、`Repeat58`、`Repeat59`、`FinalLobby`、`Stops`、`input` 和 `render`。该次对照时尚未切换日用入口。
+#### 5.9 日用包与回退
+
+2026-12-14 以 `5af20db` 为起点，更新短途驾驶姿态和定向光阴影设置。用 UE 5.9.0 的 `Build.bat TianmenGraybox Win64 Development` 增量构建游戏模块，替换独立包内层 Win64 可执行文件，沿用既有烘焙资产。打包程序的 SHA-256 为 `CF30A3CB513DB5A0B4862259F6D5292FDD6D1E41E88D5A30C1B6FCEC50477D5E`。本轮没有重新生成关卡。运行方式和实速回归见[大厅短途](mountain-engine-migration.md#ue5-local-delivery)。
+
+- 大厅默认进入 `Preflight/Engine59/Twin`。指定旧包路径或使用 `Preflight/CabLayout/Start-Tianmen-Delivery.cmd` 可回退到原 5.8.4 二进制。回退仅切换 UE 包，继续共用工作区的 Python。
+- 编辑器用 `Engine59/Twin/Open-Tianmen-Editor.cmd`。本机 Unreal Assistant 使用 Custom 命令，直接指向本地的 `Codex-UE.cmd`，由它给子进程提供 Node、ACP 和回环直连设置。换机器需另行配置。验证时只读查询当前关卡与选中 Actor，核对实际工具返回。对话功能、编辑器工具与打包游戏相互独立。凭据和个人偏好留在本机。
+- 首次六机位测试遭遇 USB 存储中断，舍弃未完成样本。校验内层程序并比对 5 个已烘焙容器与索引后改用内置 NVMe 副本，报告和日志集中在本机 `D:/RoverUE5/Checks/20261214-Daily59/Evidence`。该目录的上一级也保留同版试驾入口，便于独立复核。
 
 ## 2. 源码与生成文件
 
@@ -97,7 +104,7 @@ if ($LASTEXITCODE) { throw 'Integration tests failed' }
 
 ## 3. 本机完整驾驶室
 
-固定试驾目录是 `F:\RoverUE5\TianmenGraybox\Preflight\CabLayout`。以下相对路径以该目录为起点。依赖记录随版本复查，涉及原车数据的文件保留在受控本机目录。公开源码与打包分发分别核对 [Twinmotion 条款](https://www.twinmotion.com/eula)及各项独立许可，分发授权待确认的素材不列入公开交付。
+原始资产与 5.8.4 回退包目录是 `F:\RoverUE5\TianmenGraybox\Preflight\CabLayout`。以下相对路径以该目录为起点。依赖记录随版本复查，涉及原车数据的文件保留在受控本机目录。公开源码与打包分发分别核对 [Twinmotion 条款](https://www.twinmotion.com/eula)及各项独立许可，分发授权待确认的素材不列入公开交付。
 
 | 来源及用途 | 必要输入与检查 |
 | --- | --- |

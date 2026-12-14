@@ -17,8 +17,10 @@ if TYPE_CHECKING:
     from rover.core.tianmen_ue_session import TianmenUESession
 
 
-_DEFAULT_TRIAL = Path("F:/RoverUE5/TianmenGraybox/Preflight/CabLayout")
+_PREFLIGHT = Path("F:/RoverUE5/TianmenGraybox/Preflight")
+_DEFAULT_TRIAL = _PREFLIGHT / "Engine59/Twin"
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
+_TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in (_DEFAULT_TRIAL, _PREFLIGHT / "CabLayout")}
 _KEYS = {"v", "kind", "token", "seq", "focused", "limit", "steer", "throttle", "brake",
          "action_id", "action", "finished_ack"}
 _STEP = 1 / 60
@@ -51,16 +53,39 @@ def _read_controls(data: bytes, token: str) -> dict | None:
     return msg
 
 
+def _display_pose(before: dict, current: dict, fraction: float) -> dict:
+    """Interpolate only the visible chassis, never the speed, controls or mission state."""
+    if (current["parked"] or before["parked"] or current["speed_mps"] == 0
+            or before["reversing"] != current["reversing"]):
+        return current
+    axes = ("x_cm", "y_cm", "z_cm")
+    delta = [current[key] - before[key] for key in axes]
+    yaw = math.remainder(current["yaw_deg"] - before["yaw_deg"], 360)
+    pitch = current["pitch_deg"] - before["pitch_deg"]
+    # Allow for slope and turning about the rear axle, but snap to corrections and teleports.
+    travel_cm = 100 * _STEP * max(before["speed_mps"], current["speed_mps"])
+    if math.hypot(*delta) > max(1.0, 2 * travel_cm) or max(abs(yaw), abs(pitch)) > 5:
+        return current
+    pose = current.copy()
+    for key, movement in zip(axes, delta):
+        pose[key] = before[key] + fraction * movement
+    pose["yaw_deg"] = math.remainder(before["yaw_deg"] + fraction * yaw, 360)
+    pose["pitch_deg"] = before["pitch_deg"] + fraction * pitch
+    return pose
+
+
 class DeliveryHost:
     """The first authenticated UE port owns the seat until this process exits."""
 
-    def __init__(self, session: "TianmenUESession", token: str, *, replay: bool = False):
+    def __init__(self, session: "TianmenUESession", token: str, *, replay: bool = False, autopilot: bool = False):
         self.session = session
         self._token = token
         self._replay = replay
+        self._autopilot = replay or autopilot
         self._peer = None
         self._seq = self._ack = 0
         self._debt = 0.0
+        self._previous: dict | None = None
         self._active = False
         self.last_input: float | None = None
         self.acknowledged = False
@@ -71,6 +96,7 @@ class DeliveryHost:
             self.session.halt()
         self._active = False
         self._debt = 0.0
+        self._previous = None
 
     def watchdog(self, now: float) -> None:
         if self.last_input is None:
@@ -106,16 +132,19 @@ class DeliveryHost:
                 if self._active and self.last_input is not None:
                     self._debt += min(.1, now - self.last_input)
                 self._active = True
-                # Replay advances the same physics in fixed steps and is only
-                # selected by the parent test harness, never by an input packet.
+                # Only the parent selects the pilot and clock. Real-time checks
+                # share the player's fixed-step accumulator and interpolation.
                 steps = 12 if self._replay else math.floor(self._debt / _STEP)
                 if not self._replay:
                     self._debt -= steps * _STEP
-                for _ in range(steps):
+                for step in range(steps):
+                    if not self._replay and step == steps - 1:
+                        # Use adjacent physics steps, even when one UE frame spans several steps.
+                        self._previous = self.session.snapshot()
                     self.session.advance(
                         _STEP, throttle=msg["throttle"], steer=msg["steer"], brake=msg["brake"],
                         limit=msg["limit"], action=msg["action"] if event > self._ack else "",
-                        autopilot=self._replay,
+                        autopilot=self._autopilot,
                     )
                     self._ack = event
                     if self.session.result is not None:
@@ -123,6 +152,11 @@ class DeliveryHost:
         self.last_input = now
         state = self.session.snapshot()
         self.sent_result = state["done"]
+        if self._previous is not None and not self.sent_result:
+            # One fixed step of visual latency handles zero-step frames without extrapolation.
+            fraction = self._debt / _STEP
+            state = dict(state, a=_display_pose(self._previous["a"], state["a"], fraction),
+                         b=_display_pose(self._previous["b"], state["b"], fraction))
         self.acknowledged |= msg["finished_ack"]
         payload = dict(state, v=2, kind="state", token=self._token, seq=self._seq, action_ack=self._ack)
         return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -134,7 +168,7 @@ def run_ue_delivery(
     """Run in the lobby worker. Only a UE-confirmed final state can be recorded."""
     if stop.is_set():
         return None
-    if check not in (None, "route", "input", "render"):
+    if check not in (None, "route", "input", "render", "realtime"):
         raise ValueError("Unknown delivery check")
     if game is None:
         game = Path(os.environ.get("ROVER_TIANMEN_UE_GAME") or _DEFAULT_TRIAL / _BINARY)
@@ -143,8 +177,7 @@ def run_ue_delivery(
     from rover.core.tianmen_ue_session import TianmenUESession
 
     game = game.resolve()
-    folder = log_dir or (game.parents[5] / "Logs" if game.is_relative_to(_DEFAULT_TRIAL) else game.parent / "Logs")
-    folder = folder.resolve()
+    folder = (log_dir or _TRIAL_ROOTS.get(game, game.parent) / "Logs").resolve()
     folder.mkdir(parents=True, exist_ok=True)
     temp = folder.parent / "Temp"
     temp.mkdir(parents=True, exist_ok=True)
@@ -155,16 +188,18 @@ def run_ue_delivery(
         args += ["-Unattended", "-NoSound", "-TianmenDeliveryCheck"]
         if check == "input":
             args.append("-TianmenDeliveryInputCheck")
-        if check == "render":
-            args += ["-RenderOffscreen", "-ForceRes", "-ResX=2560", "-ResY=1600",
-                     f"-TianmenDeliveryScreenshot={log.with_suffix('.png').as_posix()}"]
+        if check in ("render", "realtime"):
+            args += ["-RenderOffscreen", "-ForceRes", "-ResX=2560", "-ResY=1600"]
+            # The screenshot flag also turns the cab camera toward the dashboard.
+            if check == "render":
+                args.append(f"-TianmenDeliveryScreenshot={log.with_suffix('.png').as_posix()}")
         else:
             args.append("-NullRHI")
     else:
         args += ["-fullscreen", "-ResX=2560", "-ResY=1600"]
 
     token = secrets.token_hex(16)
-    host = DeliveryHost(TianmenUESession(), token, replay=check in ("route", "render"))
+    host = DeliveryHost(TianmenUESession(), token, replay=check in ("route", "render"), autopilot=check == "realtime")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(.02)

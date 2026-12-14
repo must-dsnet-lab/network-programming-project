@@ -1,17 +1,20 @@
 import json
+import math
+import os
 import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from rover.core.tianmen_ue_session import TianmenUESession
 from rover.desktop.tianmen_ue_process import DeliveryHost, run_ue_delivery
 
 
 class TestTianmenUEProcess(unittest.TestCase):
     def setUp(self):
         self.sim = Mock(result=None)
-        self.sim.snapshot.return_value = {"done": False}
+        self.sim.snapshot.return_value = {"done": False, "a": {"parked": True}, "b": {"parked": True}}
         self.host = DeliveryHost(self.sim, "secret")
         self.peer = ("127.0.0.1", 15000)
 
@@ -47,6 +50,67 @@ class TestTianmenUEProcess(unittest.TestCase):
         self.assertEqual([call.kwargs["action"] for call in steps], ["park", "", ""])
         self.assertTrue(all(call.kwargs["steer"] == -.4 for call in steps))
         self.assertIsNone(self.send(4, .07, action_id=3, action="service"))
+
+    def test_constant_speed_pose_tracks_render_time_at_multiple_frame_rates(self):
+        for hz in (48, 60, 75):
+            with self.subTest(hz=hz):
+                session = TianmenUESession()
+                self.host = DeliveryHost(session, "secret")
+                last = None
+                for i in range(3 * hz):
+                    state = self.send(i + 1, i / hz, steer=0, limit=6, action_id=1, action="park")
+                    if i < 2 * hz:
+                        continue
+                    pose = state["a"]
+                    self.assertAlmostEqual(pose["speed_mps"], 6 / 3.6)
+                    self.assertEqual(state["elapsed_s"], session.simulation.elapsed_s)
+                    if last:
+                        distance = math.hypot(pose["x_cm"] - last["x_cm"], pose["y_cm"] - last["y_cm"])
+                        self.assertAlmostEqual(distance, pose["speed_mps"] * 100 / hz, places=5)
+                    last = pose
+
+    def test_display_pose_uses_last_physics_step_and_shortest_yaw_without_mutating_state(self):
+        tick = 0
+
+        def advance(*args, **kwargs):
+            nonlocal tick
+            tick += 1
+
+        def snapshot():
+            pose = dict(x_cm=5 * tick, y_cm=0, z_cm=tick, yaw_deg=179 if tick < 2 else -179,
+                        pitch_deg=tick, speed_mps=3, steer=0, parked=False, reversing=False)
+            return dict(a=pose, b=dict(pose), elapsed_s=tick / 60, phase=str(tick), done=False)
+
+        self.sim.advance.side_effect = advance
+        self.sim.snapshot.side_effect = snapshot
+        self.send(1, 0)
+        state = self.send(2, 2.5 / 60)
+        for key in ("a", "b"):
+            self.assertAlmostEqual(state[key]["x_cm"], 7.5)
+            self.assertAlmostEqual(state[key]["z_cm"], 1.5)
+            self.assertAlmostEqual(state[key]["pitch_deg"], 1.5)
+            self.assertAlmostEqual(abs(state[key]["yaw_deg"]), 180)
+        self.assertEqual(state["phase"], "2")
+        self.assertAlmostEqual(self.send(3, 2.75 / 60)["a"]["x_cm"], 8.75)
+        self.assertEqual(self.send(4, 2.8 / 60, focused=False)["a"], snapshot()["a"])
+        self.assertEqual(self.send(5, 2.9 / 60)["b"], snapshot()["b"])
+
+    def test_stopping_switching_direction_teleport_and_final_result_are_immediate(self):
+        for change in (dict(speed_mps=0), dict(parked=True), dict(reversing=True), dict(x_cm=500), dict(done=True)):
+            with self.subTest(change=change):
+                self.host = DeliveryHost(self.sim, "secret")
+                before = dict(x_cm=0, y_cm=0, z_cm=0, yaw_deg=0, pitch_deg=0, speed_mps=3,
+                              steer=0, parked=False, reversing=False)
+                after = dict(before, x_cm=5)
+                after.update({k: v for k, v in change.items() if k != "done"})
+                self.sim.snapshot.return_value = dict(a=before, b=before, done=False)
+
+                def advance(*args, **kwargs):
+                    self.sim.snapshot.return_value = dict(a=after, b=after, done=change.get("done", False))
+
+                self.sim.advance.side_effect = advance
+                self.send(1, 0)
+                self.assertEqual(self.send(2, 1.5 / 60)["a"], after)
 
     def test_losing_focus_or_heartbeat_discards_controls_and_elapsed_time(self):
         self.send(1, 0)
@@ -84,6 +148,75 @@ class TestTianmenUEProcess(unittest.TestCase):
         self.assertEqual(self.sim.advance.call_args.kwargs["action"], "")
         self.send(5, .57, action_id=2, action="park")
         self.assertEqual(self.sim.advance.call_args_list[1].kwargs["action"], "park")
+
+    def _check_launch(self, check):
+        def capture_host(session, token, **options):
+            self.host = DeliveryHost(session, "secret", **options)
+            return self.host
+
+        with (
+            patch("rover.desktop.tianmen_ue_process.DeliveryHost", side_effect=capture_host),
+            patch.object(Path, "mkdir"),
+            patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
+            self.assertRaises(FileNotFoundError),
+        ):
+            run_ue_delivery(threading.Event(), game=Path(__file__), check=check)
+        return launch.call_args.args[0]
+
+    def test_realtime_check_drives_offscreen_at_wall_clock_speed_from_the_default_cab(self):
+        args = self._check_launch("realtime")
+        for flag in ("-TianmenDeliveryCheck", "-RenderOffscreen", "-ForceRes", "-ResX=2560", "-ResY=1600"):
+            self.assertIn(flag, args)
+        self.assertNotIn("-NullRHI", args)
+        self.assertFalse(any(arg.startswith("-TianmenDeliveryScreenshot") for arg in args))
+        self.assertEqual(self.send(1, 0)["elapsed_s"], 0)
+        first = self.send(2, 1.25 / 60, throttle=0)
+        second = self.send(3, 2.5 / 60, throttle=0)
+        self.assertGreater(first["a"]["speed_mps"], 0)
+        self.assertAlmostEqual(second["elapsed_s"], 2 / 60)
+        current = self.host.session.snapshot()["a"]
+        for axis in ("x_cm", "y_cm"):
+            self.assertAlmostEqual(second["a"][axis], (first["a"][axis] + current[axis]) / 2)
+        self.host.watchdog(1)
+        self.assertTrue(self.host.session.snapshot()["a"]["parked"])
+
+    def test_route_and_render_stay_accelerated_while_input_check_remains_manual(self):
+        for check in ("route", "render", "input"):
+            with self.subTest(check=check):
+                args = self._check_launch(check)
+                self.assertEqual("-NullRHI" in args, check != "render")
+                self.assertEqual(any(a.startswith("-TianmenDeliveryScreenshot=") for a in args), check == "render")
+                first = self.send(1, 0)
+                self.assertAlmostEqual(first["elapsed_s"], 0 if check == "input" else 12 / 60)
+                self.assertEqual(self.send(2, .05)["a"]["parked"], check == "input")
+
+    def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
+        preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")
+        daily = preflight / "Engine59/Twin"
+        fallback = preflight / "CabLayout"
+        binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
+        custom = preflight / "CabLayout/Other/game.exe"
+        for override, game, logs, expected_game, expected_logs in (
+            ("", None, None, daily / binary, daily / "Logs"),
+            (str(fallback / binary), None, None, fallback / binary, fallback / "Logs"),
+            (str(custom), None, None, custom, custom.parent / "Logs"),
+            (str(custom), daily / binary, preflight / "Review", daily / binary, preflight / "Review"),
+        ):
+            with self.subTest(override=override, game=game):
+                # Inspect the actual launch command without writing to a build or starting UE.
+                with (
+                    patch.dict(os.environ, {"ROVER_TIANMEN_UE_GAME": override}),
+                    patch.object(Path, "is_file", return_value=True),
+                    patch.object(Path, "mkdir"),
+                    patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
+                    self.assertRaises(FileNotFoundError),
+                ):
+                    run_ue_delivery(threading.Event(), game=game, log_dir=logs)
+                args = launch.call_args.args[0]
+                self.assertEqual(Path(args[0]), expected_game.resolve())
+                log = next(arg.removeprefix("-ABSLOG=") for arg in args if arg.startswith("-ABSLOG="))
+                self.assertEqual(Path(log).parent, expected_logs.resolve())
+                self.assertEqual(Path(launch.call_args.kwargs["env"]["TEMP"]), expected_logs.resolve().parent / "Temp")
 
     def test_missing_package_and_cancel_before_launch(self):
         with TemporaryDirectory() as folder:

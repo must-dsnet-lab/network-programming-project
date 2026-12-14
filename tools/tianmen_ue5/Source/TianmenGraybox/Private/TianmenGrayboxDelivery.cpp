@@ -4,6 +4,7 @@
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/CommandLine.h"
 #include "TianmenDeliveryLink.h"
 #include "TianmenDriveModel.h"
@@ -35,6 +36,18 @@ bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other)
 {
     auto Driver = MakeShared<FTianmenDeliveryDriver>();
     if (!Driver->Link.Open()) { return false; }
+    // Two full Twin trucks passing at arm's length overflow the non-Nanite marking
+    // queue at Epic's -1.5. Only tune the standalone delivery process, respecting overrides.
+    if (!GIsEditor)
+    {
+        IConsoleVariable* Bias = IConsoleManager::Get().FindConsoleVariable(
+            TEXT("r.Shadow.Virtual.ResolutionLodBiasDirectional"));
+        if (Bias && (Bias->GetFlags() & ECVF_SetByMask) == ECVF_SetByScalability && Bias->GetFloat() == -1.5f)
+        {
+            Bias->Set(-1.25f, ECVF_SetByScalability);
+            UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SHADOW directional_bias=%.2f"), Bias->GetFloat());
+        }
+    }
     Driver->Other = Other;
     if (Driver->bCheck)
     {
@@ -71,11 +84,11 @@ void ATianmenGrayboxTruck::LeaveDelivery()
     FPlatformMisc::RequestExitWithStatus(false, 0);
 }
 
-void ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds)
+void ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds, ETeleportType MoveType)
 {
     // The host supplies road-surface coordinates and is the sole motion authority.
     SetActorLocationAndRotation(Pose.RoadCm + FVector::UpVector * TianmenDrive::BodyCenterHeightCm,
-        FRotator(Pose.Pitch, Pose.Yaw, 0.0), false, nullptr, ETeleportType::TeleportPhysics);
+        FRotator(Pose.Pitch, Pose.Yaw, 0.0), false, nullptr, MoveType);
     SpeedCmPerSecond = Pose.SpeedMps * (Pose.bReversing ? -100.0 : 100.0);
     Steering = Pose.Steer;
     bParkingBrake = Pose.bParked;
@@ -103,13 +116,16 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         FPlatformMisc::RequestExitWithStatus(false, 1);
         return;
     }
+    // Teleport only on initial placement. Continuous motion must retain the previous
+    // transform so the cab's velocity cancels the driver's camera motion.
+    const auto MoveType = Frame.Seq == 0 ? ETeleportType::TeleportPhysics : ETeleportType::None;
     if (Driver.Link.Receive(Frame))
     {
         Driver.LastReply = Now;
         Driver.bAwaiting = false;
         if (Frame.ActionAck == Driver.ActionId) { Driver.Action.Reset(); }
-        ApplyDeliveryPose(Frame.A, Frame.ElapsedS - Before);
-        Other->ApplyDeliveryPose(Frame.B, Frame.ElapsedS - Before);
+        ApplyDeliveryPose(Frame.A, Frame.ElapsedS - Before, MoveType);
+        Other->ApplyDeliveryPose(Frame.B, Frame.ElapsedS - Before, MoveType);
         if (Driver.bCheck && !Other->HasRoadSupport())
         {
             UE_LOG(LogTemp, Error, TEXT("TIANMEN_DELIVERY_TEAMMATE_MISSING"));
