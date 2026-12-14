@@ -281,8 +281,8 @@ class TestTianmenUEProcess(unittest.TestCase):
 
     def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
         preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-        daily = Path("D:/RoverUE5/Checks/Stage14")
-        previous = daily.with_name("Stage13")
+        daily = Path("D:/RoverUE5/Checks/Stage141")
+        previous = daily.with_name("Stage14")
         prior = preflight / "Engine59/Twin"
         fallback = preflight / "CabLayout"
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
@@ -311,15 +311,18 @@ class TestTianmenUEProcess(unittest.TestCase):
                 self.assertEqual(Path(log).parent, expected_logs.resolve())
                 self.assertEqual(Path(launch.call_args.kwargs["env"]["TEMP"]), expected_logs.resolve().parent / "Temp")
 
-    def test_missing_daily_package_falls_back_to_stage13_then_preflight(self):
+    def test_missing_daily_package_falls_back_to_stage14_stage13_then_preflight(self):
+        stable = Path("D:/RoverUE5/Checks/Stage14")
         previous = Path("D:/RoverUE5/Checks/Stage13")
         prior = Path("F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin")
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
-        for root in (previous, prior):
+        candidates = (stable, previous, prior)
+        for index, root in enumerate(candidates):
+            installed = {base / binary for base in candidates[index:]}
             with (
                 self.subTest(root=root),
                 patch.dict(os.environ, {"ROVER_TIANMEN_UE_GAME": ""}),
-                patch.object(Path, "is_file", lambda path: path in (root / binary, prior / binary)),
+                patch.object(Path, "is_file", lambda path: path in installed),
                 patch.object(Path, "mkdir"),
                 patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
                 self.assertRaises(FileNotFoundError),

@@ -18,9 +18,10 @@ if TYPE_CHECKING:
 
 
 _PREFLIGHT = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage14")
+_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage141")
 _ENGINE_TRIAL = _PREFLIGHT / "Engine59/Twin"
-_DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage13"), _ENGINE_TRIAL)
+_DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage14"), _DEFAULT_TRIAL.with_name("Stage13"),
+                 _ENGINE_TRIAL)
 _TRIALS = (*_DAILY_TRIALS, _PREFLIGHT / "CabLayout")
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
 _TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in _TRIALS}

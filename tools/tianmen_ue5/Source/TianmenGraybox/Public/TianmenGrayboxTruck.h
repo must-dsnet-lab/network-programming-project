@@ -67,6 +67,7 @@ protected:
 
 private:
     friend class ATianmenGrayboxGameMode;
+    friend class ATianmenGrayboxHUD;
     friend class ATianmenGrayboxPlayerController;
 
     static constexpr double TwinSteeringWheelLockDegrees = 720.0;

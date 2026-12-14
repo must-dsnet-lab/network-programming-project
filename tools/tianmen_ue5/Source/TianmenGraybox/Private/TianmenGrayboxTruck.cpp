@@ -309,6 +309,10 @@ void ATianmenGrayboxTruck::ApplyViewMouseDelta(double DeltaX, double DeltaY, boo
 
 void ATianmenGrayboxTruck::UpdateCamera(double DeltaSeconds, bool bSnap)
 {
+    // The fast 720-degree wheel return smears the spokes. Keep exterior views
+    // on the project's normal post process and preserve TSR in every view.
+    Camera->PostProcessSettings.bOverride_MotionBlurAmount = bCabView && !bOverhead;
+    Camera->PostProcessSettings.MotionBlurAmount = 0.0f;
     if (bOverhead)
     {
         OverviewView.Apply(*Camera, ViewportSize());

@@ -136,6 +136,7 @@ class DeliveryLaunchDialog(QDialog):
         ue_layout.addWidget(QLabel(
             "Shift 轻点升档，长按降档\n"
             "W 前进　S 倒车　A / D 转向　空格制动\n"
+            "F 切换车内外　V 全图　C 回正视角\n"
             "P 切换驻车　E 装卸　Esc 退出试驾",
             objectName="details", wordWrap=True,
         ))

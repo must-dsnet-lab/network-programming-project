@@ -35,6 +35,9 @@ struct FTaskAssignmentView
     FString TripLabel;
     FString Durability;
     bool bLowHealth = false;
+    bool bMustEnterBay = false;
+
+    FLinearColor NextStepColor() const;
 };
 
 FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);

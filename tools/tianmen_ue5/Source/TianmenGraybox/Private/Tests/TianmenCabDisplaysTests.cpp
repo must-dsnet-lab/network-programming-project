@@ -65,6 +65,8 @@ bool FTianmenCabDeliveryTaskTest::RunTest(const FString& Parameters)
     Frame.A.bParked = true;
     Task = DeliveryTask(Frame, true);
     TestTrue(TEXT("Unload highlight only after parking"), Task.bIsUnloadStep && Task.NextStep == TEXT("E 卸货"));
+    const auto Unload = Task.NextStepColor();
+    TestTrue(TEXT("Unloading uses warm yellow"), Unload.R > 0.9f && Unload.G > 0.55f && Unload.B < 0.3f);
     Frame.A.bLoaded = false;
     Frame.A.bServiced = true;
     Task = DeliveryTask(Frame, true);
@@ -147,6 +149,65 @@ bool FTianmenCabDownhillTaskTest::RunTest(const FString& Parameters)
     Task = DeliveryTask(Frame, true);
     TestEqual(TEXT("A unloaded at the summit"), Task.Teammate, FString(TEXT("A 车已卸货")));
     TestEqual(TEXT("Both roles settled"), Task.NextStep, FString(TEXT("运输完成")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenBayInstructionTest, "Tianmen.CabScreens.BayInstructions",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenBayInstructionTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame Frame;
+    Frame.Phase = TEXT("waiting");
+    Frame.BayCenterM = 4800.0;
+    Frame.A.StationM = 4763.0;
+    Frame.B.StationM = 4837.0;
+    Frame.A.bParked = Frame.B.bParked = false;
+    const auto Regular = DeliveryTask(Frame, true).NextStepColor();
+    TestTrue(TEXT("Regular directions use warm yellow"), Regular.R > 0.9f && Regular.G > 0.55f && Regular.B < 0.3f);
+    for (const bool bPlayerB : {false, true})
+    {
+        Frame.bPlayerB = bPlayerB;
+        Frame.YieldingTruck.Reset();
+        TestFalse(TEXT("Approach alone cannot order bay entry"),
+            DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+        Frame.YieldingTruck = bPlayerB ? TEXT("A") : TEXT("B");
+        TestTrue(TEXT("Waiting for a teammate stays yellow"), DeliveryTask(Frame, true).NextStepColor().Equals(Regular));
+        TestFalse(TEXT("The other driver entering must not look like our own order"),
+            DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+        Frame.YieldingTruck = bPlayerB ? TEXT("B") : TEXT("A");
+        const auto Red = DeliveryTask(Frame, true).NextStepColor();
+        TestTrue(TEXT("Mandatory bay entry uses bright red"), Red.R > 0.9f && Red.G < 0.15f && Red.B < 0.15f);
+        TestTrue(TEXT("The fallback uses the same warning color"), DeliveryTask(Frame, false).NextStepColor().Equals(Red));
+        TestTrue(TEXT("Only the assigned driver receives the mandatory instruction"),
+            DeliveryTask(Frame, true).NextStep.StartsWith(TEXT("必须入湾")));
+        auto& Driver = bPlayerB ? Frame.B : Frame.A;
+        auto& Other = bPlayerB ? Frame.A : Frame.B;
+        Driver.bParked = true;
+        TestTrue(TEXT("An assigned truck parked early must still enter"), DeliveryTask(Frame, true).NextStepColor().Equals(Red));
+        TestTrue(TEXT("A parked driver still needs to release P and enter"),
+            DeliveryTask(Frame, true).NextStep.Contains(TEXT("必须入湾")));
+        for (const TCHAR* Phase : {TEXT("ready_to_pass"), TEXT("passing"), TEXT("ready_to_merge"),
+            TEXT("complete"), TEXT("aborted")})
+        {
+            Frame.Phase = Phase;
+            TestTrue(TEXT("Entry warning clears when the phase changes"), DeliveryTask(Frame, true).NextStepColor().Equals(Regular));
+            TestFalse(TEXT("No repeated entry during or after a pass"),
+                DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+        }
+        Frame.Phase = TEXT("waiting");
+        Frame.bDone = true;
+        TestTrue(TEXT("An ended run cancels entry"), DeliveryTask(Frame, true).NextStepColor().Equals(Regular));
+        Frame.bDone = false;
+        Driver.bInZone = true;
+        TestTrue(TEXT("Service takes precedence"), DeliveryTask(Frame, true).NextStepColor().Equals(Regular));
+        Driver.bInZone = false;
+        Driver.bParked = false;
+        Other.bServiced = true;
+        TestFalse(TEXT("A teammate already at its destination cancels stale bay orders"),
+            DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+        Other.bServiced = false;
+    }
     return true;
 }
 

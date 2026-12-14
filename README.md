@@ -160,12 +160,15 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 1.2 大厅短途 | [从大厅运行 775 米短途](docs/mountain-engine-migration.md#ue5-local-delivery)。驾驶 A 车，与 B 车 AI 会车，两端装卸后在大厅结算并重开。 |
 | 1.3 切换驾驶位 | [在同一大厅选 A 或 B](docs/mountain-engine-migration.md#ue5-role-swap)。选 B 车空载下山，AI 驾驶 A 车上山。两车完成装卸后共同结算。 |
 | 1.4 路线与难度 | [三条路线、三档难度、两个驾驶位](docs/mountain-engine-migration.md#ue5-route-matrix)。单人和 AI 配合，按本局路线会车、装卸，成功或失败后可重开。 |
+| 1.4.1 驾驶复验 | [指令颜色、驾驶室动态清晰度、导航距离、路缘碰撞及中文操作](docs/mountain-engine-migration.md#ue5-141)。[八项跟踪与手驾步骤](docs/tianmen-ue5-acceptance.md)区分本轮修正和后续多湾、坠崖及跨端验收。 |
 
 配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在大厅先选驾驶位、路线与难度，再点随路线变化的「UE5 …试驾」。A 车满载上山卸货，B 车空载下山装货。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。早期 2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
 
 [阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
 
 以下保留试驾各轮的人工复验清单。
+
+- [ ] **1.4.1 中途 B 车困难。** 用 `F` 和 `V` 查中文说明，快速回正方向盘，核对湾口与站口碰撞、导航距离和任务屏。换 A 车复查进湾指令。[手驾步骤及反馈格式](docs/tianmen-ue5-acceptance.md#drive-141)
 
 - [ ] **UE5 全图灰盒首轮。** 以 `v0.3.3-tianmen-preview` 为对照，核对长途全线路面、三处出发站、山顶工点和三处固定湾的几何。用灰盒货车实开急弯并试过代表湾，作为下一轮驾驶与场地验收的基线。 [试驾入口与验收](docs/mountain-engine-migration.md#ue5-full-graybox)
 - [ ] **UE5 第 1 轮 · 驾驶基础。** 手动试驾精细转向、左驾驾驶室、轻重撞击和无栏路缘下滑。 [手动试驾和复验](docs/mountain-engine-migration.md#ue5-driving-round)

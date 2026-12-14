@@ -10,6 +10,7 @@ struct FNavigationHints
     TOptional<int32> VehicleM;
     TOptional<int32> BendM;
     TOptional<int32> BayM;
+    bool bAssignedBay = false;
 };
 
 // Truck positions are chassis centers. Forward is the truck's horizontal heading.

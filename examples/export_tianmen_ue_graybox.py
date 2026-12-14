@@ -13,7 +13,9 @@ from sys import byteorder
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
 from rover.core.mountain_simulation import PLAYER_LATERAL_M, _at_road_point, _footprint, _road_contact, _vehicle_clearance
-from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.core.tianmen_delivery import (
+    BRIDGE_HALF_SPAN_M, DELIVERY_ROUTES, HAIRPIN_SWEEP_STATIONS_M, MARKING_WIDTH_M, build_delivery,
+)
 from rover.core.tianmen_scene import (
     TIANMEN_TRUCK, TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M, TIANMEN_TRUCK_TURN_RADIUS_M,
     TIANMEN_TRUCK_WHEELBASE_M, TIANMEN_TRUCK_WHEEL_RADIUS_M, TianmenTerrain, Vec3, _crossing_fraction,
@@ -21,18 +23,15 @@ from rover.core.tianmen_scene import (
 
 
 _STEM = "Tianmen_FullGraybox"
-_ROAD_STEP_M = 2
 _TERRAIN_STEP_M = 4.0
 _ROAD_CUT_M = 0.85
 _RIVER_HALF_WIDTH_M = 1.75
-_BRIDGE_HALF_SPAN_M = 5.0
 _INBOARD_BENCH_M = 1.1
 _INBOARD_FILL_M = 3.0
 _INBOARD_TAPER_M = 5.0
 _TERRAIN_EMBED_M = 0.12
 _BAY_TEST_RANGE_M = (5624.0, 5645.0, 5666.0)
 _BAY_PASS_LATERAL_M = -PLAYER_LATERAL_M
-_HAIRPIN_SWEEP_STATIONS_M = (5334.0, 5339.0, 5344.0, 5349.0, 5354.0, 5359.0, 5364.0, 5369.0, 5375.0)
 
 
 @dataclass(frozen=True)
@@ -216,8 +215,8 @@ def _walls(ground: _Ground, sections: list[_CrossSection], road: MountainRoad, c
     walls = _Mesh("RoadsideWalls", (0.34, 0.32, 0.29), True)
     footprints = _RoadFootprints(sections)
     for start, end in zip(sections, sections[1:]):
-        bridge = any(crossing - _BRIDGE_HALF_SPAN_M <= start.point.s_m
-                     and end.point.s_m <= crossing + _BRIDGE_HALF_SPAN_M for crossing in crossings)
+        bridge = any(crossing - BRIDGE_HALF_SPAN_M <= start.point.s_m
+                     and end.point.s_m <= crossing + BRIDGE_HALF_SPAN_M for crossing in crossings)
         valley_edge_open = not road.has_guardrail((start.point.s_m + end.point.s_m) / 2.0)
         for side, (top_a, top_b) in enumerate(zip(start.edges(), end.edges())):
             if side == 0 and valley_edge_open:
@@ -291,7 +290,7 @@ def _inboard_shoulder(ground: _Ground, sections: list[_CrossSection], pavement: 
     for index, (start, end) in enumerate(zip(sections, sections[1:])):
         a, b = stations[index:index + 2]
         if (over_lower_road[index] or over_lower_road[index + 1]
-                or any(a < crossing + _BRIDGE_HALF_SPAN_M and b > crossing - _BRIDGE_HALF_SPAN_M for crossing in crossings)
+                or any(a < crossing + BRIDGE_HALF_SPAN_M and b > crossing - BRIDGE_HALF_SPAN_M for crossing in crossings)
                 or not clear_of_road(planned_quad(start, end, (_INBOARD_FILL_M, _INBOARD_FILL_M)))):
             continue
         if spans and spans[-1][1] == index:
@@ -345,7 +344,7 @@ def _inboard_shoulder(ground: _Ground, sections: list[_CrossSection], pavement: 
 
 def _guardrail(mesh: _Mesh, start: _CrossSection, end: _CrossSection) -> None:
     # The inside face is a continuous barrier. The top gives its position a clear silhouette.
-    for offset, outside in ((0.03, True), (0.19, False)):
+    for offset, outside in ((-0.16, True), (0.0, False)):
         low_a = start.position(start.right_m + offset, 0.12)
         low_b = end.position(end.right_m + offset, 0.12)
         high_a = start.position(start.right_m + offset, 0.82)
@@ -354,8 +353,43 @@ def _guardrail(mesh: _Mesh, start: _CrossSection, end: _CrossSection) -> None:
             mesh.quad(low_a, high_a, high_b, low_b)
         else:
             mesh.quad(low_b, high_b, high_a, low_a)
-    _strip(mesh, start, end, (start.right_m + 0.03, start.right_m + 0.19),
-           (end.right_m + 0.03, end.right_m + 0.19), 0.82)
+    _strip(mesh, start, end, (start.right_m - 0.16, start.right_m),
+           (end.right_m - 0.16, end.right_m), 0.82)
+
+
+def _inboard_barriers(mesh: _Mesh, ground: _Ground, sections: list[_CrossSection], road: MountainRoad,
+                      pads: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Mark the protected left edge where the generated terrain drops away instead of rising."""
+    spans = []
+    for index, (start, end) in enumerate(zip(sections, sections[1:])):
+        station = (start.point.s_m + end.point.s_m) / 2
+        if any(lower <= station <= upper for lower, upper in pads):
+            continue
+        point = road.at(station)
+        _, left = road.bounds(station)
+        # Match the PySide6 cliff test against the actual UE terrain after road and river cuts.
+        if (ground.elevation(*point.offset_xy(left + 0.4)) < point.z_m - 2.0
+                and ground.elevation(*point.offset_xy(left + 3.0)) < point.z_m - 4.0):
+            if spans and spans[-1][1] == index:
+                spans[-1] = spans[-1][0], index + 1
+            else:
+                spans.append((index, index + 1))
+
+    intervals = []
+    for first, last in spans:
+        lower, upper = sections[first].point.s_m, sections[last].point.s_m
+        if upper - lower < 8.0:
+            continue
+        intervals.append((lower, upper))
+        profile = ((0.0, 0.0), (0.0, 0.74), (0.22, 0.74), (0.30, -0.10))
+        rows = [tuple(section.position(section.left_m + offset, height) for offset, height in profile)
+                for section in sections[first:last + 1]]
+        mesh.quad(*rows[0])
+        mesh.quad(*reversed(rows[-1]))
+        for a, b in zip(rows, rows[1:]):
+            for i in range(3):
+                mesh.quad(a[i], b[i], b[i + 1], a[i + 1])
+    return intervals
 
 
 def _distant_terrain(terrain: TianmenTerrain) -> _Mesh:
@@ -399,7 +433,7 @@ def _road_meshes(ground: _Ground, sections: list[_CrossSection], road: MountainR
             _strip(markings, start, end, (near - 0.04, near + 0.04), (far - 0.04, far + 0.04), 0.025)
         if int(s_start / 3.0) % 2 == 0:
             _strip(markings, start, end, (-0.06, 0.06), (-0.06, 0.06), 0.025)
-        if any(lower <= s_start < lower + 0.34 for lower in marked_zones):
+        if any(lower <= s_start < lower + MARKING_WIDTH_M for lower in marked_zones):
             _strip(markings, start, end, (start.right_m + 0.48, start.left_m - 0.48),
                    (end.right_m + 0.48, end.left_m - 0.48), 0.029)
     return pavement, rails, markings, protected
@@ -590,18 +624,10 @@ def main(argv: list[str] | None = None) -> int:
         ("GuardrailTest", 5380.0, PLAYER_LATERAL_M, False),
         ("ValleyEdgeTest", 5406.0, PLAYER_LATERAL_M, False),
         *((f"HairpinSweep{index:02d}", s_m, PLAYER_LATERAL_M, False)
-          for index, s_m in enumerate(_HAIRPIN_SWEEP_STATIONS_M, 1)),
+          for index, s_m in enumerate(HAIRPIN_SWEEP_STATIONS_M, 1)),
     )
     marked_zones = {s_m for feature in (*bays, *pads) for s_m in feature["zone_m"]}
-    required = {road.length_m, *marked_zones, *(s_m + 0.34 for s_m in marked_zones)}
-    required.update(route.bay_center_m for route in DELIVERY_ROUTES)
-    required.update(s_m for _, s_m, _, _ in start_points)
-    required.update(s_m for gap in road.guardrail_gaps_m for s_m in gap)
-    required.update(crossing + shift for crossing in scene.stream_crossings_m
-                    for shift in (-_BRIDGE_HALF_SPAN_M, 0, _BRIDGE_HALF_SPAN_M))
-    stations = set(range(0, ceil(road.length_m), _ROAD_STEP_M)) | {point.s_m for point in road.samples}
-    stations.update(required)
-    sections = [_section(road, s_m) for s_m in sorted(stations)]
+    sections = [_section(road, s_m) for s_m in road.pavement_stations_m]
     spawns = []
     edge_approaches = {"GuardrailTest", "ValleyEdgeTest"}
     for tag, s_m, lateral_m, downhill in start_points:
@@ -617,6 +643,7 @@ def main(argv: list[str] | None = None) -> int:
     ground = _Ground.from_dem(scene.terrain)
     pavement, rails, markings, protected = _road_meshes(ground, sections, road, marked_zones)
     river = _river_mesh(ground, scene.watercourse)
+    barriers = _inboard_barriers(rails, ground, sections, road, [pad["zone_m"] for pad in pads])
     wall = _walls(ground, sections, road, scene.stream_crossings_m)
     shoulder, shoulder_intervals, shoulder_embed = _inboard_shoulder(ground, sections, pavement, scene.stream_crossings_m)
     meshes = pavement, ground.mesh(), rails, wall, shoulder, river, markings, _distant_terrain(scene.terrain)
@@ -640,6 +667,7 @@ def main(argv: list[str] | None = None) -> int:
         "overview_points_cm": _overview_points(pavement, river, origin),
         "stations": pads, "bays": bays, "spawns": spawns, "stream_crossings_m": scene.stream_crossings_m,
         "guardrail_gaps_m": road.guardrail_gaps_m, "guardrail_intervals_m": protected,
+        "inboard_barrier_intervals_m": barriers,
         "inboard_shoulder_intervals_m": shoulder_intervals,
         "qa": {"terrain_grid_step_m": ground.spacing_m, "min_road_terrain_clearance_m": clearance,
                "min_bridge_water_clearance_m": bridge_clearance, "stacked_crossings": stacked,

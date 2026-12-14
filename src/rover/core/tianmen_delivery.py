@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass, replace
 from functools import partial
-from math import floor
+from math import ceil, floor
 
 from rover.core.mountain_impacts import Difficulty
 from rover.core.mountain_road import RoadPoint
@@ -17,6 +17,9 @@ _BAY_HALF_LENGTH_M = 17.0
 _BAY_TAPER_M = 12.0
 _BAY_WIDTH_M = 4.4
 _VALLEY_GUARDRAIL_GAPS_M = ((5400.0, 5420.0),)
+BRIDGE_HALF_SPAN_M = 5.0
+MARKING_WIDTH_M = 0.34
+HAIRPIN_SWEEP_STATIONS_M = (5334.0, 5339.0, 5344.0, 5349.0, 5354.0, 5359.0, 5364.0, 5369.0, 5375.0)
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,21 @@ DELIVERY_ROUTES = (
 )
 
 
+def _pavement_stations(scene: TianmenScene) -> tuple[float, ...]:
+    """Common tessellation for the collision strips and the exported UE pavement."""
+    stations = set(range(0, ceil(scene.road.length_m), 2))
+    stations.update(point.s_m for point in scene.road.samples)
+    for route in DELIVERY_ROUTES:
+        stations.update((route.start_m, route.end_m, route.bay_center_m))
+        for zone in (route.bay_zone, route.station_zone(worksite=False), route.station_zone(worksite=True)):
+            stations.update(station + offset for station in zone for offset in (0, MARKING_WIDTH_M))
+    stations.update(HAIRPIN_SWEEP_STATIONS_M)
+    stations.update(station for gap in _VALLEY_GUARDRAIL_GAPS_M for station in gap)
+    stations.update(crossing + shift for crossing in scene.stream_crossings_m
+                    for shift in (-BRIDGE_HALF_SPAN_M, 0, BRIDGE_HALF_SPAN_M))
+    return tuple(sorted(stations))
+
+
 def build_delivery(
     route: str, difficulty: str = "normal", ai_truck: TruckId | None = "B",
 ) -> tuple[TianmenScene, MountainTrafficSimulation]:
@@ -67,6 +85,7 @@ def build_delivery(
         _bay_taper_m=_BAY_TAPER_M,
         _bay_extra_width_m=_BAY_WIDTH_M,
         guardrail_gaps_m=_VALLEY_GUARDRAIL_GAPS_M,
+        pavement_stations_m=_pavement_stations(scene),
     )
     return replace(scene, road=road), MountainTrafficSimulation(
         road, ai_truck=ai_truck, transport_demo=True, delivery=itinerary, difficulty=Difficulty(difficulty),

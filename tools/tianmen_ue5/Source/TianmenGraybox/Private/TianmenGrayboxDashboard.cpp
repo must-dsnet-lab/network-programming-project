@@ -178,6 +178,12 @@ void ATianmenGrayboxTruck::CreateRuntimeDashboard()
     TwinmotionBody->SetLightingChannels(true, true, false);
     TwinmotionSteeringWheel->SetLightingChannels(true, true, false);
 
+    // The chase view and map can open before the driver ever uses the in-cab displays.
+    if (FApp::CanEverRender() && FPackageName::DoesPackageExist(TEXT("/Game/Tianmen/Cab/RuntimeDashboard/Fonts/DashboardChinese")))
+    {
+        RuntimeDashboardFont = LoadObject<UFont>(nullptr,
+            TEXT("/Game/Tianmen/Cab/RuntimeDashboard/Fonts/DashboardChinese.DashboardChinese"));
+    }
     RuntimeDashboardRoute = MakeShared<TianmenCabDisplays::FRoute>();
     TianmenCabDisplays::LoadRoute(*RuntimeDashboardRoute);
 }
@@ -186,11 +192,6 @@ void ATianmenGrayboxTruck::CreateDashboardTargets()
 {
     if (FApp::CanEverRender())
     {
-        if (FPackageName::DoesPackageExist(TEXT("/Game/Tianmen/Cab/RuntimeDashboard/Fonts/DashboardChinese")))
-        {
-            RuntimeDashboardFont = LoadObject<UFont>(nullptr,
-                TEXT("/Game/Tianmen/Cab/RuntimeDashboard/Fonts/DashboardChinese.DashboardChinese"));
-        }
         const auto MakeScreenTarget = [this](UStaticMeshComponent* Screen, int32 Width, int32 Height,
             bool bNavigation)
         {

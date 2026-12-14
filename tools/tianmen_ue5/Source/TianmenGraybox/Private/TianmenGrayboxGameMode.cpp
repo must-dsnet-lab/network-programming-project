@@ -1,6 +1,7 @@
 #include "TianmenGrayboxGameMode.h"
 
 #include "Camera/CameraComponent.h"
+#include "CanvasItem.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/InputComponent.h"
 #include "Components/SceneCaptureComponent2D.h"
@@ -8,6 +9,8 @@
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
 #include "Engine/Canvas.h"
+#include "Engine/Engine.h"
+#include "Engine/Font.h"
 #include "Engine/TargetPoint.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -25,61 +28,185 @@
 #include "TianmenDeliveryLink.h"
 #include "TianmenBridgeProbe.h"
 #include "TianmenGrayboxHUD.h"
+#include "TianmenDriveHUD.h"
 #include "TianmenDriveModel.h"
 #include "TianmenGrayboxPlayerController.h"
 #include "TianmenGrayboxRenderProbe.h"
 #include "TianmenGrayboxTruck.h"
 
+namespace TianmenDriveHUD
+{
+namespace
+{
+class FHUDLabel final : public FCanvasTextItem
+{
+public:
+    using FCanvasTextItem::FCanvasTextItem;
+    using FCanvasTextItem::GetTextSize;
+};
+
+// Rasterize at the viewport size. The public graybox also runs without the Chinese asset.
+void Label(UCanvas& Canvas, UFont& Font, const FString& Value, double X, double CenterY,
+    double Width, double Points, FLinearColor Color, bool bCentered = false)
+{
+    const FText Text = FText::FromString(Value);
+    const auto Paint = [&](FHUDLabel& Item)
+    {
+        const FVector2D Size = Item.GetTextSize(1.0f);
+        const double Fit = FMath::Min(1.0, Width / FMath::Max(1.0, Size.X));
+        Item.Scale *= Fit;
+        Item.Position.X = FMath::RoundToDouble(X + (bCentered ? (Width - Size.X * Fit) * 0.5 : 0.0));
+        Item.Position.Y = FMath::RoundToDouble(CenterY - Size.Y * Fit * 0.5);
+        Canvas.DrawItem(Item);
+    };
+    if (Font.FontCacheType == EFontCacheType::Runtime)
+    {
+        auto Raster = Font.GetLegacySlateFontInfo();
+        Raster.Size = FMath::Max(1.0f, FMath::RoundToFloat(Points));
+        FHUDLabel Item(FVector2D::ZeroVector, Text, Raster, Color);
+        Paint(Item);
+    }
+    else
+    {
+        FHUDLabel Item(FVector2D::ZeroVector, Text, &Font, Color);
+        Item.Scale = FVector2D(Points / 10.0, Points / 10.0);
+        Paint(Item);
+    }
+}
+
+const TCHAR* TrialLocation(FName Name, bool bChinese)
+{
+    if (Name == TEXT("Middle")) { return bChinese ? TEXT("山腰转运站") : TEXT("Mid station"); }
+    if (Name == TEXT("Short")) { return bChinese ? TEXT("上段补给站") : TEXT("Upper supply"); }
+    if (Name == TEXT("Summit")) { return bChinese ? TEXT("山顶工程站") : TEXT("Summit"); }
+    if (Name == TEXT("BayTest")) { return bChinese ? TEXT("会车湾") : TEXT("Passing bay"); }
+    if (Name == TEXT("Hairpin")) { return bChinese ? TEXT("发卡弯") : TEXT("Hairpin"); }
+    if (Name == TEXT("GuardrailTest")) { return bChinese ? TEXT("护栏测试") : TEXT("Guardrail"); }
+    if (Name == TEXT("ValleyEdgeTest")) { return bChinese ? TEXT("临崖测试") : TEXT("Valley edge"); }
+    return bChinese ? TEXT("山脚总站") : TEXT("Base station");
+}
+
+}
+}
+
 void ATianmenGrayboxHUD::DrawHUD()
 {
     Super::DrawHUD();
+    using namespace TianmenDriveHUD;
     const ATianmenGrayboxTruck* Truck = Cast<ATianmenGrayboxTruck>(GetOwningPawn());
-    if (Canvas == nullptr || Truck == nullptr || Truck->IsInCabView())
+    if (!Canvas || !Truck || Canvas->ClipX <= 0 || Canvas->ClipY <= 0) { return; }
+
+    // Match SetupPlayerInputComponent even while waiting for the first simulation frame.
+    const EMode Mode = SelectMode(Truck->IsInCabView(), Truck->IsInOverview(),
+        FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")));
+    if (Mode == EMode::Cab) { return; }
+    const bool bMap = Mode == EMode::Overview;
+    const auto* Frame = Truck->GetDeliveryFrame();
+    const bool bChinese = Truck->RuntimeDashboardFont != nullptr;
+    UFont* Font = bChinese ? Truck->RuntimeDashboardFont.Get() : UEngine::GetMediumFont();
+    if (!Font) { return; }
+
+    const FRows Rows = Controls(Mode, bChinese, Truck->IsParked(), Frame);
+    const FString Alert = ObstacleLabel(Truck->GetObstacle(), bChinese);
+    const bool bFooter = Mode == EMode::Delivery || !Alert.IsEmpty();
+    const auto Design = PanelDesign(Rows, bChinese, bMap, bFooter);
+    const double DesignWidth = Design.X, DesignHeight = Design.Y;
+    const auto Panel = FitPanel({Canvas->ClipX, Canvas->ClipY}, Design, bMap);
+    const double S = Panel.Scale;
+    const FLinearColor Ink(0.88f, 0.95f, 0.98f), Mint(0.25f, 0.90f, 0.78f), Amber(1.0f, 0.72f, 0.25f);
+    const FLinearColor Base(0.008f, 0.024f, 0.031f, 0.92f), Rule(0.065f, 0.15f, 0.17f);
+    const auto Box = [&](double X, double Y, double W, double H, FLinearColor Color)
     {
-        return;
-    }
-    if (Truck->IsInOverview())
+        DrawRect(Color, Panel.X + X * S, Panel.Y + Y * S, W * S, H * S);
+    };
+    const auto Text = [&](const FString& Value, double X, double Y, double W, FLinearColor Color,
+        double Points = 12.0, bool bCenter = false)
     {
-        DrawRect(FLinearColor(0.03f, 0.07f, 0.09f, 0.93f), 20.0f, 20.0f, 520.0f, 43.0f);
-        DrawText(TEXT("FULL ROUTE   Left drag: pan   Right drag: orbit   Wheel: zoom   C: reset   V: return"),
-            FLinearColor::White, 32.0f, 34.0f);
-        if (const APlayerController* Player = GetOwningPlayerController())
+        Label(*Canvas, *Font, Value, Panel.X + X * S, Panel.Y + Y * S, W * S, Points * S, Color, bCenter);
+    };
+    Box(0, 0, DesignWidth, DesignHeight, Base);
+    Box(0, 0, 3, bMap ? DesignHeight : 44, Mint);
+    if (!bMap)
+    {
+        TianmenCabDisplays::FVehicleView Vehicle;
+        Vehicle.SpeedKmh = Truck->GetSpeedKmh();
+        Vehicle.SpeedLimitKmh = Truck->GetThrottleLimitKmh();
+        Vehicle.bParked = Truck->IsParked();
+        Vehicle.bReverse = Truck->SpeedCmPerSecond < -5.0;
+        Vehicle.ChineseFont = Truck->RuntimeDashboardFont;
+        FString Context, Notice = Alert;
+        if (Frame)
         {
-            for (TActorIterator<ATianmenGrayboxTruck> It(GetWorld()); It; ++It)
-            {
-                FVector2D Position;
-                if (Player->ProjectWorldLocationToScreen(It->GetActorLocation() + FVector(0.0, 0.0, 150.0), Position)
-                    && Position.X >= 8.0 && Position.X <= Canvas->ClipX - 26.0 && Position.Y >= 8.0
-                    && Position.Y <= Canvas->ClipY - 8.0)
-                {
-                    const bool bLocal = *It == Truck;
-                    const FLinearColor Color = bLocal ? FLinearColor(0.25f, 0.90f, 0.78f) : FLinearColor(1.0f, 0.72f, 0.25f);
-                    DrawRect(FLinearColor(0.02f, 0.04f, 0.06f), Position.X - 7.0, Position.Y - 7.0, 14.0f, 14.0f);
-                    DrawRect(Color, Position.X - 4.0, Position.Y - 4.0, 8.0f, 8.0f);
-                    if (bLocal) { DrawText(TEXT("YOU"), Color, Position.X + 9.0, Position.Y - 8.0); }
-                }
-            }
+            const auto Job = TianmenCabDisplays::ApplyDeliveryFrame(*Frame, Vehicle);
+            Context = FString::Printf(TEXT("%s  %s"), Frame->bPlayerB ? TEXT("B") : TEXT("A"), *Job.TripLabel);
+            Notice = Job.NextStep + TEXT("    ") + Job.Durability;
         }
-        return;
+        else if (Mode == EMode::Delivery)
+        {
+            Notice = bChinese ? TEXT("等待车辆数据") : TEXT("Waiting for vehicle data");
+        }
+        else
+        {
+            const auto* Game = GetWorld()->GetAuthGameMode<ATianmenGrayboxGameMode>();
+            Context = TrialLocation(Game ? Game->GetScenario() : NAME_None, bChinese);
+        }
+        const FString Limit = Vehicle.SpeedLimitKmh > 0
+            ? FString::Printf(TEXT("%s %d"), bChinese ? TEXT("限速") : TEXT("Limit"), Vehicle.SpeedLimitKmh)
+            : (bChinese ? TEXT("限速未设") : TEXT("Limit unset"));
+        Text(FString::Printf(TEXT("%.1f km/h"), Vehicle.SpeedKmh), 16, 22, 124, Ink, 17);
+        Text(TianmenCabDisplays::TaskGearLabel(Vehicle, bChinese), 152, 22, 84, Mint);
+        Text(Limit, 250, 22, 100, Vehicle.SpeedLimitKmh > 0 ? Ink : Amber);
+        Text(Context, 360, 22, DesignWidth - 376, Mint);
+        Box(15, 44, DesignWidth - 30, 1, Rule);
+        if (bFooter)
+        {
+            Box(15, DesignHeight - 35, DesignWidth - 30, 1, Rule);
+            Text(Notice, 16, DesignHeight - 18, DesignWidth - 32, Amber);
+        }
     }
-    const auto* Mode = GetWorld()->GetAuthGameMode<ATianmenGrayboxGameMode>();
-    const FName Scenario = Mode == nullptr ? NAME_None : Mode->GetScenario();
-    const FString Speed = FString::Printf(TEXT("%.1f km/h     LIMIT %d     %s     %s"), Truck->GetSpeedKmh(),
-        Truck->GetThrottleLimitKmh(), Truck->IsParked() ? TEXT("PARKED") : TEXT("READY"), *Scenario.ToString());
-    DrawRect(FLinearColor(0.03f, 0.07f, 0.09f, 0.93f), 20.0f, 20.0f, 620.0f, 120.0f);
-    DrawText(Speed, FLinearColor::White, 33.0f, 27.0f, nullptr, 1.32f);
-    DrawText(TEXT("W/S  drive/reverse    A/D  steer    Right mouse  hold steering    Shift  limit    P  park"),
-        FLinearColor::White, 33.0f, 53.0f);
-    const bool bDelivery = Truck->GetDeliveryFrame() != nullptr;
-    DrawText(bDelivery ? TEXT("F  cab    V  full route    Left drag  orbit    C  center    Space  brake")
-        : TEXT("F  cab    V  full route    Left drag  orbit    C  center    Space  brake    R  reset"),
-        FLinearColor::White, 33.0f, 76.0f);
-    DrawText(bDelivery ? TEXT("E  service while parked at destination    Esc  return to lobby")
-        : TEXT("1-3  stations    4  bay    5  summit    6  hairpin    7  guardrail    8  open valley edge"),
-        FLinearColor::White, 33.0f, 98.0f);
-    if (!Truck->GetObstacle().IsEmpty())
+
+    double Y = bMap ? DesignHeight / 2 : 49 + RowHeight / 2;
+    for (const auto& Row : Rows)
     {
-        DrawText(Truck->GetObstacle(), FLinearColor(1.0f, 0.68f, 0.22f), 33.0f, 119.0f);
+        const double Start = RowStart(bChinese);
+        Text(Row.Title, 16, Y, Start - 27, Mint);
+        double X = Start;
+        for (const auto& Item : Row.Items)
+        {
+            const double Cap = KeyWidth(Item.Key);
+            Box(X, Y - 12, Cap, 25, Rule);
+            Box(X + 1, Y - 11, Cap - 2, 22, FLinearColor(0.033f, 0.084f, 0.10f));
+            Text(Item.Key, X + 4, Y - 1, Cap - 8, FLinearColor::White, 11, true);
+            X += Cap + 6;
+            const double Caption = SlotWidth(Item.Action);
+            Text(Item.Action, X, Y, Caption, Ink);
+            X += Caption + 16;
+        }
+        Y += RowHeight;
+    }
+
+    if (!bMap) { return; }
+    const APlayerController* Player = GetOwningPlayerController();
+    if (!Player) { return; }
+    for (TActorIterator<ATianmenGrayboxTruck> It(GetWorld()); It; ++It)
+    {
+        FVector2D Pos;
+        if (!Player->ProjectWorldLocationToScreen(It->GetActorLocation() + FVector(0, 0, 150), Pos)
+            || Pos.X < 8 * S || Pos.X > Canvas->ClipX - 8 * S || Pos.Y < 8 * S || Pos.Y > Canvas->ClipY - 8 * S)
+        {
+            continue;
+        }
+        const bool bLocal = *It == Truck;
+        const FLinearColor Color = bLocal ? Mint : Amber;
+        DrawRect(Base, Pos.X - 7 * S, Pos.Y - 7 * S, 14 * S, 14 * S);
+        DrawRect(Color, Pos.X - 4 * S, Pos.Y - 4 * S, 8 * S, 8 * S);
+        if (bLocal)
+        {
+            const double X = Pos.X + 58 * S < Canvas->ClipX ? Pos.X + 10 * S : Pos.X - 56 * S;
+            const double CenterY = FMath::Clamp(Pos.Y, Panel.Y + Panel.Height + 14 * S, Canvas->ClipY - 14 * S);
+            DrawRect(Base, X, CenterY - 12 * S, 46 * S, 24 * S);
+            Label(*Canvas, *Font, bChinese ? TEXT("本车") : TEXT("YOU"), X, CenterY, 46 * S, 11 * S, Color, true);
+        }
     }
 }
 

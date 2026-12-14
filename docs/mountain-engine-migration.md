@@ -2,7 +2,7 @@
 
 # 天门山 UE5 开发与原版对照基线
 
-[1.4 路线与难度](#ue5-route-matrix) · [接回运输流程](#ue5-integration-baseline) · [灰盒源码复现与素材清单](ue5-assets.md) · [开发规范](#ue5-development-workflow) · [性能验收](#ue5-stage-results) · [总路线](development-roadmap.md#tianmen-ue5-roadmap)
+[1.4.1 驾驶复验](#ue5-141) · [八项跟踪](tianmen-ue5-acceptance.md) · [1.4 路线与难度](#ue5-route-matrix) · [接回运输流程](#ue5-integration-baseline) · [灰盒源码复现与素材清单](ue5-assets.md) · [开发规范](#ue5-development-workflow) · [性能验收](#ue5-stage-results) · [总路线](development-roadmap.md#tianmen-ue5-roadmap)
 
 ## PySide6 对照基线
 
@@ -68,11 +68,13 @@ python -X utf8 -B -m unittest discover -s tests -t . -q
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\tianmen_ue5\prepare_graybox.ps1
 ```
 
-`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。[1.4 大厅试驾](#ue5-route-matrix) 从本机 `D:/RoverUE5/Checks/Stage14/Start-Tianmen-Delivery.cmd` 启动。`Preflight/Engine59/Twin` 保留原编辑工程和单车自由驾驶，`Preflight/CabLayout` 保留 UE 5.8.4 回退包。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
+`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。[1.4.1 大厅试驾](#ue5-141) 从本机 `D:/RoverUE5/Checks/Stage141/Start-Tianmen-Delivery.cmd` 启动。`Preflight/Engine59/Twin` 保留原编辑工程和单车自由驾驶，`Preflight/CabLayout` 保留 UE 5.8.4 回退包。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
 
 <a id="ue5-development-workflow"></a>
 
 ### UE5 开发规范
+
+开工与交付时核对[八项长期复验清单](tianmen-ue5-acceptance.md)。沿用轻量版与 UE5 共享规则、单局唯一裁决和电脑加移动设备的验收安排，区分模拟检查、独立包、手驾与跨端实机结果。
 
 | 工作 | 实际入口与约定 |
 | --- | --- |
@@ -112,7 +114,7 @@ Python 在 `127.0.0.1` 上绑定临时 UDP 端口，用子进程环境传递端�
 
 ### 1.2 大厅与 UE5 单机短途
 
-Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅优先查找本机 `D:/RoverUE5/Checks/Stage14` 下的 5.9.0 试驾包，缺包时依次查找 `D:/RoverUE5/Checks/Stage13`（仅短途普通）和 `F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin`。指定 `ROVER_TIANMEN_UE_GAME` 可换用其他版本。各版共用工作区的 Python，独立运行包、日志和临时目录按版本分开。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
+Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅优先查找本机 `D:/RoverUE5/Checks/Stage141` 下的 5.9.0 试驾包，缺包时依次查找 `D:/RoverUE5/Checks/Stage14`、`D:/RoverUE5/Checks/Stage13`（仅短途普通）和 `F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin`。指定 `ROVER_TIANMEN_UE_GAME` 可换用其他版本。各版共用工作区的 Python，独立运行包、日志和临时目录按版本分开。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
 
 ```powershell
 $game = Join-Path $out 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
@@ -201,7 +203,7 @@ Python 专项 52 项、UE 自动化 10 项通过。上面的全量 unittest 命�
 
 本机从 `D:/RoverUE5/Checks/Stage14/Start-Tianmen-Delivery.cmd` 打开原大厅。先选车、路线与难度，再点对应的「UE5 …试驾」。本轮是单人配 AI，驾驶位、路线和难度在开局时确定。重开沿用该局配置，返回大厅可重新选择。上一版保留在 `Stage13`。默认短途普通仍兼容旧版，非默认选项须收到匹配的 UE 回执才会推进，旧包漏报时返回大厅提示。
 
-里程按同一条山路的累计米数计算。A 车在下站满载出发，抵达山顶工程站（5950 米）卸货。B 车从山顶空载下山，到本局下站装货。导航只提示本局指定会车湾，入湾距离按行驶方向的入口计算，表中给出湾中心。先到的一方入湾驻车让行。
+里程按同一条山路的累计米数计算。A 车在下站满载出发，抵达山顶工程站（5950 米）卸货。B 车从山顶空载下山，到本局下站装货。1.4 旧包的导航只提示本局指定会车湾（[1.4.1](#ue5-141) 起另显示普通停车湾），入湾距离按行驶方向的入口计算，表中给出湾中心。先到的一方入湾驻车让行。
 
 | 路线 | 下站 | 单程 | 会车湾中心 | 货物 | 本机自动回放先让行 |
 | --- | --- | ---: | ---: | --- | --- |
@@ -238,6 +240,47 @@ python -B -X utf8 -m unittest discover -s tests -t . -v
 - `Evidence/Long` 是补字前的长途 B 车困难实时时钟试验。UE 结算 1314.20 秒，A/B 均 100% 耐久，日志未发现 VSM 标记队列溢出。整卡显存约每秒采样一次，峰值 4415 MiB。帧分析仅覆盖起步后 25000 帧，剔除最初 500 帧后平均 51.36 FPS，帧时间 P50 为 13.48 ms、P95 为 50.47 ms。没有达到稳定 60 FPS。完整行程的末段与 Python 测试存在时间重叠。
 - 退出异常单独记录。上面的全程实时局有 UE 成功终态，进程退出时启动器报告错误。最终包上给加速回放附加引擎 `-csvCaptureFrames`，长途 B 困难（3000 帧）和短途 B 困难（500 帧）均在结算确认之后退出异常，Windows 退出码 777003，见 `LongFinal` 和 `CsvShort`。这两次退出检查记为失败。保留严格的结算检查，启动器新增退出码和确认状态。
 - 用相同设置去掉帧采集参数，`LongControl`、`ShortControl` 两局回执齐全，Windows 和 UE 退出码均为 0。长途用时 1314.2 秒，会车停等 36.7 秒，零碰撞。另做 `LiveTail`，用相同 Python 规则先算到第 1254 秒，最后约 60 秒按实际时钟驱动独立包，结算和退出均正常。以上带画面试验日志未见 VSM 队列溢出。日常入口不使用该帧采集参数。本机记录导出 CSV 不受影响。最终包全程实时手驾仍待用户复验。
+
+<a id="ue5-141"></a>
+### 1.4.1 驾驶提示、路缘与动态清晰度
+
+2026-12-15，本机 Windows、Python 3.12.10、UE 5.9.0 Win64 Development。用 1.4 的独立副本重编驾驶模块、重新导入道路和字库并烘焙打包。保留 1.4 旧包。新版从 `D:/RoverUE5/Checks/Stage141/Start-Tianmen-Delivery.cmd` 启动。直接运行大厅且未指定包时也优先选本版。旧启动文件固定旧二进制，但两版均使用当前工作区的 Python。详见[复验清单](tianmen-ue5-acceptance.md#drive-141)。
+
+- 任务屏「下一步」下方的松闸、行驶、等待、并线、装卸采用暖黄。只在当前任务分配本车入湾且仍等待进湾时显示红色强制提示。导航显示行驶方向最近的湾，指定湾标为「会车湾」，普通湾标为「停车湾」。车辆和湾入口预览范围由 180 米增加至 300 米，急弯仍为 180 米。距离不会自行触发进湾。保留原单指定湾的裁决，[多湾分配](tianmen-ue5-acceptance.md#two-bays)留在阶段 5。
+- 第三人称分组显示中文操作、车辆状态和适用任务。全图保留单行平移、旋转、缩放、重置、返回。已将[字库](ue5-assets.md)加载提前至操作台初始化，首开外景也可用，车内屏幕渲染资源仍按需创建。无字体的基础包保留英文回退。
+- 保持转向、保舵、回正速率和抗锯齿设置，仅在驾驶室镜头覆盖运动模糊强度为零。透过风挡的景物也受这个镜头设置影响。
+- 正式运输碰撞与 UE 导出共用 4,990 个横断面，在同层道路上检查车身四角与车边跨过的横断面。把右侧护栏内面从侵入铺面 19 厘米处移到边缘。上山方向左侧地形陡降处补 47 段矮墙，避让站场，保留 5400–5420 米缺口。暂未做最终山体翻滚或不同材质碰撞。
+
+**复验命令**
+
+从仓库根目录使用项目虚拟环境。用新的证据目录，避免覆盖已有记录。源码重建另见[构建说明](ue5-assets.md#ue5-clean-build)。
+
+```powershell
+$out = 'D:/RoverUE5/Checks/Stage141'
+$game = Join-Path $out 'Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe'
+$env:PYTHONPATH = (Resolve-Path src).Path
+$dest = Join-Path $out ('Evidence/Repeat-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $dest | Out-Null
+python -B -X utf8 -m unittest discover -s tests -t . -v
+python -B -X utf8 -m examples.tianmen_ue_bridge --game $game --report "$dest/bridge-UE59.json"
+python -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --matrix --output "$dest/Matrix"
+python -B tools/tianmen_ue5/benchmark.py --game $game --output "$dest/Native" --presets native --views DashboardDrive
+Start-Process -FilePath $game -ArgumentList @('/Game/Tianmen/Maps/Lvl_TianmenGraybox','-NullRHI','-Unattended','-NoSound','-NoPause','-NoSplash','"-ExecCmds=Automation RunTests Tianmen"','"-TestExit=Automation Test Queue Empty"',"-ABSLOG=$dest/automation.log") -WindowStyle Hidden -Wait
+```
+
+**本机证据**保存在该版 `Evidence/`。以下为自动复验，手驾和物理双机另记。
+
+| 检查 | 结果与记录 |
+| --- | --- |
+| 编译与打包 | `build-chinese.log`、`regen.log`、`font.log`、`cook.log` 和 `stage.log`。烘焙仍有 Twinmotion 的 `MF_Roughness` 缺少两个表达式的警告，材质还需目视复核。已核对打包的路线数据及 OFL 文本。 |
+| UE | `baseline-red.log` 先复现三项提示失败。最终 `automation.log` 16 项通过，`fixed-smoke.log` 核对车模、操作台与镜面，`bridge-UE59.json` 有 UE 回执且进程退出码 0。 |
+| 两车与大厅 | `Matrix/delivery-lobby.json` 记录同一大厅三条路线、三档难度、两个驾驶位共 18 局，均在 NullRHI 加速检查下完成并正常退出，临时历史逐局增加至 18 条。 |
+| 2560 × 1600 离屏 | `ScreenA` 短途 A 简单、`ScreenB` 中途 B 困难、`LongControl` 长途 B 困难，加速运输分别用时 241.28、496.03、1314.20 模拟秒，日志未见 VSM 标记队列溢出。长途双车零碰撞、满耐久，有结算确认，退出码 0。 |
+| 人机界面 | 同镜位见 `Hud/Before*` 和 `Hud/Chinese*`。中途仿真状态回放见 `OldTask/`、`Task/`。A 车距指定湾约 243 米时预览，分配时约 20 米。对照 `BayA`、`BayB` 与 `WaitA` 核对单方红字、对方等候与驻车后的提示。 |
+| 动态轮辐 | `Rim/OldFast` 与 `Rim/FinalFast` 对比。固定驾驶室镜位，以每帧 20° 的角度序列经过 360°，对同角度静止参考的轮辐区域灰度平均绝对差从 4.781 降至 1.206。单换抗锯齿仍模糊。仅用于同条件截图比较，不代表手感或实际帧率。 |
+| 道路 | `Road/audit.log` 比对导出网格两侧 39,912 个平面采样点。最大横向偏差约 10.65 厘米降至 0.047 毫米以内。修复 5191.25、5195.75、5621 米处的指定误撞姿态以及 5351.25 米处漏撞。另见 `SceneValidation.json` 的 311 项 UE 探测，失败 0、最大误差 3.08 厘米。两类检查不能代替全线手驾。 |
+| Python | 94 项专项和 127 项道路相关测试均通过，两组有交集。首次全量出现一次 `test_delivery_requires_a_valid_udp_command_and_serves_cargo_through_the_seat_owner` 的 `fault_latched`，原因未定。模块 5 项、单项再跑三次均通过。最终 `unit-repeat.log` 1081 项，跳过 4，无失败。使用可选加密依赖和原生 Windows Qt 另跑 TLS、OpenGL 两个模块，`extra-tests.log` 9 项通过。 |
+| 性能 | `Native/summary.json`，原生 2560 × 1600，36 km/h，155 个样本。帧时间 P50 为 29.77 ms、P95 为 49.22 ms，整卡显存峰值 5137 MiB。单次短采样，尚未达到稳定 60 FPS。保留 1.4 帧采集退出异常的独立记录。 |
 
 <a id="ue5-stage-results"></a>
 

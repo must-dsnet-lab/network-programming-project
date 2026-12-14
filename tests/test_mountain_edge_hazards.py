@@ -1,10 +1,11 @@
 import unittest
 from dataclasses import replace
-from math import pi
+from bisect import bisect_right
+from math import cos, pi, sin
 
-from rover.core.mountain_impacts import Difficulty
+from rover.core.mountain_impacts import Difficulty, _road_boundary
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import LARGE_TRUCK, MountainDriveInput, _at_road_point
+from rover.core.mountain_simulation import LARGE_TRUCK, MountainDriveInput, _at_road_point, _footprint, _road_contact
 from rover.core.mountain_traffic import MountainTrafficSimulation, TransportAction
 from rover.core.tianmen_delivery import DeliveryRoute, build_delivery
 
@@ -99,6 +100,57 @@ class TestMountainEdgeHazards(unittest.TestCase):
             self.assertLess(sim.delivery.start_m + 30.0, gap[0])
             self.assertLess(gap[1], sim.delivery.end_m - 30.0)
             self.assertFalse(gap[0] < sim.road.bay_end_m and sim.road.bay_start_m < gap[1])
+
+    def test_truck_follows_mesh_edges_at_station_taper_hairpin_and_bay(self):
+        _, sim = build_delivery("short")
+        dimensions = sim.vehicle("A").truck.dimensions
+        # Signed clearances from clipping the real truck rectangle to each exported road quad.
+        for station, lateral, gap, edge in (
+            (5191.25, -5.66, 0.05698, "guardrail"),
+            (5195.75, 3.71, 0.03805, "rock_wall"),
+            (5351.25, 2.56, -0.02713, "rock_wall"),
+            (5621.00, -2.56, 0.04174, "guardrail"),
+        ):
+            with self.subTest(station=station):
+                truck = _at_road_point(sim.road.at(station), lateral, dimensions)
+                boundary = _road_boundary(sim.road, truck)
+                self.assertEqual(boundary.kind, edge)
+                self.assertAlmostEqual(boundary.gap_m, gap, delta=0.001)
+                self.assertEqual(_road_contact(sim.road, _footprint(truck), near_station_m=station),
+                                 edge if gap < 0 else None)
+
+    def test_actual_stacked_crossing_keeps_each_vehicle_on_its_own_deck(self):
+        _, sim = build_delivery("long", ai_truck=None)
+        for name, station in (("A", 4395.57), ("B", 4560.02)):
+            vehicle = sim.vehicle(name)
+            truck = _at_road_point(sim.road.at(station), 0, vehicle.truck.dimensions, reverse=name == "B")
+            sim._vehicles[name] = replace(vehicle, truck=truck)
+            contact = _road_boundary(sim.road, truck)
+            self.assertLess(abs(contact.station_m - station), 6.0)
+            self.assertGreater(contact.gap_m, 1.8)
+        sim.step(_IDLE, _IDLE, 0.02)
+        for name in ("A", "B"):
+            self.assertIsNone(sim.vehicle(name).impact.contact)
+            self.assertEqual(sim.vehicle(name).health, 100.0)
+
+    def test_valley_gap_starts_fall_only_when_centre_crosses_rendered_edge(self):
+        _, sim = build_delivery("short", ai_truck=None)
+        road = sim.road
+        stations = road.pavement_stations_m
+        index = bisect_right(stations, 5412)
+        a, b = stations[index - 1:index + 1]
+        x, y = (sum(pair) / 2 for pair in zip(*(road.at(s).offset_xy(road.bounds(s)[0]) for s in (a, b))))
+        station = (a + b) / 2
+        heading = road.at(station).heading_rad
+        vehicle = sim.vehicle("A")
+        for offset in (0.001, -0.001):
+            xy = x - offset * sin(heading), y + offset * cos(heading)
+            projection = road.project(*xy, near_station_m=station)
+            truck = replace(_at_road_point(projection.point, projection.lateral_m, vehicle.truck.dimensions),
+                            x_m=xy[0], y_m=xy[1])
+            sim._vehicles["A"] = replace(vehicle, truck=truck)
+            sim.step(_IDLE, _IDLE, 0.02)
+            self.assertEqual(sim.vehicle("A").fall is not None, offset < 0)
 
     def test_small_drop_strands_the_truck_but_preserves_remaining_health_in_each_difficulty(self):
         sim = self._simulation(lambda x, y: 38.0)

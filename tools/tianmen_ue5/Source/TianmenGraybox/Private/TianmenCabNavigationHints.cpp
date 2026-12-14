@@ -7,7 +7,8 @@ namespace TianmenCabDisplays
 {
 namespace
 {
-constexpr double LookAheadM = 180.0;
+constexpr double BendLookAheadM = 180.0;
+constexpr double TrafficLookAheadM = 300.0;
 constexpr double RoadsideReachCm = 800.0;
 constexpr double GradeToleranceCm = 250.0;
 
@@ -69,7 +70,7 @@ TOptional<int32> FindBend(const TArray<FRoadSample>& Samples, double EgoM, doubl
     const double SharpTurnDot = FMath::Cos(FMath::DegreesToRadians(42.0));
     const double MinimumM = Samples[0].ChainageM + ChordLengthM;
     const double MaximumM = Samples.Last().ChainageM - ChordLengthM;
-    for (double DistanceM = 0.0; DistanceM <= LookAheadM; DistanceM += ProbeSpacingM)
+    for (double DistanceM = 0.0; DistanceM <= BendLookAheadM; DistanceM += ProbeSpacingM)
     {
         const double ProbeM = EgoM + Direction * DistanceM;
         if (ProbeM < MinimumM || ProbeM > MaximumM) { continue; }
@@ -98,7 +99,7 @@ FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& Vehicle
     Hints.RoadDirection = Alignment > 0.0 ? 1 : -1;
     const double Direction = Hints.RoadDirection;
 
-    double NearestTruckM = LookAheadM;
+    double NearestTruckM = TrafficLookAheadM;
     for (const FVector& LocationCm : OtherTruckLocationsCm)
     {
         const TOptional<FRoadProjection> Truck = ProjectTruck(Route.Samples, LocationCm);
@@ -111,10 +112,10 @@ FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& Vehicle
         }
     }
 
-    double NearestBayM = LookAheadM;
+    // Every physical bay is visible. The selected route only changes the nearest bay's label.
+    double NearestBayM = TrafficLookAheadM;
     for (const FParkingBay& Bay : Route.Bays)
     {
-        if (AssignedBayM > 0.0 && (AssignedBayM < Bay.StartM || AssignedBayM > Bay.EndM)) { continue; }
         const double EntryM = Direction > 0.0 ? Bay.StartM : Bay.EndM;
         const double ExitM = Direction > 0.0 ? Bay.EndM : Bay.StartM;
         if (Direction * (ExitM - Ego->ChainageM) < 0.0) { continue; }
@@ -123,6 +124,7 @@ FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& Vehicle
         {
             NearestBayM = DistanceM;
             Hints.BayM = FMath::RoundToInt(DistanceM);
+            Hints.bAssignedBay = AssignedBayM > 0.0 && AssignedBayM >= Bay.StartM && AssignedBayM <= Bay.EndM;
         }
     }
     Hints.BendM = FindBend(Route.Samples, Ego->ChainageM, Direction);

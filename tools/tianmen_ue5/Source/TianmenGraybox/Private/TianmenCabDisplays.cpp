@@ -25,7 +25,8 @@ const FLinearColor Rule(0.045f, 0.093f, 0.093f);
 const FLinearColor TextColor(0.94f, 0.98f, 0.98f);
 const FLinearColor Muted(0.64f, 0.80f, 0.81f);
 const FLinearColor Accent(0.28f, 0.92f, 0.81f);
-const FLinearColor UnloadAccent(1.0f, 0.74f, 0.24f);
+const FLinearColor InstructionYellow(1.0f, 0.74f, 0.24f);
+const FLinearColor MandatoryRed(1.0f, 0.11f, 0.075f);
 const FLinearColor Warning(1.0f, 0.52f, 0.20f);
 
 class FDashboardTextItem final : public FCanvasTextItem
@@ -294,6 +295,11 @@ FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese)
     return bChinese ? TEXT("D 前进") : TEXT("D DRIVE");
 }
 
+FLinearColor FTaskAssignmentView::NextStepColor() const
+{
+    return bMustEnterBay ? MandatoryRed : InstructionYellow;
+}
+
 FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese)
 {
     const auto Label = [bChinese](const TCHAR* Chinese, const TCHAR* English)
@@ -333,7 +339,7 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     else { Task.Teammate += Label(TEXT("车已停稳"), TEXT("STOPPED")); }
     const bool bPassing = Frame.Phase == TEXT("passing");
     const bool bReady = Frame.Phase == TEXT("ready_to_pass");
-    const bool bWaiting = Frame.Phase == TEXT("waiting");
+    const bool bWaiting = Frame.Phase == TEXT("waiting") && !Other.bServiced;
     const bool bMerge = Frame.Phase == TEXT("ready_to_merge");
     const bool bYield = Frame.YieldingTruck == (Frame.bPlayerB ? TEXT("B") : TEXT("A"));
     if (Frame.bDone)
@@ -367,13 +373,15 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     }
     else if (bWaiting && bYield)
     {
-        Task.NextStep = Player.bParked ? Label(TEXT("P 松闸后入湾"), TEXT("P RELEASE AND ENTER BAY"))
-            : Label(TEXT("入湾停稳后按 P"), TEXT("STOP IN BAY AND PRESS P"));
+        // Only the authoritative assignment may turn a distance preview into an entry order.
+        Task.bMustEnterBay = true;
+        Task.NextStep = Player.bParked ? Label(TEXT("P 松闸 · 必须入湾"), TEXT("P RELEASE / ENTER BAY"))
+            : Label(TEXT("必须入湾 · 停稳按 P"), TEXT("ENTER BAY / STOP + P"));
     }
     else if (bWaiting && !Frame.YieldingTruck.IsEmpty())
     {
-        Task.NextStep = Frame.bPlayerB ? Label(TEXT("湾前等 A 车入湾"), TEXT("WAIT FOR A TO ENTER BAY"))
-            : Label(TEXT("湾前等 B 车入湾"), TEXT("WAIT FOR B TO ENTER BAY"));
+        Task.NextStep = Frame.bPlayerB ? Label(TEXT("湾前等 A 车"), TEXT("WAIT BEFORE BAY FOR A"))
+            : Label(TEXT("湾前等 B 车"), TEXT("WAIT BEFORE BAY FOR B"));
     }
     else if ((bReady || bPassing) && bYield)
     {
@@ -471,8 +479,7 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
         if (!Assignment.NextStep.IsEmpty())
         {
             DrawTaskLine(Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Accent);
-            DrawTaskLine(Assignment.NextStep, Y + 31.0, 3.45,
-                Assignment.bIsUnloadStep ? UnloadAccent : TextColor);
+            DrawTaskLine(Assignment.NextStep, Y + 31.0, 3.45, Assignment.NextStepColor());
             Y += 87.0;
         }
         if (!Assignment.Destination.IsEmpty())
@@ -556,13 +563,15 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
         : FindNavigationHints(Route, Vehicle.LocationCm, Forward, OtherTruckLocationsCm, Vehicle.BayCenterM);
     const auto DrawDistance = [&](const TCHAR* Label, const TOptional<int32>& Distance, double Y)
     {
-        Screen.Text(Label, FVector2D(16, Y), 3.35, Muted);
+        constexpr double LineWidth = SidePanelWidth - 28.0;
+        Screen.Text(Label, FVector2D(16, Y), 3.35, Muted, false, LineWidth);
         const FString Value = Distance.IsSet() ? FString::Printf(TEXT("%d m"), *Distance) : TEXT("—");
-        Screen.Text(Value, FVector2D(16, Y + 38), 4.05, Distance.IsSet() ? TextColor : Muted);
+        Screen.Text(Value, FVector2D(16, Y + 38), 4.05, Distance.IsSet() ? TextColor : Muted, false, LineWidth);
     };
     DrawDistance(Screen.Label(TEXT("前车"), TEXT("TRUCK")), Hints.VehicleM, 10.0);
     DrawDistance(Screen.Label(TEXT("急弯"), TEXT("BEND")), Hints.BendM, 124.0);
-    DrawDistance(Screen.Label(TEXT("停车湾"), TEXT("BAY")), Hints.BayM, 238.0);
+    DrawDistance(Hints.bAssignedBay ? Screen.Label(TEXT("会车湾"), TEXT("PASS BAY"))
+        : Screen.Label(TEXT("停车湾"), TEXT("BAY")), Hints.BayM, 238.0);
     const auto ToScreen = [&](const FVector& PointCm)
     {
         return OwnMarker + ProjectRelativeCm(PointCm, Vehicle.LocationCm, Forward) * PixelsPerCm;

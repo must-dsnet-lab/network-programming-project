@@ -211,7 +211,7 @@ class TestTianmenUELobby(unittest.TestCase):
         self.assertFalse(lobby.lan_button.isVisible())
         self.assertFalse(lobby.local_button.isVisible())
         hints = " ".join(label.text() for label in lobby.findChildren(QLabel) if label.isVisible())
-        for key in ("P", "E", "Shift", "Esc", "上段补给站 → 山顶工程站", "满载", "卸货", "AI 驾驶 B 车",
+        for key in ("P", "E", "Shift", "Esc", "F 切换", "V 全图", "C 回正", "上段补给站 → 山顶工程站", "满载", "卸货", "AI 驾驶 B 车",
                     "指定会车湾距起点约 453 米"):
             self.assertIn(key, hints)
         for count in (1, 2):

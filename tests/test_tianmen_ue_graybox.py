@@ -44,6 +44,7 @@ class TestTianmenUEGraybox(unittest.TestCase):
         for route in DELIVERY_ROUTES:
             with self.subTest(route=route.key):
                 scene, sim = build_delivery(route.key)
+                self.assertEqual(tuple(by_station), scene.road.pavement_stations_m)
                 self.assertEqual(bays[route.key]["zone_m"], [scene.road.bay_start_m, scene.road.bay_end_m])
                 self.assertEqual(pads[route.key]["zone_m"], list(sim.destination_zone("B")))
                 self.assertEqual(pads["worksite"]["zone_m"], list(sim.destination_zone("A")))
@@ -180,6 +181,53 @@ class TestTianmenUEGraybox(unittest.TestCase):
                 toward_valley = remainder(start["yaw_deg"] + degrees(road.at(station).heading_rad), 360)
                 self.assertGreater(toward_valley, 10)
                 self.assertLess(toward_valley, 25)
+
+    def test_barrier_faces_meet_pavement_and_only_mark_protected_edges(self):
+        mesh = next(mesh for mesh in self.gltf["meshes"] if mesh["name"] == "Guardrails")
+        primitive, = mesh["primitives"]
+        positions = self.gltf["accessors"][primitive["attributes"]["POSITION"]]
+        view = self.gltf["bufferViews"][positions["bufferView"]]
+        start = view["byteOffset"]
+        vertices = set(struct.iter_unpack("<3f", self.geometry[start:start + positions["count"] * 12]))
+        origin = self.manifest["origin_rover_m"]
+        samples = {sample["s_m"]: sample for sample in self.manifest["road_samples"]}
+
+        def has_vertex(station, side, height):
+            x, y, z = (p - shift for p, shift in zip(samples[station][side], origin))
+            return struct.unpack("<3f", struct.pack("<3f", x, z + height, -y)) in vertices
+
+        for station in samples:
+            self.assertEqual(has_vertex(station, "right_m", 0.82), not 5400 < station < 5420, station)
+        for station in (4560, 5500, 5550):
+            self.assertTrue(has_vertex(station, "left_m", 0.74), station)
+        self.assertFalse(has_vertex(5230, "left_m", 0.74))
+        for start, end in self.manifest["inboard_barrier_intervals_m"]:
+            self.assertGreaterEqual(end - start, 8.0)
+            for pad in self.manifest["stations"]:
+                lower, upper = pad["zone_m"]
+                self.assertTrue(end <= lower or start >= upper, (start, end, pad))
+
+    def test_packed_road_and_simulation_share_every_edge_segment(self):
+        _, simulation = build_delivery("long")
+        road = simulation.road
+        mesh = next(mesh for mesh in self.gltf["meshes"] if mesh["name"] == "Road")
+        positions = self.gltf["accessors"][mesh["primitives"][0]["attributes"]["POSITION"]]
+        view = self.gltf["bufferViews"][positions["bufferView"]]
+        x0, y0, _ = self.manifest["origin_rover_m"]
+        offset = view["byteOffset"]
+        vertices = [(x0 + x, y0 - y) for x, _, y in struct.iter_unpack(
+            "<fff", self.geometry[offset:offset + view["byteLength"]],
+        )]
+        stations = road.pavement_stations_m
+        self.assertEqual(len(vertices), 4 * (len(stations) - 1))
+        for i, (start, end) in enumerate(zip(stations, stations[1:])):
+            a, b, c, d = vertices[4 * i:4 * i + 4]
+            station = (start + end) / 2
+            for first, last in ((a, b), (d, c)):
+                middle = tuple((u + v) / 2 for u, v in zip(first, last))
+                hit = road.pavement_boundary((middle,), station, include_open=True)
+                self.assertLess(abs(hit.gap_m), 0.0001, station)
+                self.assertAlmostEqual(hit.station_m, station, delta=0.001)
 
     def test_open_valley_edge_has_no_artificial_side_wall(self):
         wall = next(mesh for mesh in self.gltf["meshes"] if mesh["name"] == "RoadsideWalls")

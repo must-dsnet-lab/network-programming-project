@@ -7,6 +7,7 @@ lateral points left when facing uphill, toward the rock wall.
 import math
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 
 
 STRAIGHT_WIDTH_M = 4.90
@@ -15,6 +16,9 @@ PRACTICE_BEND_WIDTH_M = 6.20
 _APRON_EXTENSION_M = 68
 _APRON_TAPER_M = 14.0
 _APRON_WIDTH_M = 36.0
+_DECK_WINDOW_M = 24.0
+
+type _XY = tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -40,6 +44,32 @@ class RoadProjection:
 
 
 @dataclass(frozen=True)
+class RoadBoundary:
+    gap_m: float
+    normal: _XY
+    kind: str
+    contact_point: _XY
+    station_m: float
+
+
+@dataclass(frozen=True)
+class _CrossSection:
+    point: RoadPoint
+    forward: _XY
+    right: _XY
+    left: _XY
+
+    def longitudinal(self, xy: _XY) -> float:
+        return (xy[0] - self.point.x_m) * self.forward[0] + (xy[1] - self.point.y_m) * self.forward[1]
+
+
+def _inward_normal(start: _XY, end: _XY) -> _XY:
+    dx, dy = end[0] - start[0], end[1] - start[1]
+    length = math.hypot(dx, dy)
+    return -dy / length, dx / length
+
+
+@dataclass(frozen=True)
 class MountainRoad:
     samples: tuple[RoadPoint, ...]
     bay_start_m: float
@@ -51,6 +81,8 @@ class MountainRoad:
     guardrail_gaps_m: tuple[tuple[float, float], ...] = ()
     # Physical pullouts that are not the meeting point assigned to this trip.
     other_bays_m: tuple[tuple[float, float], ...] = ()
+    # Only formal deliveries have a matching exported polygonal surface.
+    pavement_stations_m: tuple[float, ...] = field(default=(), repr=False)
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
     _projection_blocks: tuple[tuple[float, float, float, float, tuple[tuple[RoadPoint, RoadPoint], ...]], ...] = field(
         init=False, repr=False,
@@ -107,8 +139,8 @@ class MountainRoad:
         if near_station_m is not None:
             # A simulation step or a vehicle footprint corner cannot move
             # between the two station ranges of a vertically stacked road.
-            start_m = near_station_m - 24.0
-            end_m = near_station_m + 24.0
+            start_m = near_station_m - _DECK_WINDOW_M
+            end_m = near_station_m + _DECK_WINDOW_M
         for xmin, xmax, ymin, ymax, segments in self._projection_blocks:
             if segments[-1][1].s_m < start_m or segments[0][0].s_m > end_m:
                 continue
@@ -153,6 +185,78 @@ class MountainRoad:
     def has_guardrail(self, s_m: float) -> bool:
         """Return whether the valley-side edge is protected at this station."""
         return not any(start <= s_m <= end for start, end in self.guardrail_gaps_m)
+
+    @cached_property
+    def _pavement_sections(self) -> tuple[_CrossSection, ...]:
+        sections = []
+        for station in self.pavement_stations_m:
+            p = self.at(station)
+            right, left = self.bounds(station)
+            sections.append(_CrossSection(p, (math.cos(p.heading_rad), math.sin(p.heading_rad)),
+                                          p.offset_xy(right), p.offset_xy(left)))
+        return tuple(sections)
+
+    @cached_property
+    def _pavement_edges(self) -> tuple[tuple[_XY, _XY, bool], ...]:
+        sections = self._pavement_sections
+        return tuple((_inward_normal(a.right, b.right), _inward_normal(b.left, a.left),
+                      self.has_guardrail((a.point.s_m + b.point.s_m) / 2))
+                     for a, b in zip(sections, sections[1:]))
+
+    def pavement_boundary(self, footprint: tuple[_XY, ...], near_station_m: float, *,
+                          include_open: bool = False) -> RoadBoundary:
+        """Signed clearance to the actual tapered edges, restricted to the vehicle's deck."""
+        stations = self.pavement_stations_m
+        sections, edges = self._pavement_sections, self._pavement_edges
+        lower = max(0, bisect_left(stations, near_station_m - _DECK_WINDOW_M) - 1)
+        upper = min(len(sections) - 1, bisect_right(stations, near_station_m + _DECK_WINDOW_M))
+        best: tuple[float, _XY, str, _XY, int] | None = None
+
+        def check(i: int, xy: _XY) -> None:
+            nonlocal best
+            a = sections[i]
+            right, left, guarded = edges[i]
+            gap = (xy[0] - a.left[0]) * left[0] + (xy[1] - a.left[1]) * left[1]
+            if best is None or gap < best[0]:
+                best = gap, left, "rock_wall", xy, i
+            if guarded or include_open:
+                gap = (xy[0] - a.right[0]) * right[0] + (xy[1] - a.right[1]) * right[1]
+                if gap < best[0]:
+                    best = gap, right, "guardrail", xy, i
+
+        strips = []
+        for xy in footprint:
+            lo, hi = lower, upper
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if sections[mid].longitudinal(xy) >= 0:
+                    lo = mid
+                else:
+                    hi = mid
+            strips.append(lo)
+            check(lo, xy)
+
+        # Within one strip signed clearance is linear along a truck side. Its
+        # minimum is at a corner or at a cut by a transverse section. Check
+        # both faces at a cut so even the last millimetres of a rail count.
+        for index, end in enumerate(footprint):
+            start = footprint[index - 1]
+            first, last = sorted((strips[index - 1], strips[index]))
+            for i in range(first + 1, last + 1):
+                d = sections[i].longitudinal(start)
+                t = d / (d - sections[i].longitudinal(end))
+                xy = (start[0] + t * (end[0] - start[0]), start[1] + t * (end[1] - start[1]))
+                check(i - 1, xy)
+                check(i, xy)
+        assert best is not None
+        # Locate the impact on the same face used for the normal and clearance.
+        gap, normal, kind, xy, i = best
+        a, b = sections[i], sections[i + 1]
+        u, v = (a.left, b.left) if kind == "rock_wall" else (a.right, b.right)
+        dx, dy = v[0] - u[0], v[1] - u[1]
+        t = ((xy[0] - u[0]) * dx + (xy[1] - u[1]) * dy) / (dx * dx + dy * dy)
+        station = stations[i] + min(1.0, max(0.0, t)) * (stations[i + 1] - stations[i])
+        return RoadBoundary(gap, normal, kind, xy, station)
 
 
 _BEND = (20.0, 28.0, 64.0, 72.0)

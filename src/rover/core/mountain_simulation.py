@@ -288,6 +288,9 @@ def _drive_truck(
 
 
 def _road_contact(road: MountainRoad, footprint: Footprint, *, near_station_m: float | None = None) -> str | None:
+    if road.pavement_stations_m and near_station_m is not None:
+        contact = road.pavement_boundary(footprint, near_station_m)
+        return contact.kind if contact.gap_m < -1e-6 else None
     # Along a curved wall, a truck's side can cross a boundary between its
     # corners. Check intermediate points at roughly metre-scale intervals.
     for start, end in _edges(footprint):

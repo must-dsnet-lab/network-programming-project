@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from math import atan, ceil, cos, exp, hypot, radians, remainder, sin, sqrt, tau
 
-from rover.core.mountain_road import MountainRoad
+from rover.core.mountain_road import MountainRoad, RoadBoundary
 from rover.core.mountain_simulation import LARGE_EMPTY_MASS_KG, Point, TruckState, _edges, _footprint, _road_grade
 
 
@@ -52,21 +52,14 @@ class ImpactState:
     fall: FallState | None = None
 
 
-@dataclass(frozen=True)
-class _RoadBoundary:
-    gap_m: float
-    normal: Point
-    kind: str
-    contact_point: Point
-    station_m: float
-
-
 def _dot(a: Point, b: Point) -> float:
     return a[0] * b[0] + a[1] * b[1]
 
 
-def _road_boundary(road: MountainRoad, truck: TruckState) -> _RoadBoundary:
-    best: _RoadBoundary | None = None
+def _road_boundary(road: MountainRoad, truck: TruckState) -> RoadBoundary:
+    if road.pavement_stations_m:
+        return road.pavement_boundary(_footprint(truck), truck.s_m)
+    best: RoadBoundary | None = None
     for start, end in _edges(_footprint(truck)):
         dx, dy = end[0] - start[0], end[1] - start[1]
         count = ceil(hypot(dx, dy))
@@ -77,13 +70,22 @@ def _road_boundary(road: MountainRoad, truck: TruckState) -> _RoadBoundary:
             right_gap, left_gap = projection.lateral_m - right, left - projection.lateral_m
             heading = projection.point.heading_rad
             if right_gap < left_gap and (not road.guardrail_gaps_m or road.has_guardrail(projection.point.s_m)):
-                sample = _RoadBoundary(right_gap, (-sin(heading), cos(heading)), "guardrail", xy, projection.point.s_m)
+                sample = RoadBoundary(right_gap, (-sin(heading), cos(heading)), "guardrail", xy, projection.point.s_m)
             else:
-                sample = _RoadBoundary(left_gap, (sin(heading), -cos(heading)), "rock_wall", xy, projection.point.s_m)
+                sample = RoadBoundary(left_gap, (sin(heading), -cos(heading)), "rock_wall", xy, projection.point.s_m)
             if best is None or sample.gap_m < best.gap_m:
                 best = sample
     assert best is not None
     return best
+
+
+def _centre_off_valley_edge(road: MountainRoad, truck: TruckState) -> bool:
+    if not road.guardrail_gaps_m or road.has_guardrail(truck.s_m):
+        return False
+    if not road.pavement_stations_m:
+        return truck.lateral_m < road.bounds(truck.s_m)[0]
+    centre = road.pavement_boundary(((truck.x_m, truck.y_m),), truck.s_m, include_open=True)
+    return centre.kind == "guardrail" and centre.gap_m < -1e-6 and not road.has_guardrail(centre.station_m)
 
 
 def _pair_separation(a: TruckState, b: TruckState) -> tuple[float, Point]:
@@ -210,8 +212,7 @@ def _resolve_boundary(
     boundary = _road_boundary(road, proposal)
     if boundary.gap_m >= -1e-6:
         # The centre must leave the platform. Body overhang alone can still have wheel support.
-        if (road.guardrail_gaps_m and proposal.lateral_m < road.bounds(proposal.s_m)[0]
-                and not road.has_guardrail(proposal.s_m)):
+        if _centre_off_valley_edge(road, proposal):
             state = replace(state, fall=FallState(proposal.z_m, velocity), contact="fall",
                             rebound_x_mps=0.0, rebound_y_mps=0.0, _active_edge=None, _notice_s=0.0)
             return proposal, state, velocity
