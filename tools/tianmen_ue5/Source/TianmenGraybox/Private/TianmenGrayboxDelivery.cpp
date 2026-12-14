@@ -27,6 +27,7 @@ struct FTianmenDeliveryDriver
     bool bClosePass = false;
     bool bSimulateBlur = false;
     bool bAwaiting = false;
+    TArray<float> SharedFrameTimes;
     FString Screenshot;
 };
 
@@ -73,7 +74,7 @@ bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other, const FTia
 
 void ATianmenGrayboxTruck::QueueDeliveryAction(const TCHAR* Action)
 {
-    if (GetDeliveryFrame() && Delivery->Action.IsEmpty() && !Delivery->State.bDone)
+    if (GetDeliveryFrame() && Delivery->Action.IsEmpty() && !Delivery->State.bDone && !Delivery->State.InputBlocked())
     {
         ++Delivery->ActionId;
         Delivery->Action = Action;
@@ -117,6 +118,7 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     const double Now = FPlatformTime::Seconds();
     const double Before = Frame.ElapsedS;
     const FString PreviousPhase = Frame.Phase;
+    const FString PreviousStatus = Frame.Status;
     ATianmenGrayboxTruck* Other = Driver.Other.Get();
     if (!Other || Now - Driver.LastReply > 5.0)
     {
@@ -137,6 +139,11 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         Driver.LastReply = Now;
         Driver.bAwaiting = false;
         if (Frame.ActionAck == Driver.ActionId) { Driver.Action.Reset(); }
+        if (Frame.bShared && (MoveType == ETeleportType::TeleportPhysics || Frame.Status != PreviousStatus))
+        {
+            UE_LOG(LogTemp, Display, TEXT("TIANMEN_SHARED seat=%s status=%s"), Frame.bPlayerB ? TEXT("B") : TEXT("A"),
+                Frame.Status.IsEmpty() ? TEXT("live") : *Frame.Status);
+        }
         ApplyDeliveryPose(Frame.Player(), Frame.ElapsedS - Before, MoveType);
         Other->ApplyDeliveryPose(Frame.Teammate(), Frame.ElapsedS - Before, MoveType);
         // Use route separation, not camera distance across adjacent switchbacks.
@@ -179,6 +186,20 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         }
     }
 
+    // Diagnostics only. Measure rendered UE frames, independently of the host simulation clock.
+    if (Frame.bShared && Driver.bCheck && Frame.Seq && !Frame.InputBlocked() && !Driver.FinishedAt)
+    {
+        auto& Times = Driver.SharedFrameTimes;
+        if (Times.Num() < 30000) { Times.Add(DeltaSeconds * 1000.0f); }
+        if (Frame.bDone)
+        {
+            Times.Sort();
+            const auto* Client = GetWorld()->GetGameViewport();
+            const FIntPoint Size = Client && Client->Viewport ? Client->Viewport->GetSizeXY() : FIntPoint::ZeroValue;
+            UE_LOG(LogTemp, Display, TEXT("TIANMEN_SHARED_TIMING frames=%d size=%dx%d p50=%.2f p95=%.2f"),
+                Times.Num(), Size.X, Size.Y, Times[Times.Num()/2], Times[Times.Num()*95/100]);
+        }
+    }
     // Keep acknowledging the terminal state briefly so a dropped datagram cannot duplicate settlement.
     if (Frame.bDone)
     {
@@ -189,10 +210,15 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     const auto* Local = Player.GetLocalPlayer();
     FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
     bool bFocused = Driver.bCheck || (Viewport && Viewport->IsForegroundWindow());
-    if (!bFocused) { CancelKeyboardControls(); }
+    if (!bFocused || Frame.InputBlocked()) { CancelKeyboardControls(); }
     ControlKeys.StepSteering(FMath::Min(double(DeltaSeconds), 0.1));
     auto Input = ControlKeys.MakeInput(Player.IsInputKeyDown(EKeys::W), Player.IsInputKeyDown(EKeys::S),
         Player.IsInputKeyDown(EKeys::SpaceBar), bParkingBrake);
+    if (Frame.InputBlocked())
+    {
+        Input.Throttle = Input.Steering = 0.0;
+        Input.Braking = true;
+    }
     if (!Driver.bCheck && Frame.Seq)
     {
         // The rim, steering dial and front wheels share this frame's keyboard angle.

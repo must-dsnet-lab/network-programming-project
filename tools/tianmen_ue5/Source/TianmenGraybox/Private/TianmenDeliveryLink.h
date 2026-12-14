@@ -8,6 +8,7 @@ struct FTianmenDeliveryOptions
     bool bPlayerB = false;
     FString Route = TEXT("short");
     FString Difficulty = TEXT("normal");
+    bool bShared = false;
 
     bool IsValid() const;
     FName OriginMarker() const;
@@ -46,6 +47,8 @@ struct FTianmenDeliveryFrame : FTianmenDeliveryOptions
     double BayCenterM = 0.0;
     FString Reason;
     FString FallingTruck;
+    FString Status;
+    bool InputBlocked() const { return bShared && !Status.IsEmpty() && Status != TEXT("ready"); }
 
     const FTianmenDeliveryPose& Player() const { return bPlayerB ? B : A; }
     const FTianmenDeliveryPose& Teammate() const { return bPlayerB ? A : B; }

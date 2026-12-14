@@ -85,6 +85,7 @@ class DeliveryLaunchDialog(QDialog):
         self.ue_role_input.setAccessibleName("试驾车辆")
         self.ue_role_input.addItem("A 车 · 上山卸货", "A")
         self.ue_role_input.addItem("B 车 · 下山装货", "B")
+        self.ue_role_input.addItem("同机双窗 · A + B", "AB")
         self.ue_route_input = QComboBox(objectName="ueRoute")
         self.ue_route_input.setAccessibleName("试驾路线")
         for route in routes:
@@ -95,7 +96,7 @@ class DeliveryLaunchDialog(QDialog):
             self.ue_difficulty_input.addItem(label + "难度", key)
         self.ue_difficulty_input.setCurrentIndex(self.ue_difficulty_input.findData("normal"))
         home_layout.addWidget(self.local_button)
-        home_layout.addWidget(QLabel("离线运行。单人带 AI，或在这台电脑上打开两个驾驶窗口。",
+        home_layout.addWidget(QLabel("PySide6 轻量版。可单人带 AI，也可同机双窗驾驶。",
                                      objectName="modeDescription", wordWrap=True))
         home_layout.addSpacing(6)
         home_layout.addWidget(self.ue_button)
@@ -113,7 +114,7 @@ class DeliveryLaunchDialog(QDialog):
         home_layout.addSpacing(6)
         self.lan_button = QPushButton("局域网联机", objectName="modeChoice")
         home_layout.addWidget(self.lan_button)
-        home_layout.addWidget(QLabel("两台电脑各开一辆车。一位真人创建房间，另一位加入。",
+        home_layout.addWidget(QLabel("电脑可选 UE5 或轻量版，与同一网络中的队友各开一辆车。",
                                      objectName="modeDescription", wordWrap=True))
         home_layout.addSpacing(6)
         self.history_button = QPushButton("本机记录")
@@ -227,6 +228,8 @@ class DeliveryLaunchDialog(QDialog):
 
     def _ue_choice(self) -> DeliveryChoice:
         player = self.ue_role_input.currentData()
+        if player == "AB":
+            return DeliveryChoice(self.ue_route_input.currentData(), self.ue_difficulty_input.currentData(), None)
         return DeliveryChoice(self.ue_route_input.currentData(), self.ue_difficulty_input.currentData(),
                               "B" if player == "A" else "A", player)
 
@@ -237,8 +240,14 @@ class DeliveryLaunchDialog(QDialog):
     def _update_ue_details(self) -> None:
         choice = self._ue_choice()
         origin, destination = self._ue_stations(choice)
-        self.ue_button.setText(f"UE5 {self._routes[choice.route].label}试驾")
-        self._ue_details.setText(f"{origin} → {destination}　·　{cargo_name(choice.route)}　·　AI 驾驶 {choice.ai_truck} 车")
+        mode = "双窗" if choice.two_windows else "试驾"
+        self.ue_button.setText(f"UE5 {self._routes[choice.route].label}{mode}")
+        if choice.two_windows:
+            self._ue_details.setText(f"{origin} ⇄ {destination}　·　双人驾驶，可切换窗口操控 A / B 车")
+        else:
+            self._ue_details.setText(
+                f"{origin} → {destination}　·　{cargo_name(choice.route)}　·　AI 驾驶 {choice.ai_truck} 车"
+            )
         self.ue_error.hide()
 
     def show_ue_drive(self) -> DeliveryChoice:
@@ -249,20 +258,30 @@ class DeliveryLaunchDialog(QDialog):
         route = self._routes[choice.route]
         origin, destination = self._ue_stations(choice)
         bay_start, bay_end = route.bay_zone
-        if choice.host_truck == "A":
-            direction, cargo, service = "上山", "满载", "卸货"
-            bay_distance = bay_start - route.start_m
+        if choice.two_windows:
+            self._ue_title.setText(f"UE5 {route.label}双窗 · 双人驾驶 · {choice.difficulty_label}")
+            self._ue_route.setText(f"{origin} ⇄ {destination}　·　{route.length_m:.0f} 米　·　{cargo_name(route.key)}")
+            self._ue_mission.setText(
+                "A 车满载上山卸货，B 车空载下山装货。\n"
+                "点击窗口或按 Alt + Tab 切换车辆，失去焦点的车会自动驻车。\n"
+                "先到指定会车湾的车入湾驻车让行。到站后按 P 驻车，再按 E 作业。\n"
+                "两车完成后统一结算，关闭任一试驾窗口将结束本局。"
+            )
         else:
-            direction, cargo, service = "下山", "空载", "装货"
-            bay_distance = route.end_m - bay_end
-        self._ue_title.setText(f"UE5 {route.label}试驾 · {choice.host_truck} 车{direction} · {choice.difficulty_label}")
-        self._ue_route.setText(f"{origin} → {destination}　·　{route.length_m:.0f} 米　·　{cargo_name(route.key)}")
-        self._ue_mission.setText(
-            f"你{cargo}出发，AI 驾驶 {choice.ai_truck} 车。\n"
-            f"指定会车湾距起点约 {bay_distance:.0f} 米，先到的车入湾驻车让行。\n"
-            f"整车进入{destination}后停稳，按 P 驻车，再按 E {service}。\n"
-            "两车完成作业后，试驾窗口关闭并返回大厅结算。"
-        )
+            if choice.host_truck == "A":
+                direction, cargo, service = "上山", "满载", "卸货"
+                bay_distance = bay_start - route.start_m
+            else:
+                direction, cargo, service = "下山", "空载", "装货"
+                bay_distance = route.end_m - bay_end
+            self._ue_title.setText(f"UE5 {route.label}试驾 · {choice.host_truck} 车{direction} · {choice.difficulty_label}")
+            self._ue_route.setText(f"{origin} → {destination}　·　{route.length_m:.0f} 米　·　{cargo_name(route.key)}")
+            self._ue_mission.setText(
+                f"你{cargo}出发，AI 驾驶 {choice.ai_truck} 车。\n"
+                f"指定会车湾距起点约 {bay_distance:.0f} 米，先到的车入湾驻车让行。\n"
+                f"整车进入{destination}后停稳，按 P 驻车，再按 E {service}。\n"
+                "两车完成作业后，试驾窗口关闭并返回大厅结算。"
+            )
         self.local_button.setDefault(False)
         self.ue_stop_button.setText("结束试驾并返回大厅")
         self.ue_stop_button.setEnabled(True)

@@ -1,0 +1,180 @@
+"""Bridge one UE window to an existing authoritative Tianmen LAN seat."""
+
+from pathlib import Path
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+
+from rover.core.mountain_traffic import MountainTrafficSimulation, TrafficVehicle, TruckId
+from rover.core.tianmen_ue_session import UEPedals, estimate_steer, ue_snapshot
+from rover.desktop.mountain_lan_client import DeliveryLanConnection
+from rover.desktop.tianmen_ue_peer import UEPeer
+from rover.desktop.tianmen_ue_process import _PAUSE, _display_pose
+
+
+class DeliveryLanUE:
+    """Qt owns the authenticated connection, readiness, leave, reconnect and settlement.
+
+    The worker receives only immutable vehicle records and detached UE frame data.
+    It never advances the simulation or passes room credentials to the game.
+    """
+
+    def __init__(self, player: TruckId, *, route: str, difficulty: str, game: Path | None = None,
+                 log_dir: Path | None = None, check: str | None = None) -> None:
+        self._player = player
+        self._other: TruckId = "B" if player == "A" else "A"
+        self._route, self._difficulty = route, difficulty
+        self._options = dict(game=game, log_dir=log_dir, check=check)
+        self.ready = False
+        self.done = Event()
+        self.error: str | None = None
+        self.acknowledged = False
+        self.log: Path | None = None
+        self.screenshot: Path | None = None
+        self._stop = Event()
+        self._lock = Lock()
+        self._worker = Thread(target=self._run, name=f"tianmen-ue-lan-{player}", daemon=True)
+        self._connection: DeliveryLanConnection | None = None
+        self._status = "waiting"
+        self._drain_pending = False
+        self._frame: dict | None = None
+        self._previous: dict | None = None
+        self._received_at = 0.0
+        self._vehicle: TrafficVehicle | None = None
+        self._teammate: TrafficVehicle | None = None
+        self._pedals = UEPedals()
+        self._control_at: float | None = None
+        self._steer = 0.0
+
+    def start(self) -> None:
+        self._worker.start()
+
+    def close(self, *, wait: bool = False) -> None:
+        self._stop.set()
+        self.pause()
+        if wait and self._worker.ident is not None:
+            self._worker.join(timeout=4)
+
+    def _brake(self) -> None:
+        if self._control_at is not None and self._connection is not None:
+            self._connection.cancel_input()
+        self._control_at = None
+        self._steer = 0.0
+        self._pedals.reset()
+
+    def _suspend(self, status: str = "reconnecting") -> None:
+        # A quick disconnect and resume can both fit between two UE polls.
+        # Consume the pending packet even if UE never saw the paused status.
+        self._drain_pending |= not self._status
+        self._brake()
+        self._status = status
+        self._previous = None
+        self._connection = None
+
+    def pause(self) -> None:
+        """Hold the last authoritative pose until Qt supplies a fresh frame."""
+        with self._lock:
+            self._suspend()
+
+    def update(self, simulation: MountainTrafficSimulation, connection: DeliveryLanConnection,
+               *, status: str = "", fresh: bool = True) -> None:
+        """Called by Qt after applying the validated room snapshot to its simulation."""
+        with self._lock:
+            if self._stop.is_set() or self.done.is_set() or (self._frame and self._frame["done"]):
+                return
+            if self._connection is not connection:
+                self._suspend()
+            if (connection.config.seat != self._player or simulation.delivery is None
+                    or simulation.delivery.key != self._route or simulation.difficulty.value != self._difficulty):
+                self._suspend()
+                raise ValueError("UE5 试驾座位、路线或难度与当前房间不一致。")
+            if status:
+                self._suspend(status)
+            if not fresh:
+                return
+
+            now = monotonic()
+            teammate = simulation.vehicle(self._other)
+            other_steer = 0.0
+            terminal = simulation.delivery_result is not None
+            if terminal:
+                self._brake()
+            self._previous = None
+            if (self._frame and self._teammate and not terminal and not status and not self._status
+                    and now - self._received_at <= _PAUSE):
+                dt = simulation.elapsed_s - self._frame["elapsed_s"]
+                if 0 < dt <= _PAUSE:
+                    self._previous = self._frame
+                    other_steer = estimate_steer(self._teammate.truck, teammate.truck, dt)
+
+            self._connection = connection
+            self._status = "" if terminal else status
+            self._received_at = now
+            self._vehicle = simulation.vehicle(self._player)
+            self._teammate = teammate
+            self._frame = ue_snapshot(simulation, {self._player: self._steer, self._other: other_steer})
+
+    def _display(self, now: float) -> dict:
+        assert self._frame is not None
+        current = self._frame.copy()
+        if self._previous is not None:
+            dt = current["elapsed_s"] - self._previous["elapsed_s"]
+            fraction = min(1.0, (now - self._received_at) / dt)
+            for key in ("a", "b"):
+                current[key] = _display_pose(self._previous[key], current[key], fraction, dt)
+        role = self._player.lower()
+        current[role] = dict(current[role], steer=self._steer)
+        return current
+
+    def _exchange(self, msg: dict | None, *, stale: bool = False) -> tuple[dict, str] | None:
+        """UEPeer validates the packet and consumes each action id exactly once."""
+        now = monotonic()
+        link = self._connection
+        if self._frame is None:
+            return None
+        terminal = self._frame["done"]
+        if not terminal and link is not None and (link.done.is_set() or now - self._received_at > _PAUSE):
+            self._suspend()
+        if stale or self._drain_pending or (msg is not None and not msg["focused"]):
+            self._brake()
+        elif msg is not None and not self._status and not terminal and link is not None:
+            assert self._vehicle is not None
+            dt = 1 / 60 if self._control_at is None else min(.1, now - self._control_at)
+            self._control_at = now
+            self._steer = msg["steer"]
+            link.submit_input(self._pedals.controls(
+                self._vehicle, dt, throttle=msg["throttle"], steer=self._steer,
+                brake=msg["brake"], limit=msg["limit"],
+            ))
+            if msg["action"]:
+                link.request_action("cargo" if msg["action"] == "service" else "park")
+        if msg is None:
+            return None
+        self._drain_pending = False
+        return self._display(now), "" if terminal else self._status
+
+    def _run(self) -> None:
+        try:
+            with UEPeer(self._player, route=self._route, difficulty=self._difficulty, **self._options) as peer:
+                self.log, self.screenshot = peer.log, peer.screenshot
+                while not self._stop.is_set():
+                    code = peer.exit_code
+                    if code is not None:
+                        if code or not self.ready:
+                            self.error = f"UE5 试驾窗口异常退出（{code}），可重新打开试驾。"
+                        return
+                    with self._lock:
+                        msg = peer.poll()
+                        if msg is not None:
+                            self.ready = True
+                            self.acknowledged = peer.acknowledged
+                        response = self._exchange(msg, stale=peer.stale)
+                    if response is not None:
+                        state, status = response
+                        peer.reply(state, status=status)
+                    else:
+                        sleep(.001)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.error = str(exc)
+        finally:
+            self.pause()
+            self.done.set()

@@ -131,6 +131,26 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Reply(*Server, LongReply);
     TestTrue(TEXT("Matched trip decoded"), Long.Receive(Frame));
     TestEqual(TEXT("Selected bay comes from host"), Frame.BayCenterM, 3050.0);
+    TestFalse(TEXT("Legacy single seat stays compatible"), Input->HasField(TEXT("shared")));
+    FTianmenDeliveryOptions Shared;
+    Shared.bShared = true;
+    FTianmenDeliveryLink Pair;
+    if (!TestTrue(TEXT("Shared A opens"), Pair.Open(Endpoint->GetPort(), Token, Shared))) { return false; }
+    Pair.Send(0, 0, true, 0, true, 1, TEXT("park"), false);
+    Input = ReadInput();
+    if (!TestTrue(TEXT("Two-player capability"), Input && Input->GetBoolField(TEXT("shared")))) { return false; }
+    Reply(*Server, First);
+    const auto WithStatus = [&](const TCHAR* Value)
+    {
+        return First.Replace(TEXT("\"phase\""), *FString::Printf(TEXT("\"status\":\"%s\",\"phase\""), Value));
+    };
+    Reply(*Server, WithStatus(TEXT("invalid")));
+    TestFalse(TEXT("No status or invalid status must not release a shared seat"), Pair.Receive(Frame));
+    Reply(*Server, WithStatus(TEXT("waiting")));
+    TestTrue(TEXT("Waiting seat cannot drive"), Pair.Receive(Frame) && Frame.InputBlocked());
+    Pair.Send(0, 0, true, 0, true, 1, TEXT(""), false);
+    Reply(*Server, WithStatus(TEXT("")).Replace(TEXT("\"seq\":1"), TEXT("\"seq\":2")));
+    TestTrue(TEXT("Live seat can drive"), Pair.Receive(Frame) && !Frame.InputBlocked());
     return true;
 }
 #endif

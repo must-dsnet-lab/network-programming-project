@@ -355,6 +355,13 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
             Task.NextStep = Label(TEXT("车辆耐久耗尽"), TEXT("TRUCK DISABLED"));
         }
     }
+    else if (Frame.InputBlocked())
+    {
+        Task.NextStep = Frame.Status == TEXT("reconnecting")
+            ? Label(TEXT("已中断 · 等待恢复"), TEXT("LINK LOST / RECONNECT"))
+            : Frame.Status == TEXT("waiting") ? Label(TEXT("等待队友"), TEXT("WAIT FOR TEAMMATE"))
+            : Label(TEXT("已暂停"), TEXT("PAUSED"));
+    }
     else if (Player.bServiced)
     {
         Task.NextStep = Frame.bPlayerB ? Label(TEXT("等待 A 车卸货"), TEXT("WAIT FOR A TO UNLOAD"))

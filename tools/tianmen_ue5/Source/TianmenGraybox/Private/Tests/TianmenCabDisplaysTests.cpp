@@ -320,4 +320,24 @@ bool FTianmenCabNavigationRoadFocusTest::RunTest(const FString& Parameters)
         FindNearestRoadChainageM(Route, FVector(32, 80, 5020)), 332.0);
     return true;
 }
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenSharedTaskTest, "Tianmen.CabScreens.SharedTask",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenSharedTaskTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame State;
+    State.bShared = true;
+    State.YieldingTruck = TEXT("A");
+    State.Phase = TEXT("waiting");
+    State.Status = TEXT("waiting");
+    using TianmenCabDisplays::DeliveryTask;
+    TestEqual(TEXT("No stale instructions before both connect"), DeliveryTask(State, true).NextStep, FString(TEXT("等待队友")));
+    State.Status = TEXT("reconnecting");
+    TestTrue(TEXT("Room interruption overrides the previous order"), DeliveryTask(State, true).NextStep.Contains(TEXT("中断")));
+    State.Status = TEXT("paused");
+    TestFalse(TEXT("Paused does not order entry"), DeliveryTask(State, true).bMustEnterBay);
+    State.Status.Reset();
+    TestTrue(TEXT("Resumed instruction visible"), DeliveryTask(State, true).bMustEnterBay);
+    return true;
+}
 #endif

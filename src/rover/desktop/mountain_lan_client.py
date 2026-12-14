@@ -402,6 +402,15 @@ class DeliveryLanConnection:
         with self._lock:
             self._input, self._input_at = controls, monotonic()
 
+    def cancel_input(self) -> None:
+        """Brake and discard actions not yet picked up by the management thread."""
+        self.submit_input(_IDLE_INPUT)
+        while True:
+            try:
+                self._actions.get_nowait()
+            except Empty:
+                return
+
     def request_action(self, action: str) -> None:
         try:
             self._actions.put_nowait(action)

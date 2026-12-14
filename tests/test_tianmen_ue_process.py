@@ -281,8 +281,8 @@ class TestTianmenUEProcess(unittest.TestCase):
 
     def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
         preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-        daily = Path("D:/RoverUE5/Checks/Stage141")
-        previous = daily.with_name("Stage14")
+        daily = Path("D:/RoverUE5/Checks/Stage17")
+        previous = daily.with_name("Stage141")
         prior = preflight / "Engine59/Twin"
         fallback = preflight / "CabLayout"
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
@@ -311,12 +311,12 @@ class TestTianmenUEProcess(unittest.TestCase):
                 self.assertEqual(Path(log).parent, expected_logs.resolve())
                 self.assertEqual(Path(launch.call_args.kwargs["env"]["TEMP"]), expected_logs.resolve().parent / "Temp")
 
-    def test_missing_daily_package_falls_back_to_stage14_stage13_then_preflight(self):
+    def test_missing_daily_package_can_use_older_single_player_builds(self):
         stable = Path("D:/RoverUE5/Checks/Stage14")
         previous = Path("D:/RoverUE5/Checks/Stage13")
         prior = Path("F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin")
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
-        candidates = (stable, previous, prior)
+        candidates = (stable.with_name("Stage141"), stable, previous, prior)
         for index, root in enumerate(candidates):
             installed = {base / binary for base in candidates[index:]}
             with (

@@ -89,7 +89,7 @@ if ($LASTEXITCODE) { throw 'Integration tests failed' }
 
 2026-12-14 以 `5af20db` 为起点，更新短途驾驶姿态和定向光阴影设置。用 UE 5.9.0 的 `Build.bat TianmenGraybox Win64 Development` 增量构建游戏模块，替换独立包内层 Win64 可执行文件，沿用既有烘焙资产。打包程序的 SHA-256 为 `CF30A3CB513DB5A0B4862259F6D5292FDD6D1E41E88D5A30C1B6FCEC50477D5E`。本轮没有重新生成关卡。运行方式和实速回归见[大厅短途](mountain-engine-migration.md#ue5-local-delivery)。
 
-- 上面是 1.2 的构建记录。[1.4.1 驾驶复验](mountain-engine-migration.md#ue5-141) 优先查找本机 `D:/RoverUE5/Checks/Stage141`，缺包时依次查找 [1.4 路线与难度](mountain-engine-migration.md#ue5-route-matrix) 的 `D:/RoverUE5/Checks/Stage14`、[1.3 短途双角色](mountain-engine-migration.md#ue5-role-swap) 的 `D:/RoverUE5/Checks/Stage13` 和 `Preflight/Engine59/Twin`。其中 1.3 可选 A/B，仅支持短途普通。更早的本机包只支持驾驶 A 车。指定旧包路径或使用 `Preflight/CabLayout/Start-Tianmen-Delivery.cmd` 可回退到原 5.8.4 二进制。回退仅切换 UE 包，继续共用工作区的 Python。
+- 上面是 1.2 的构建记录。[1.5–1.7 双人运输](mountain-engine-migration.md#ue5-shared) 优先查找本机 `D:/RoverUE5/Checks/Stage17`。双窗和 UE5 联机需要支持共享驾驶位的新包。单人缺包时依次查找 [1.4.1 驾驶复验](mountain-engine-migration.md#ue5-141) 的 `D:/RoverUE5/Checks/Stage141`、[1.4 路线与难度](mountain-engine-migration.md#ue5-route-matrix) 的 `D:/RoverUE5/Checks/Stage14`、[1.3 短途双角色](mountain-engine-migration.md#ue5-role-swap) 的 `D:/RoverUE5/Checks/Stage13` 和 `Preflight/Engine59/Twin`。其中 1.3 可选 A/B，仅支持短途普通。更早的本机包只支持驾驶 A 车。指定旧包路径或使用 `Preflight/CabLayout/Start-Tianmen-Delivery.cmd` 可回退到原 5.8.4 二进制。回退仅切换 UE 包，继续共用工作区的 Python。
 - 编辑器用 `Engine59/Twin/Open-Tianmen-Editor.cmd`。本机 Unreal Assistant 使用 Custom 命令，直接指向本地的 `Codex-UE.cmd`，由它给子进程提供 Node、ACP 和回环直连设置。换机器需另行配置。验证时只读查询当前关卡与选中 Actor，核对实际工具返回。对话功能、编辑器工具与打包游戏相互独立。凭据和个人偏好留在本机。
 - 首次六机位测试遭遇 USB 存储中断，舍弃未完成样本。校验内层程序并比对 5 个已烘焙容器与索引后改用内置 NVMe 副本，报告和日志集中在本机 `D:/RoverUE5/Checks/20261214-Daily59/Evidence`。该目录的上一级也保留同版试驾入口，便于独立复核。
 

@@ -27,6 +27,7 @@ FTianmenDeliveryOptions FTianmenDeliveryOptions::FromCommandLine()
 {
     FTianmenDeliveryOptions Options;
     Options.bPlayerB = FParse::Param(FCommandLine::Get(), TEXT("TianmenPlayerB"));
+    Options.bShared = FParse::Param(FCommandLine::Get(), TEXT("TianmenShared"));
     FParse::Value(FCommandLine::Get(), TEXT("TianmenRoute="), Options.Route);
     FParse::Value(FCommandLine::Get(), TEXT("TianmenDifficulty="), Options.Difficulty);
     return Options;
@@ -99,6 +100,15 @@ static bool ReadTrip(const FJsonObject& State, FTianmenDeliveryFrame& Frame)
         && (Frame.FallingTruck.IsEmpty() || Frame.FallingTruck == TEXT("A") || Frame.FallingTruck == TEXT("B"));
 }
 
+static bool ReadStatus(const FJsonObject& State, FTianmenDeliveryFrame& Frame)
+{
+    if (!Frame.bShared) { return !State.HasField(TEXT("status")); }
+    return State.HasTypedField<EJson::String>(TEXT("status"))
+        && State.TryGetStringField(TEXT("status"), Frame.Status)
+        && (Frame.Status.IsEmpty() || Frame.Status == TEXT("waiting") || Frame.Status == TEXT("paused")
+            || Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("ready"));
+}
+
 static bool Decode(const FString& Packet, const FString& Token, int32 LastReceived, int32 LastSent,
     int32 LastAction, FTianmenDeliveryFrame& Frame)
 {
@@ -121,7 +131,7 @@ static bool Decode(const FString& Packet, const FString& Token, int32 LastReceiv
             || Frame.YieldingTruck.Equals(TEXT("B"), ESearchCase::CaseSensitive))
         && Flag(*State, TEXT("done"), Frame.bDone)
         && Flag(*State, TEXT("success"), Frame.bSuccess)
-        && ReadTrip(*State, Frame)
+        && ReadTrip(*State, Frame) && ReadStatus(*State, Frame)
         && ReadPose(*State, TEXT("a"), Frame.A) && ReadPose(*State, TEXT("b"), Frame.B);
 }
 }
@@ -164,6 +174,7 @@ void FTianmenDeliveryLink::Send(double Throttle, double Steer, bool bBrake, int3
     Writer->WriteObjectStart();
     Writer->WriteValue(TEXT("v"), 2);
     Writer->WriteValue(TEXT("kind"), TEXT("input"));
+    if (Trip.bShared) { Writer->WriteValue(TEXT("shared"), true); }
     if (Trip.bPlayerB) { Writer->WriteValue(TEXT("player"), TEXT("B")); }
     if (Trip.Route != TEXT("short")) { Writer->WriteValue(TEXT("route"), Trip.Route); }
     if (Trip.Difficulty != TEXT("normal")) { Writer->WriteValue(TEXT("difficulty"), Trip.Difficulty); }

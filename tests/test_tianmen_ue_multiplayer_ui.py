@@ -1,0 +1,284 @@
+"""Drive real lobby widgets with in-memory stand-ins for UE and room sockets."""
+
+from contextlib import closing
+from pathlib import Path
+from queue import Queue
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event, get_ident
+from time import monotonic, sleep
+import unittest
+from unittest.mock import Mock, patch
+
+from PySide6.QtWidgets import QApplication, QLabel
+
+from rover.core.mountain_traffic import DeliveryResult, DeliveryVehicleResult
+from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
+from rover.desktop.mountain_delivery_session import DeliverySession
+from rover.desktop.mountain_lan_client import DeliveryLanConfig
+from rover.desktop.mountain_lan_session import DeliveryLanSession
+from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
+from tests.qt_fixture import dispose_widget
+
+
+class TestUEMultiplayerUI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def _wait(self, condition):
+        deadline = monotonic() + 3
+        while not condition() and monotonic() < deadline:
+            self.app.processEvents()
+            sleep(.01)
+        self.assertTrue(condition())
+
+    def _dual(self, runner):
+        self.enterContext(patch("rover.desktop.tianmen_ue_dual.run_ue_dual", runner))
+        self.history = Path(self.enterContext(TemporaryDirectory())) / "history.sqlite3"
+        self.session = DeliverySession(self.app, animate=False, history_path=self.history, ue_runner=Mock())
+        self.addCleanup(self.session.dispose)
+        lobby = self.session.launcher
+        lobby.show()
+        self.assertGreaterEqual(lobby.ue_role_input.findData("AB"), 0)
+        lobby.ue_role_input.setCurrentIndex(lobby.ue_role_input.findData("AB"))
+        lobby.ue_route_input.setCurrentIndex(lobby.ue_route_input.findData("medium"))
+        lobby.ue_difficulty_input.setCurrentIndex(lobby.ue_difficulty_input.findData("hard"))
+        self.assertIn("双窗", lobby.ue_button.text())
+        lobby.ue_button.click()
+        return lobby
+
+    def test_dual_retries_share_settings_and_write_one_two_human_record_per_round(self):
+        attempts = []
+
+        def run(stop, *, route, difficulty):
+            attempts.append((route, difficulty, get_ident(), stop))
+            return DeliveryResult("中途", True, 90.0, 1.0, tuple(
+                DeliveryVehicleResult(seat, True, 0, 100.0) for seat in "AB"
+            ))
+
+        lobby = self._dual(run)
+        hints = " ".join(item.text() for item in lobby.findChildren(QLabel) if item.isVisible())
+        for phrase in ("A 车", "B 车", "切换", "困难难度"):
+            self.assertIn(phrase, hints)
+        self.assertNotIn("AI", hints)
+        for i in range(2):
+            self._wait(lambda: self.session.result_dialog and self.session.history_status.startswith("已保存"))
+            dialog = self.session.result_dialog
+            summary = " ".join(item.text() for item in dialog.findChildren(QLabel))
+            self.assertIn("双窗", summary)
+            self.assertNotIn("AI", summary)
+            (dialog.retry_button if not i else dialog.lobby_button).click()
+        self.assertTrue(lobby.ue_button.isVisible())
+        self.assertEqual(lobby.ue_role_input.currentData(), "AB")
+        self.assertEqual([attempt[:2] for attempt in attempts], [("medium", "hard")] * 2)
+        self.assertTrue(all(attempt[2] != get_ident() for attempt in attempts))
+        self.assertIsNot(attempts[0][-1], attempts[1][-1])
+        with closing(sqlite3.connect(self.history)) as db:
+            self.assertEqual(db.execute(
+                "SELECT seat, driver_kind, COUNT(*) FROM local_match_vehicles GROUP BY 1,2 ORDER BY 1"
+            ).fetchall(), [("A", "human", 2), ("B", "human", 2)])
+
+    def test_dual_launch_error_then_cancel_does_not_save_history(self):
+        def run(stop, **_):
+            if not stop.wait(2):
+                raise AssertionError("Lobby did not signal stop")
+
+        runner = Mock(side_effect=RuntimeError("双窗启动失败"))
+        lobby = self._dual(runner)
+        self._wait(lobby.ue_button.isVisible)
+        self.assertIn("双窗启动失败", lobby.ue_error.text())
+        runner.side_effect = run
+        lobby.ue_button.click()
+        lobby.ue_stop_button.click()
+        self._wait(lobby.ue_button.isVisible)
+        self.assertIsNone(self.session.result_dialog)
+        self.assertFalse(self.history.exists())
+
+    def _lan(self):
+        self.driver = Mock(ready=False, done=Event(), acknowledged=False, error=None)
+        self.factory = Mock(return_value=self.driver)
+        self.enterContext(patch("rover.desktop.tianmen_ue_lan.DeliveryLanUE", self.factory))
+        self.game = self.enterContext(patch("rover.desktop.tianmen_ue_process.resolve_ue_game",
+                                            return_value=Path("test-game.exe")))
+        self.connect = self.enterContext(patch("rover.desktop.mountain_lan_session.DeliveryLanConnection"))
+        self.enterContext(patch("rover.desktop.mountain_lan_session._RemoteWindow.__init__",
+                                side_effect=AssertionError("Unexpected second renderer")))
+        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        session = DeliveryLanSession(launcher, "software")
+        self.addCleanup(dispose_widget, launcher)
+        self.addCleanup(session.close, notify=False)
+        session._login, session._profile = Mock(username="driver"), Mock()
+        session._show_room()
+        dialog = session.dialog
+        self.assertEqual(dialog.renderer_input.currentData(), "pyside6")
+        dialog.renderer_input.setCurrentIndex(dialog.renderer_input.findData("ue5"))
+        self.assertEqual(dialog.renderer_input.currentData(), "ue5")
+        self.config = DeliveryLanConfig("127.0.0.1", 19477, "B", None, "test")
+        _, self.authority = build_delivery("medium", difficulty="hard", ai_truck=None)
+        self.authority.elapsed_s = 2.5
+        self.view = {"state": encode_delivery_snapshot(self.authority),
+                     "controls": {"A": {"connected": True}, "B": {"connected": True, "receiving": True}}}
+        self.connect.side_effect = lambda config, host=None: Mock(
+            room=None, host=host, config=config, done=Event(), left_voluntarily=Event(), feedback=Queue(),
+            consume_snapshot=Mock(return_value=self.view),
+        )
+        return session
+
+    def test_missing_game_does_not_open_room_and_preserves_join_form(self):
+        session = self._lan()
+        dialog = session.dialog
+        dialog.join_choice.click()
+        dialog.join_method.setCurrentIndex(dialog.join_method.findData("manual"))
+        dialog.room_address.setText("127.0.0.1")
+        self.game.side_effect = RuntimeError("请安装 UE5 联机包")
+        session._start_connection(self.config)
+        self.game.assert_called_once_with(shared=True)
+        self.connect.assert_not_called()
+        self.assertIn("联机包", dialog.error.text())
+        self.assertTrue(dialog.confirm_button.isEnabled())
+        self.assertEqual(dialog.room_address.text(), "127.0.0.1")
+        self.assertEqual(dialog.renderer_input.currentData(), "ue5")
+
+    def test_guest_only_arms_when_ready_and_reuses_driver_after_network_reconnection(self):
+        session = self._lan()
+        session._start_connection(self.config)
+        first = session.connection
+        session._poll()
+        self.driver.start.assert_called_once()
+        first.activate_input.assert_not_called()
+        self.assertEqual(self.factory.call_args.args, ("B",))
+        self.assertEqual(self.factory.call_args.kwargs["route"], "medium")
+        self.assertEqual(self.factory.call_args.kwargs["difficulty"], "hard")
+        self.driver.ready = True
+        session._poll()
+        first.activate_input.assert_called_once()
+        self.driver.update.assert_called_with(session.window.simulation, first, status="", fresh=True)
+        first.consume_snapshot.return_value = None
+        session._poll()
+        self.driver.update.assert_called_with(session.window.simulation, first, status="", fresh=False)
+        self.driver.pause.reset_mock()
+        first.done.set()
+        first.error = "测试断线"
+        session._poll()
+        self.driver.pause.assert_called()
+        self.assertTrue(session.window.reconnect_button.isEnabled())
+        session.window.reconnect_reset.setChecked(True)
+        session.window.reconnect_button.click()
+        second = session.connection
+        self.assertIsNot(first, second)
+        self.assertTrue(second.config.reset_fault)
+        session._poll()
+        self.driver.update.assert_called_with(session.window.simulation, second, status="", fresh=True)
+        self.assertEqual(self.factory.call_count, 1)
+        self.assertFalse(session.window.reconnect_button.isVisible())
+        self.driver.done.set()
+        session._poll()
+        second.leave.assert_called_once()
+        second.left_voluntarily.set()
+        session._poll()
+        self.assertIsNone(session.window)
+        self.driver.close.assert_called_once()
+
+    def test_host_invite_gates_arming_and_terminal_result_survives_closing_game(self):
+        session = self._lan()
+        session._start_connection(self.config, host=Mock(guest_credential="test-only"))
+        peer = session.connection
+        self.driver.ready = True
+        session._poll()
+        self.app.processEvents()
+        peer.activate_input.assert_not_called()
+        self.assertTrue(session.invite.isVisible())
+        session.invite.accept()
+        session._poll()
+        peer.activate_input.assert_called()
+        self.authority.leave_delivery_seat("A")
+        self.authority.leave_delivery_seat("B")
+        self.view["state"] = encode_delivery_snapshot(self.authority)
+        session._poll()
+        dialog = session.result
+        self.assertTrue(dialog.isVisible())
+        self.driver.acknowledged = True
+        self.driver.done.set()
+        session._poll()
+        self.assertIs(session.result, dialog)
+        peer.leave.assert_not_called()
+        dialog.lobby_button.click()
+        self.driver.close.assert_called_once()
+        self.assertIsNone(session.connection)
+
+    def test_failed_game_can_restart_without_opening_new_room(self):
+        session = self._lan()
+        session._start_connection(self.config)
+        session._poll()
+        peer = session.connection
+        peer.submit_input.reset_mock()
+        self.driver.error = "测试启动失败"
+        self.driver.done.set()
+        session._poll()
+        self.assertIn("测试启动失败", session.window.status.text())
+        self.assertTrue(session.window.restart_button.isVisible())
+        peer.leave.assert_not_called()
+        peer.submit_input.assert_called()
+        self.factory.return_value = Mock(ready=True, done=Event(), acknowledged=False, error=None)
+        session.window.restart_button.click()
+        session._poll()
+        self.assertIs(session.connection, peer)
+        self.factory.return_value.start.assert_called_once()
+        peer.activate_input.assert_called()
+        self.assertFalse(session.window.restart_button.isVisible())
+
+    def test_terminal_snapshot_is_delivered_to_ue_even_if_socket_closed_at_the_same_time(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        self.driver.update.reset_mock()
+        self.authority.leave_delivery_seat("A")
+        self.authority.leave_delivery_seat("B")
+        self.view["state"] = encode_delivery_snapshot(self.authority)
+        session.connection.error = "房间关闭"
+        session.connection.done.set()
+        session._poll()
+        self.driver.update.assert_called_once_with(session.window.simulation, session.connection,
+                                                   status="", fresh=True)
+        self.assertTrue(session.result.isVisible())
+
+    def test_disconnect_and_game_crash_can_both_recover_before_new_seat_is_confirmed(self):
+        session = self._lan()
+        session._start_connection(self.config)
+        self.driver.ready = True
+        session._poll()
+        peer = session.connection
+        peer.error = "网络连接已中断。请确认网络恢复后，手动重连原房间。" * 3
+        peer.done.set()
+        session._poll()
+        self.app.processEvents()
+        status = session.window.status
+        self.assertGreaterEqual(status.height(), status.heightForWidth(status.width()))
+        self.driver.error = "断线时进程退出"
+        self.driver.done.set()
+        self.factory.return_value = replacement = Mock(ready=True, done=Event(), acknowledged=False, error=None)
+        self.view["controls"]["B"]["receiving"] = False
+        session.window.reconnect_button.click()
+        session._poll()
+        replacement.start.assert_called_once()
+        session.connection.activate_input.assert_called()
+        replacement.update.assert_called_with(session.window.simulation, session.connection,
+                                              status="reconnecting", fresh=True)
+        self.view["controls"]["B"]["receiving"] = True
+        session._poll()
+        self.assertEqual(session.window.connection_error, "")
+        replacement.update.assert_called_with(session.window.simulation, session.connection, status="", fresh=True)
+
+    def test_adapter_refusing_wrong_seat_pauses_and_offers_reconnect(self):
+        session = self._lan()
+        session._start_connection(self.config)
+        self.driver.ready = True
+        self.driver.update.side_effect = ValueError("座位与联机房间不一致")
+        session._poll()
+        self.assertIn("座位", session.window.status.text())
+        self.assertTrue(session.window.reconnect_button.isVisible())
+        self.driver.pause.assert_called()
+        session.connection.close.assert_called()

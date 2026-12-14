@@ -66,7 +66,11 @@ class DeliverySession(QObject):
         def drive() -> None:
             result, error = None, ""
             try:
-                if runner is None:
+                if choice.two_windows:
+                    from rover.desktop.tianmen_ue_dual import run_ue_dual
+
+                    result = run_ue_dual(stop, route=choice.route, difficulty=choice.difficulty)
+                elif runner is None:
                     from rover.desktop.tianmen_ue_process import run_ue_delivery
 
                     result = run_ue_delivery(stop, player=choice.host_truck, route=choice.route,
@@ -230,8 +234,10 @@ class DeliverySession(QObject):
         layout = self.result_dialog.layout()
         choice = self.launcher.choice
         if parent is self.launcher and choice is not None:
+            seats = ("同机双窗 · A 车与 B 车均由玩家驾驶" if choice.two_windows else
+                     f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车")
             layout.insertWidget(1, QLabel(
-                f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车　·　{choice.difficulty_label}",
+                f"{seats}　·　{choice.difficulty_label}",
                 objectName="modeDescription", wordWrap=True,
             ))
         if self.history_status:

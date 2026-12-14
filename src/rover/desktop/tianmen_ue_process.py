@@ -18,10 +18,10 @@ if TYPE_CHECKING:
 
 
 _PREFLIGHT = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage141")
+_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage17")
 _ENGINE_TRIAL = _PREFLIGHT / "Engine59/Twin"
-_DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage14"), _DEFAULT_TRIAL.with_name("Stage13"),
-                 _ENGINE_TRIAL)
+_DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage141"), _DEFAULT_TRIAL.with_name("Stage14"),
+                 _DEFAULT_TRIAL.with_name("Stage13"), _ENGINE_TRIAL)
 _TRIALS = (*_DAILY_TRIALS, _PREFLIGHT / "CabLayout")
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
 _TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in _TRIALS}
@@ -34,7 +34,24 @@ _PAUSE = .35
 _DISCONNECT = 5.0
 
 
-def _read_controls(data: bytes, token: str) -> dict | None:
+def resolve_ue_game(game: Path | None = None, *, shared: bool = False) -> Path:
+    override = os.environ.get("ROVER_TIANMEN_UE_GAME")
+    if game is None and override:
+        game = Path(override)
+    if game is None:
+        roots = (_DEFAULT_TRIAL,) if shared else _DAILY_TRIALS
+        game = next((root / _BINARY for root in roots if (root / _BINARY).is_file()), None)
+    if game is None or not game.is_file():
+        if shared:
+            raise RuntimeError("找不到 UE5 双人试驾包。请安装 1.7 版或设置 ROVER_TIANMEN_UE_GAME。")
+        raise RuntimeError("找不到 UE5 试驾包，请检查安装位置或 ROVER_TIANMEN_UE_GAME。")
+    result = game.resolve()
+    if shared and result in _TRIAL_ROOTS and _TRIAL_ROOTS[result] != _DEFAULT_TRIAL:
+        raise RuntimeError("当前入口固定了旧版试驾包。请从 Stage17 启动 1.7 双人版。")
+    return result
+
+
+def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | None:
     if len(data) > 1024:
         return None
     try:
@@ -43,6 +60,7 @@ def _read_controls(data: bytes, token: str) -> dict | None:
         return None
     if not isinstance(msg, dict):
         return None
+    shared_flag = msg.pop("shared", None) if shared else None
     # The original v2 input denotes A on a short, normal run. Only non-defaults are sent.
     if not _KEYS <= msg.keys() <= _INPUT_KEYS:
         return None
@@ -61,10 +79,12 @@ def _read_controls(data: bytes, token: str) -> dict | None:
         return None
     if any(type(msg[k]) not in (float, int) or not -1 <= msg[k] <= 1 for k in ("throttle", "steer")):
         return None
+    if shared and shared_flag is not True:
+        raise RuntimeError("当前 UE5 包未确认双人能力，请使用 1.7 或更新版试驾包。")
     return msg
 
 
-def _display_pose(before: dict, current: dict, fraction: float) -> dict:
+def _display_pose(before: dict, current: dict, fraction: float, dt_s: float = _STEP) -> dict:
     """Interpolate only the visible chassis, never the speed, controls or mission state."""
     if (current["parked"] or before["parked"] or current["speed_mps"] == 0
             or before["reversing"] != current["reversing"]):
@@ -74,7 +94,7 @@ def _display_pose(before: dict, current: dict, fraction: float) -> dict:
     yaw = math.remainder(current["yaw_deg"] - before["yaw_deg"], 360)
     pitch = current["pitch_deg"] - before["pitch_deg"]
     # Allow for slope and turning about the rear axle, but snap to corrections and teleports.
-    travel_cm = 100 * _STEP * max(before["speed_mps"], current["speed_mps"])
+    travel_cm = 100 * dt_s * max(before["speed_mps"], current["speed_mps"])
     if math.hypot(*delta) > max(1.0, 2 * travel_cm) or max(abs(yaw), abs(pitch)) > 5:
         return current
     pose = current.copy()
@@ -194,18 +214,10 @@ def run_ue_delivery(
         raise ValueError("Unknown delivery check")
     if player not in ("A", "B"):
         raise ValueError("Expected player A or B")
-    if game is None:
-        override = os.environ.get("ROVER_TIANMEN_UE_GAME")
-        if override:
-            game = Path(override)
-        else:
-            game = next((root / _BINARY for root in _DAILY_TRIALS if (root / _BINARY).is_file()), None)
-    if game is None or not game.is_file():
-        raise RuntimeError("找不到 UE5 试驾包，请检查安装位置或 ROVER_TIANMEN_UE_GAME。")
+    game = resolve_ue_game(game)
     from rover.core.tianmen_ue_session import TianmenUESession
 
     session = TianmenUESession(player, route=route, difficulty=difficulty)
-    game = game.resolve()
     folder = (log_dir or _TRIAL_ROOTS.get(game, game.parent) / "Logs").resolve()
     folder.mkdir(parents=True, exist_ok=True)
     temp = folder.parent / "Temp"
