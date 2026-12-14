@@ -32,6 +32,7 @@ struct FTaskAssignmentView
 
 FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);
 FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese);
+FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehicleView& Vehicle);
 
 struct FRoadSample
 {

@@ -22,6 +22,9 @@ struct FTianmenDeliveryDriver
     FString Action;
     bool bCheck = FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryCheck"));
     bool bInputCheck = bCheck && FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryInputCheck"));
+    bool bAccelerated = bCheck && !bInputCheck && !FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryRealtime"));
+    IConsoleVariable* ShadowBias = nullptr;
+    bool bClosePass = false;
     bool bSimulateBlur = false;
     bool bAwaiting = false;
     FString Screenshot;
@@ -35,7 +38,9 @@ const FTianmenDeliveryFrame* ATianmenGrayboxTruck::GetDeliveryFrame() const
 bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other)
 {
     auto Driver = MakeShared<FTianmenDeliveryDriver>();
-    if (!Driver->Link.Open()) { return false; }
+    const bool bDownhill = FParse::Param(FCommandLine::Get(), TEXT("TianmenPlayerB"));
+    if (!Driver->Link.Open(bDownhill)) { return false; }
+    UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SEAT player=%s"), bDownhill ? TEXT("B") : TEXT("A"));
     // Two full Twin trucks passing at arm's length overflow the non-Nanite marking
     // queue at Epic's -1.5. Only tune the standalone delivery process, respecting overrides.
     if (!GIsEditor)
@@ -45,6 +50,7 @@ bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other)
         if (Bias && (Bias->GetFlags() & ECVF_SetByMask) == ECVF_SetByScalability && Bias->GetFloat() == -1.5f)
         {
             Bias->Set(-1.25f, ECVF_SetByScalability);
+            Driver->ShadowBias = Bias;
             UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SHADOW directional_bias=%.2f"), Bias->GetFloat());
         }
     }
@@ -90,11 +96,13 @@ void ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, d
     SetActorLocationAndRotation(Pose.RoadCm + FVector::UpVector * TianmenDrive::BodyCenterHeightCm,
         FRotator(Pose.Pitch, Pose.Yaw, 0.0), false, nullptr, MoveType);
     SpeedCmPerSecond = Pose.SpeedMps * (Pose.bReversing ? -100.0 : 100.0);
-    Steering = Pose.Steer;
     bParkingBrake = Pose.bParked;
     // The navigation display includes only trucks which have received a road pose.
     bHasRoadSupport = true;
     if (TwinmotionCargo) { TwinmotionCargo->SetVisibility(Pose.bLoaded); }
+    // Manual steering is drawn once per local frame below, even if UDP has no new pose.
+    if (Delivery && !Delivery->bCheck) { return; }
+    Steering = Pose.Steer;
     if (TwinmotionVisual)
     {
         UpdateTwinmotionWheels(SpeedCmPerSecond * Seconds,
@@ -124,8 +132,24 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         Driver.LastReply = Now;
         Driver.bAwaiting = false;
         if (Frame.ActionAck == Driver.ActionId) { Driver.Action.Reset(); }
-        ApplyDeliveryPose(Frame.A, Frame.ElapsedS - Before, MoveType);
-        Other->ApplyDeliveryPose(Frame.B, Frame.ElapsedS - Before, MoveType);
+        ApplyDeliveryPose(Frame.Player(), Frame.ElapsedS - Before, MoveType);
+        Other->ApplyDeliveryPose(Frame.Teammate(), Frame.ElapsedS - Before, MoveType);
+        // Use route separation, not camera distance across adjacent switchbacks.
+        // Return to the regular bias after both trucks have cleared the bay.
+        const double Separation = FMath::Abs(Frame.A.StationM - Frame.B.StationM);
+        const bool bNear = Separation < (Driver.bClosePass ? 65.0 : 55.0);
+        if (Driver.ShadowBias && bNear != Driver.bClosePass)
+        {
+            auto* Bias = Driver.ShadowBias;
+            if ((Bias->GetFlags() & ECVF_SetByMask) == ECVF_SetByScalability
+                && Bias->GetFloat() == (Driver.bClosePass ? -1.0f : -1.25f))
+            {
+                Bias->Set(bNear ? -1.0f : -1.25f, ECVF_SetByScalability);
+                UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SHADOW directional_bias=%.2f separation=%.1f"),
+                    Bias->GetFloat(), Separation);
+            }
+            Driver.bClosePass = bNear;
+        }
         if (Driver.bCheck && !Other->HasRoadSupport())
         {
             UE_LOG(LogTemp, Error, TEXT("TIANMEN_DELIVERY_TEAMMATE_MISSING"));
@@ -159,15 +183,23 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     ControlKeys.StepSteering(FMath::Min(double(DeltaSeconds), 0.1));
     auto Input = ControlKeys.MakeInput(Player.IsInputKeyDown(EKeys::W), Player.IsInputKeyDown(EKeys::S),
         Player.IsInputKeyDown(EKeys::SpaceBar), bParkingBrake);
+    if (!Driver.bCheck && Frame.Seq)
+    {
+        // The rim, steering dial and front wheels share this frame's keyboard angle.
+        // Travel and cargo are still fully authoritative on the host.
+        Steering = bFocused && Now - Driver.LastReply <= 0.35 ? Input.Steering : 0.0;
+        UpdateTwinmotionWheels(SpeedCmPerSecond * (Frame.ElapsedS - Before),
+            TianmenDrive::Curvature(Steering, SpeedCmPerSecond, DriveGeometry()));
+    }
 
     if (Driver.bInputCheck && Frame.Seq)
     {
-        if (!Driver.ActionId && Frame.A.bParked) { SetParkingBrake(); }
-        Driver.bSimulateBlur |= Frame.A.SpeedMps > 0.5;
+        if (!Driver.ActionId && Frame.Player().bParked) { SetParkingBrake(); }
+        Driver.bSimulateBlur |= Frame.Player().SpeedMps > 0.5;
         bFocused = !Driver.bSimulateBlur;
         Input.Throttle = 1.0;
         Input.ForwardLimitKmh = 14.0;
-        if (!bFocused && Frame.A.bParked && Frame.A.SpeedMps == 0.0)
+        if (!bFocused && Frame.Player().bParked && Frame.Player().SpeedMps == 0.0)
         {
             UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_INPUT_OK"));
             LeaveDelivery();
@@ -176,8 +208,7 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     }
 
     // Accelerated automation only advances once per reply. Live input never blocks on the socket.
-    const double Interval = Driver.bCheck && Driver.bAwaiting ? 0.2 : (Driver.bCheck ? 0.0 : 0.010);
-    if (Now - Driver.LastSend < Interval) { return; }
+    if (Driver.bAccelerated && Driver.bAwaiting && Now - Driver.LastSend < 0.2) { return; }
     Driver.Link.Send(Input.Throttle, Input.Steering, Input.Braking, int32(Input.ForwardLimitKmh),
         bFocused, Driver.ActionId, Driver.Action, Frame.bDone);
     Driver.bAwaiting = true;

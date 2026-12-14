@@ -26,7 +26,7 @@ class DeliverySession(QObject):
     def __init__(
         self, app: QApplication, *, animate: bool = True, render_backend: RenderBackend = "software",
         history_path: Path | None = None,
-        ue_runner: Callable[[Event], DeliveryResult | None] | None = None,
+        ue_runner: Callable[..., DeliveryResult | None] | None = None,
     ) -> None:
         super().__init__(app)
         self._app = app
@@ -57,7 +57,7 @@ class DeliverySession(QObject):
     def _start_ue(self) -> None:
         if self._ue_stop is not None or self.drive is not None or self.result_dialog is not None:
             return
-        self.launcher.show_ue_drive()
+        player = self.launcher.show_ue_drive().host_truck
         self._start_history_attempt()
         self._ue_stop = stop = Event()
         notify = self._ue_finished
@@ -69,9 +69,10 @@ class DeliverySession(QObject):
                 if runner is None:
                     from rover.desktop.tianmen_ue_process import run_ue_delivery
 
-                    result = run_ue_delivery(stop)
+                    result = run_ue_delivery(stop, player=player)
                 else:
-                    result = runner(stop)
+                    # Existing A-only checks accept just the stop event.
+                    result = runner(stop) if player == "A" else runner(stop, player=player)
             except RuntimeError as exc:
                 error = str(exc) or "无法启动 UE5 试驾。"
             except Exception as exc:
@@ -218,8 +219,13 @@ class DeliverySession(QObject):
     def _show_result(self, result: DeliveryResult, parent: QWidget) -> None:
         self._save_local_result(result)
         self.result_dialog = DeliveryResultDialog(result, parent)
+        layout = self.result_dialog.layout()
+        choice = self.launcher.choice
+        if parent is self.launcher and choice is not None:
+            layout.insertWidget(1, QLabel(
+                f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车", objectName="modeDescription",
+            ))
         if self.history_status:
-            layout = self.result_dialog.layout()
             label = QLabel(self.history_status, objectName="localHistoryStatus", wordWrap=True)
             layout.insertWidget(layout.count() - 1, label)
         self.result_dialog.finished.connect(self._finish_result)

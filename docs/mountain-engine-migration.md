@@ -68,7 +68,7 @@ python -X utf8 -B -m unittest discover -s tests -t . -q
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\tianmen_ue5\prepare_graybox.ps1
 ```
 
-`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。本机日用目录为 `F:\RoverUE5\TianmenGraybox\Preflight\Engine59\Twin`，运行 `Start-Tianmen-Delivery.cmd` 进入大厅，`Start-Tianmen-Graybox.cmd` 仅供自由驾驶。`Preflight\CabLayout` 下同名入口保留 UE 5.8.4 回退包。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
+`Authoring\TianmenGraybox.uproject` 是可在 UE 编辑器里查看和编辑全图的工程。构建脚本把关卡烘焙成 Windows 资产，再搭配 `Project` 中编译的 Win64 驾驶模块制作独立试驾包。每个构建目录有自己的 `Start-Tianmen-Graybox.cmd` 和 `Logs`。[1.3 大厅试驾](#ue5-role-swap) 从本机 `D:/RoverUE5/Checks/Stage13/Start-Tianmen-Delivery.cmd` 启动。`Preflight/Engine59/Twin` 保留原编辑工程和单车自由驾驶，`Preflight/CabLayout` 保留 UE 5.8.4 回退包。源码复现请用[独立输出目录](ue5-assets.md#ue5-clean-build)，以免覆盖本机试驾包。
 
 <a id="ue5-development-workflow"></a>
 
@@ -112,7 +112,7 @@ Python 在 `127.0.0.1` 上绑定临时 UDP 端口，用子进程环境传递端�
 
 ### 1.2 大厅与 UE5 单机短途
 
-Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅默认查找本机 `Preflight/Engine59/Twin` 下的 5.9.0 试驾包。指定 `ROVER_TIANMEN_UE_GAME` 可换用其他版本。两个版本共用工作区的 Python，独立运行包、日志和临时目录按版本分开。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
+Windows 环境使用已安装项目依赖的 Python 3.12 和带有本轮通信代码的 Win64 Development 包。大厅优先查找本机 `D:/RoverUE5/Checks/Stage13` 下的 5.9.0 试驾包，缺包时查找 `F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin`。指定 `ROVER_TIANMEN_UE_GAME` 可换用其他版本。两个版本共用工作区的 Python，独立运行包、日志和临时目录按版本分开。换机器时按[构建说明](ue5-assets.md#ue5-clean-build)准备自己的输出根目录。下列 `$out` 指向该根目录。仅启动大厅时不会启动 UE5。
 
 ```powershell
 $game = Join-Path $out 'Build\Windows\TianmenGraybox\Binaries\Win64\TianmenGraybox.exe'
@@ -120,8 +120,8 @@ $env:ROVER_TIANMEN_UE_GAME = $game
 & $pythonPath -B -X utf8 -m examples.demo_mountain_prototype --delivery
 ```
 
-1. 选择「UE5 短途试驾」，普通难度。A 车满载从 5175 米处上山，AI 驾驶空载 B 车从 5950 米处下山。按 `P` 松闸，轻点 `Shift` 升到 6 或 14 km/h，长按降档。`W/S` 前进与倒车，`A/D` 转向，右键保舵，空格制动。`F` 切换车内外，`V` 全图，`C` 回正视角。
-2. 按任务屏提示在指定会车湾让行。先到入口的一方入湾停稳、驻车，另一方通过后再并线。整车进入山顶卸货区，先停稳，再按 `P` 驻车、`E` 卸货。等待 B 车完成山下装货，双车结算后返回大厅。此模式关闭独立试驾的传送与复位键。
+1. 先选 A 车或 B 车，再点「UE5 短途试驾」，普通难度。A 车满载从 5175 米处上山，B 车空载从 5950 米处下山，AI 驾驶另一辆。按 `P` 松闸，轻点 `Shift` 升到 6 或 14 km/h，长按降档。`W/S` 前进与倒车，`A/D` 转向，右键保舵，空格制动。`F` 切换车内外，`V` 全图，`C` 回正视角。
+2. 按任务屏提示在指定会车湾让行。先到入口的一方入湾停稳、驻车，另一方通过后再并线。整车驶入作业区，停稳后按 `P` 驻车，再按 `E`。A 在山顶工程站卸货，B 在上段补给站装货。等待队友完成作业，双车结算后返回大厅。此模式关闭独立试驾的传送与复位键。
 3. 按 `Esc` 或大厅的结束按钮中途退出。失焦后停车，再按 `P` 恢复。中断的对局不写成绩。已结算的对局沿用本机 SQLite 和 CSV，每局一次。此入口不访问局域网房间、账号或中央库。
 
 **状态如何同步**
@@ -148,7 +148,7 @@ $env:ROVER_TIANMEN_UE_GAME = $game
 
 本机证据保存在 `Preflight/Integration12/Evidence`，含 `FixedLobby/delivery-lobby.json`、`Stops/interruption.json`、`automation.log` 和 `render`。自动回放使用原策略驾驶 A，尚待真人验证完整短途、真实窗口切换与手动会车。此轮不包含 UE 跨设备联机。
 
-#### UE 5.9.0 日用复验（2026-12-14）
+#### UE 5.9.0 1.2 日用复验（2026-12-14）
 
 Windows、Python 3.12.10、PySide6 6.12.0、Win64 Development，项目版本见[构建与回退说明](ue5-assets.md#ue5-isolated-upgrade)。原实驾反馈确认剧烈抖动消失。自动检查使用同一仿真时钟与驾驶眼点，焦点由程序模拟。UE 的检查模式会等回包，日用模式有 10 ms 的发包间隔下限。高于 100 FPS 的同步表现和真人完整短途仍需单独验证。
 
@@ -157,6 +157,42 @@ Windows、Python 3.12.10、PySide6 6.12.0、Win64 Development，项目版本见[
 - `benchmark.py --presets native` 在内置盘独立运行。六机位均为 2560 × 1600、100% 场景分辨率、软件 Lumen 和虚拟阴影，均无队列溢出。整卡峰值 5067 MiB。36 km/h 行驶帧时间 P50 / P95 两次为 34.56 / 41.18、38.07 / 46.70 ms，见 `Native59` 和 `Repeat59`。
 - 在同盘交替测试调整阴影前后的 5.9 可执行程序。行驶 P50 / P95（ms）按运行顺序为 `BeforeA` 33.77 / 43.58、`AfterA` 37.75 / 48.05、`AfterB` 36.11 / 45.68、`BeforeB` 35.95 / 44.05。新包这组慢帧耗时偏高。独立行驶未进入双车阴影设置分支，不能据此归因，后续按 GPU 耗时分项检查。
 - `python -B -X utf8 -m unittest discover -s tests -t . -v` 报告 1051 项、4 个跳过项，无失败。原生 Qt 环境补齐可选依赖后，`tests.test_android_room_tls` 与 `tests.test_mountain_gpu_renderer` 共 9 项通过。UE 相关 Python 专项 43 项、引擎自动化 9 项、试驾包冒烟和回环快照通过。另验失焦、取消、进程异常和通信中断，均停车且未误结算。
+
+<a id="ue5-role-swap"></a>
+
+### 1.3 在大厅选择 A 车或 B 车
+
+本机运行 `D:/RoverUE5/Checks/Stage13/Start-Tianmen-Delivery.cmd`。也可按上面的命令启动大厅，显式指定的 `ROVER_TIANMEN_UE_GAME` 优先。每局开始时选定驾驶位。大厅在同一张 775 米短途地图上切换驾驶员，保持 A、B 在地图和历史中的身份不变。另一辆车由 AI 控制，局域网入口仍沿用 PySide6。
+
+| 驾驶位 | 出发与目的地 | 停车入区后的操作 |
+| --- | --- | --- |
+| A | 上段补给站满载上山，前往山顶工程站 | 按 P 驻车、E 卸货，等待 B 装货 |
+| B | 山顶工程站空载下山，前往上段补给站 | 按 P 驻车、E 装货，等待 A 卸货 |
+
+B 车启动参数为 `-TianmenPlayerB`，控制包带 `player=B` 确认。房间在启动前已指定驾驶员，后续报文不能换车。旧版 A 的 v2 报文仍可用，B 遇到旧包会提示换包或改选 A。UE 将驾驶镜头、车辆动画、任务和导航绑定到当前驾驶的车。手动行驶时，方向盘、前轮转角和转向表每个渲染帧读取本地输入，车身位置、速度、载荷、碰撞和成绩仍由 Python 裁定。实速收发取消了原 10 ms 间隔下限，加速回放仍按回包推进。
+
+**2026-12-14 本机检查**　基线 `13af8ae`，UE 5.9.0 Win64 Development，Python 3.12.10、PySide6 6.12.0。沿用 1.2 烘焙内容，重编游戏模块。内层程序 SHA-256 为 `4DE540AF77E74750EF5EC03C57EFCD07864F29B4078319D6EE5C8BF9F886BDA5`。本机记录在 `D:/RoverUE5/Checks/Stage13/Evidence`。复验时给每组结果指定新的输出目录。
+
+```powershell
+$out = 'D:/RoverUE5/Checks/Stage13'
+$game = Join-Path $out 'Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe'
+& $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --players AB --output "$out/Evidence/CheckAB"
+& $pythonPath -B -X utf8 -m examples.check_tianmen_ue_delivery --game $game --players BA --realtime --output "$out/Evidence/CheckBA"
+& $pythonPath -B tools/tianmen_ue5/benchmark.py --game $game --views DashboardDrive --presets native mirrors screens --output "$out/Evidence/CheckPerf"
+```
+
+- `LobbyAB` 加速两局、`RealBA` 实速两局均通过。实速 B、A 仿真分别为 240.417、240.433 秒。每组临时历史从 1 条增至 2 条，核对角色、装卸、SQLite 和 CSV。两车分别验证失焦、取消、进程异常及通信中断，均停车且未误结算。拔除外置盘后用默认路径单独复验 B 车成功。
+- 1.2 手驾日志在开始会车约 3.14 秒后出现非 Nanite 标记队列溢出。1.3 仅对独立运输进程的默认阴影设置做调整。沿线路程差小于 55 米时，定向光偏置由 −1.25 调至 −1.0，分离至 65 米时恢复。代价是近车时阴影采样稍疏。保留告警和用户覆盖值。实速两局整卡显存采样峰值 4159 MiB，均未出现该警告。
+- 另用本机 `passing.py` 固定 A 车 24 km/h 通过，B 驻停。有效的五次快会车耗时 6.42–6.67 秒，均无溢出。一次 B 视角耗时 7.53 秒，超出时间容差，重测 6.45 秒通过。旧包同条件也有无告警样本，手动复现仍须跟进。
+- 原生 2560 × 1600、36 km/h 的单车行驶按正反顺序各做一次对照。下表记录整帧 P50 / P95 毫秒，未加载 RenderDoc。冻结刷新仅用于测量。后视镜影响较明显，双屏的中位耗时差较小。两次正常行驶的慢帧波动较大，仍未达到稳定 60 FPS。
+
+| 刷新方式 | 第一轮 | 逆序复测 |
+| --- | ---: | ---: |
+| 正常 | 35.51 / 42.60 | 36.57 / 54.03 |
+| 冻结后视镜 | 33.28 / 41.05 | 32.71 / 39.25 |
+| 冻结双屏 | 35.24 / 38.40 | 35.43 / 38.09 |
+
+Python 专项 52 项、UE 自动化 10 项通过。上面的全量 unittest 命令报告 1060 项、4 个跳过项，无失败。原生 Qt 补测 TLS 和 GPU 两个模块共 9 项通过。独立编译 `TianmenDriveModelTests.cpp`（`g++ -std=c++17 -DTIANMEN_STANDALONE_TEST`）验证保舵、回正等输入行为。自动驾驶绕过手动方向盘显示分支，手驾还需检查方向盘连续性、B 车首帧视角、让行提示及会车时的 VSM 告警。
 
 <a id="ue5-stage-results"></a>
 

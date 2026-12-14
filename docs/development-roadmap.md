@@ -538,7 +538,7 @@ Windows 源码自动复跑短途 AB，在 240.6 秒仿真时间内完成会车�
 
 **1.2 后的引擎升级。** [UE 5.9.0 独立副本](ue5-assets.md#ue5-isolated-upgrade)现为日用包。保留 5.8.4 回退，继续跟踪原生分辨率的慢帧、整卡显存和人工会车表现。对照 [5.9 发行说明](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-9-release-notes)，重点试验视口圈注与机位书签、CPU/GPU 分析、资产定位、材质与蓝图修改。按 [Epic 外部代理说明](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 单独验证编辑器内的 Codex，先核对选中对象和地图。继续用运输仿真驱动游戏中的 AI 车辆。
 
-**1.3 角色互换。** 下一步先在同一条短途上让玩家驾驶 B 车、AI 驾驶 A 车。验证空载下山、会车让行、山下装货和双车共同结算，再扩大路线与难度范围。
+**1.3 角色互换。** [同一大厅先 A 后 B、先 B 后 A](mountain-engine-migration.md#ue5-role-swap) 均已通过本机自动检查。玩家选 B 时空载下山，AI 驾驶 A 上山，按原规则让行、装卸并共同结算。还需手驾复核近距离会车的阴影告警、方向盘连续性和 B 车任务提示。之后再扩展路线与难度。
 
 ### 阶段验收
 

@@ -278,6 +278,7 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
     if (!RuntimeTaskTarget || !RuntimeNavigationTarget || bProbeFreezeScreens) { return; }
     const auto* Mode = GetWorld()->GetAuthGameMode<ATianmenGrayboxGameMode>();
     TianmenCabDisplays::FVehicleView View;
+    // Use the driven actor's chassis and nose direction for either role, including in reverse.
     View.LocationCm = GetActorLocation();
     View.HeadingDegrees = GetActorRotation().Yaw;
     View.SpeedKmh = GetSpeedKmh();
@@ -290,15 +291,7 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
     TianmenCabDisplays::FTaskAssignmentView Assignment;
     if (const auto* TaskFrame = GetDeliveryFrame())
     {
-        View.SpeedKmh = TaskFrame->A.SpeedMps * 3.6;
-        View.bParked = TaskFrame->A.bParked;
-        View.bReverse = TaskFrame->A.bReversing;
-        Assignment = TianmenCabDisplays::DeliveryTask(*TaskFrame, View.ChineseFont != nullptr);
-        if (!View.bParked && !View.SpeedLimitKmh && !TaskFrame->A.bInZone && !TaskFrame->A.bServiced
-            && !TaskFrame->bDone && View.SpeedKmh < 0.1 && TaskFrame->YieldingTruck.IsEmpty())
-        {
-            Assignment.NextStep = View.ChineseFont ? TEXT("轻点 Shift 升档") : TEXT("TAP SHIFT TO SELECT SPEED");
-        }
+        Assignment = TianmenCabDisplays::ApplyDeliveryFrame(*TaskFrame, View);
     }
     // A parking or service acknowledgement can change either truck while the driver is stopped.
     const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s"), *View.ScenarioLabel,

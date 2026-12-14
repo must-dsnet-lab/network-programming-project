@@ -15,7 +15,7 @@ _MAX_ANGLE = atan(TIANMEN_TRUCK_WHEELBASE_M / TIANMEN_TRUCK_TURN_RADIUS_M)
 
 
 def _ai_steer(before: TruckState, after: TruckState, dt_s: float) -> float:
-    # B's pilot runs inside step() and can change the cargo state. Infer the
+    # The AI pilot runs inside step() and can change the cargo state. Infer the
     # rendered wheel angle from the actual turn rather than calling it twice.
     distance = (before.speed_mps + after.speed_mps) * dt_s / 2
     if distance < 1e-6 or after.speed_mps == 0:
@@ -26,14 +26,21 @@ def _ai_steer(before: TruckState, after: TruckState, dt_s: float) -> float:
 
 
 class TianmenUESession:
-    """One short delivery, with A under player control and B under the existing pilot."""
+    """One short delivery with a fixed player seat and an AI teammate."""
 
-    def __init__(self) -> None:
-        _, self.simulation = build_delivery("short", difficulty="normal", ai_truck="B")
+    def __init__(self, player: TruckId = "A") -> None:
+        if player not in ("A", "B"):
+            raise ValueError("player must be A or B")
+        self._player = player
+        self._ai: TruckId = "B" if player == "A" else "A"
+        _, self.simulation = build_delivery("short", difficulty="normal", ai_truck=self._ai)
         self._pedal = 0.0
         self._reverse_requested = False
-        self._steer = 0.0
-        self._b_steer = 0.0
+        self._steer = {"A": 0.0, "B": 0.0}
+
+    @property
+    def player(self) -> TruckId:
+        return self._player
 
     @property
     def result(self) -> DeliveryResult | None:
@@ -41,14 +48,14 @@ class TianmenUESession:
 
     def halt(self) -> None:
         if self.result is None:
-            self.simulation.halt_and_park("A")
-            self._pedal = self._steer = 0.0
+            self.simulation.halt_and_park(self.player)
+            self._pedal = self._steer[self.player] = 0.0
             self._reverse_requested = False
 
     def _manual_controls(
         self, dt_s: float, throttle: float, steer: float, brake: bool, limit: int,
     ) -> MountainDriveInput:
-        vehicle = self.simulation.vehicle("A")
+        vehicle = self.simulation.vehicle(self.player)
         truck = vehicle.truck
         reverse = throttle < 0 and limit != 0
         if throttle and truck.speed_mps > 0 and reverse != truck.reversing:
@@ -67,7 +74,7 @@ class TianmenUESession:
 
         # UE's right turn is positive. The simulation uses left-positive
         # steering and the same speed-dependent response as the desktop.
-        self._steer = steer
+        self._steer[self.player] = steer
         factor = max(0.32, 4.0 / max(4.0, truck.speed_mps))
         return MountainDriveInput(
             self._pedal / band if band else 0.0, float(brake), -steer * factor, reverse=reverse,
@@ -92,24 +99,27 @@ class TianmenUESession:
 
         sim = self.simulation
         if action == "park":
-            sim.toggle_parking_brake("A")
+            sim.toggle_parking_brake(self.player)
         elif action == "service":
-            sim.service_cargo("A")
+            sim.service_cargo(self.player)
             if self.result is not None:
                 return
 
         if autopilot:
-            controls = sim.delivery_controls("A")
+            controls = sim.delivery_controls(self.player)
             self._pedal = 0.0
-            self._steer = -controls.steering
+            self._steer[self.player] = -controls.steering
         else:
             controls = self._manual_controls(dt_s, throttle, steer, brake, limit)
 
-        before = sim.vehicle("B").truck
-        sim.step(controls, _HOLD, dt_s)
-        self._b_steer = _ai_steer(before, sim.vehicle("B").truck, dt_s)
+        before = sim.vehicle(self._ai).truck
+        if self.player == "A":
+            sim.step(controls, _HOLD, dt_s)
+        else:
+            sim.step(_HOLD, controls, dt_s)
+        self._steer[self._ai] = _ai_steer(before, sim.vehicle(self._ai).truck, dt_s)
 
-    def _vehicle_state(self, role: TruckId, steer: float) -> dict:
+    def _vehicle_state(self, role: TruckId) -> dict:
         sim = self.simulation
         vehicle = sim.vehicle(role)
         truck = vehicle.truck
@@ -122,7 +132,7 @@ class TianmenUESession:
             "pitch_deg": degrees(truck.pitch_rad),
             "s_m": truck.s_m,
             "speed_mps": truck.speed_mps,
-            "steer": steer,
+            "steer": self._steer[role],
             "health": vehicle.health,
             "reversing": truck.reversing,
             "parked": vehicle.parking_brake,
@@ -141,6 +151,6 @@ class TianmenUESession:
             "yielding_truck": self.simulation.yielding_truck or "",
             "done": result is not None,
             "success": result is not None and result.succeeded,
-            "a": self._vehicle_state("A", self._steer),
-            "b": self._vehicle_state("B", self._b_steer),
+            "a": self._vehicle_state("A"),
+            "b": self._vehicle_state("B"),
         }

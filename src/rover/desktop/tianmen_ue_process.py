@@ -18,9 +18,11 @@ if TYPE_CHECKING:
 
 
 _PREFLIGHT = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-_DEFAULT_TRIAL = _PREFLIGHT / "Engine59/Twin"
+_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage13")
+_ENGINE_TRIAL = _PREFLIGHT / "Engine59/Twin"
+_TRIALS = (_DEFAULT_TRIAL, _ENGINE_TRIAL, _PREFLIGHT / "CabLayout")
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
-_TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in (_DEFAULT_TRIAL, _PREFLIGHT / "CabLayout")}
+_TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in _TRIALS}
 _KEYS = {"v", "kind", "token", "seq", "focused", "limit", "steer", "throttle", "brake",
          "action_id", "action", "finished_ack"}
 _STEP = 1 / 60
@@ -35,7 +37,10 @@ def _read_controls(data: bytes, token: str) -> dict | None:
         msg = json.loads(data.decode("utf-8"))
     except (ValueError, RecursionError):
         return None
-    if not isinstance(msg, dict) or msg.keys() != _KEYS:
+    if not isinstance(msg, dict):
+        return None
+    # The original v2 client only understands A. Only a B-capable client adds this acknowledgement.
+    if msg.keys() != _KEYS and not (msg.keys() == _KEYS | {"player"} and msg["player"] == "B"):
         return None
     key = msg["token"]
     if not isinstance(key, str) or not key.isascii() or not secrets.compare_digest(key, token):
@@ -113,6 +118,11 @@ class DeliveryHost:
         msg = _read_controls(data, self._token)
         if msg is None or msg["seq"] <= self._seq:
             return None
+        # The launcher assigns the role. A datagram cannot change seats.
+        if (msg.get("player") == "B") != (self.session.player == "B"):
+            if self._peer is None and self.session.player == "B":
+                raise RuntimeError("当前试驾包不支持 B 车，请使用 1.3 版试驾包或选择 A 车。")
+            return None
         event = msg["action_id"]
         if event not in (self._ack, self._ack + 1) or (event > self._ack and not msg["action"]):
             return None
@@ -164,14 +174,23 @@ class DeliveryHost:
 
 def run_ue_delivery(
     stop: Event, *, game: Path | None = None, check: str | None = None, log_dir: Path | None = None,
+    player: str = "A",
 ) -> DeliveryResult | None:
     """Run in the lobby worker. Only a UE-confirmed final state can be recorded."""
     if stop.is_set():
         return None
     if check not in (None, "route", "input", "render", "realtime"):
         raise ValueError("Unknown delivery check")
+    if player not in ("A", "B"):
+        raise ValueError("Expected player A or B")
     if game is None:
-        game = Path(os.environ.get("ROVER_TIANMEN_UE_GAME") or _DEFAULT_TRIAL / _BINARY)
+        override = os.environ.get("ROVER_TIANMEN_UE_GAME")
+        if override:
+            game = Path(override)
+        else:
+            game = _DEFAULT_TRIAL / _BINARY
+            if not game.is_file():
+                game = _ENGINE_TRIAL / _BINARY
     if not game.is_file():
         raise RuntimeError("找不到 UE5 试驾包，请检查安装位置或 ROVER_TIANMEN_UE_GAME。")
     from rover.core.tianmen_ue_session import TianmenUESession
@@ -184,6 +203,8 @@ def run_ue_delivery(
     log = folder / f"delivery-{secrets.token_hex(5)}.log"
     args = [str(game), "/Game/Tianmen/Maps/Lvl_TianmenGraybox", "-TianmenDelivery",
             "-NoSplash", "-NoPause", f"-ABSLOG={log}"]
+    if player == "B":
+        args.append("-TianmenPlayerB")
     if check:
         args += ["-Unattended", "-NoSound", "-TianmenDeliveryCheck"]
         if check == "input":
@@ -193,13 +214,16 @@ def run_ue_delivery(
             # The screenshot flag also turns the cab camera toward the dashboard.
             if check == "render":
                 args.append(f"-TianmenDeliveryScreenshot={log.with_suffix('.png').as_posix()}")
+            else:
+                args.append("-TianmenDeliveryRealtime")
         else:
             args.append("-NullRHI")
     else:
         args += ["-fullscreen", "-ResX=2560", "-ResY=1600"]
 
     token = secrets.token_hex(16)
-    host = DeliveryHost(TianmenUESession(), token, replay=check in ("route", "render"), autopilot=check == "realtime")
+    host = DeliveryHost(TianmenUESession(player), token, replay=check in ("route", "render"),
+                        autopilot=check == "realtime")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(.02)

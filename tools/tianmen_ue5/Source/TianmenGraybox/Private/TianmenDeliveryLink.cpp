@@ -78,14 +78,14 @@ static bool Decode(const FString& Packet, const FString& Token, int32 LastReceiv
 }
 }
 
-bool FTianmenDeliveryLink::Open()
+bool FTianmenDeliveryLink::Open(bool bDownhill)
 {
     const FString Port = FPlatformMisc::GetEnvironmentVariable(TEXT("ROVER_UE_BRIDGE_PORT"));
     if (Port.IsEmpty() || Port.Len() > 5 || !Port.IsNumeric()) { return false; }
-    return Open(FCString::Atoi(*Port), FPlatformMisc::GetEnvironmentVariable(TEXT("ROVER_UE_BRIDGE_TOKEN")));
+    return Open(FCString::Atoi(*Port), FPlatformMisc::GetEnvironmentVariable(TEXT("ROVER_UE_BRIDGE_TOKEN")), bDownhill);
 }
 
-bool FTianmenDeliveryLink::Open(int32 Port, const FString& SessionToken)
+bool FTianmenDeliveryLink::Open(int32 Port, const FString& SessionToken, bool bDownhill)
 {
     if (Socket || Port < 1 || Port > 65535 || SessionToken.Len() != 32) { return false; }
     for (TCHAR Digit : SessionToken)
@@ -103,6 +103,7 @@ bool FTianmenDeliveryLink::Open(int32 Port, const FString& SessionToken)
     Sender = Net->CreateInternetAddr(FNetworkProtocolTypes::IPv4);
     Socket = MoveTemp(Local);
     Token = SessionToken;
+    bPlayerB = bDownhill;
     return true;
 }
 
@@ -115,6 +116,7 @@ void FTianmenDeliveryLink::Send(double Throttle, double Steer, bool bBrake, int3
     Writer->WriteObjectStart();
     Writer->WriteValue(TEXT("v"), 2);
     Writer->WriteValue(TEXT("kind"), TEXT("input"));
+    if (bPlayerB) { Writer->WriteValue(TEXT("player"), TEXT("B")); }
     Writer->WriteValue(TEXT("token"), Token);
     Writer->WriteValue(TEXT("seq"), LastSent + 1);
     Writer->WriteValue(TEXT("throttle"), bFocused ? FMath::Clamp(Throttle, -1.0, 1.0) : 0.0);
@@ -154,6 +156,7 @@ bool FTianmenDeliveryLink::Receive(FTianmenDeliveryFrame& Out)
             LastAction, Candidate))
         {
             LastReceived = Candidate.Seq;
+            Candidate.bPlayerB = bPlayerB;
             Out = MoveTemp(Candidate);
             bUpdated = true;
         }

@@ -1,5 +1,6 @@
 import csv
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -10,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel, QPushButton
 
 from rover.core.mountain_traffic import DeliveryResult, DeliveryVehicleResult
 from rover.desktop.mountain_delivery_launch import DeliveryChoice
@@ -53,7 +54,64 @@ class TestTianmenUELobby(unittest.TestCase):
         }
         self.assertEqual(buttons, {"本机驾驶", "UE5 短途试驾", "局域网联机", "本机记录"})
         self.assertTrue(session.launcher.local_button.isDefault())
+        selectors = [box for box in session.launcher.findChildren(QComboBox) if box.isVisible()]
+        self.assertEqual(len(selectors), 1)
+        self.assertEqual(selectors[0].currentData(), "A")
+        self.assertIn("上山卸货", selectors[0].currentText())
         self.assertIsNone(session.launcher.choice)
+
+    def test_ue_downhill_role_is_retained_for_retry_and_recorded_as_the_human_driver(self):
+        players = []
+
+        def runner(stop, *, player="A"):
+            players.append(player)
+            return _RESULT
+
+        session = self._session(runner)
+        lobby = session.launcher
+        select = lobby.ue_role_input
+        select.setCurrentIndex(select.findData("B"))
+        self.assertIn("下山装货", select.currentText())
+        self.assertFalse(players)
+        lobby.ue_button.click()
+        self.assertFalse(select.isVisible())
+        hints = " ".join(label.text() for label in lobby.findChildren(QLabel) if label.isVisible())
+        for hint in ("B 车下山", "山顶工点 → 上段补给站", "空载", "装货", "AI 驾驶 A 车"):
+            self.assertIn(hint, hints)
+        for attempt in (1, 2):
+            self._wait(lambda: session.result_dialog is not None and "已保存" in session.history_status)
+            self.assertEqual(players, ["B"] * attempt)
+            self.assertEqual(lobby.choice, DeliveryChoice("short", "normal", "A", "B"))
+            summary = " ".join(label.text() for label in session.result_dialog.findChildren(QLabel))
+            self.assertIn("你驾驶 B 车", summary)
+            self.assertIn("AI 驾驶 A 车", summary)
+            if attempt == 1:
+                session.result_dialog.retry_button.click()
+        with closing(sqlite3.connect(self.history)) as db:
+            self.assertEqual(db.execute(
+                "SELECT seat, driver_kind, COUNT(*) FROM local_match_vehicles GROUP BY 1, 2 ORDER BY 1",
+            ).fetchall(), [("A", "ai", 2), ("B", "human", 2)])
+        with self.history.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
+            drivers = [(row["A 车驾驶方式"], row["B 车驾驶方式"]) for row in csv.DictReader(stream)]
+            self.assertEqual(drivers, [("AI", "玩家")] * 2)
+        session.result_dialog.lobby_button.click()
+        self.assertEqual(select.currentData(), "B")
+        lobby.local_button.click()
+        self.assertEqual(lobby.role_input.currentData(), "A")
+
+    def test_unsupported_b_build_shows_error_without_launching_a_or_saving_a_match(self):
+        session = self._session(None)
+        lobby = session.launcher
+        lobby.ue_role_input.setCurrentIndex(lobby.ue_role_input.findData("B"))
+        with patch("rover.desktop.tianmen_ue_process.run_ue_delivery",
+                   side_effect=RuntimeError("此试驾包仅支持 A 车。")) as run:
+            lobby.ue_button.click()
+            self._wait(lobby.ue_button.isVisible)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.kwargs["player"], "B")
+        self.assertIn("仅支持 A 车", lobby.ue_error.text())
+        self.assertFalse(self.history.exists())
+        self.assertIsNone(session.result_dialog)
 
     def test_short_trip_is_separate_from_local_setup_and_retries_once_per_match(self):
         attempts = []
@@ -76,7 +134,7 @@ class TestTianmenUELobby(unittest.TestCase):
         self.assertFalse(lobby.lan_button.isVisible())
         self.assertFalse(lobby.local_button.isVisible())
         hints = " ".join(label.text() for label in lobby.findChildren(QLabel) if label.isVisible())
-        for key in ("P", "E", "Shift", "Esc"):
+        for key in ("P", "E", "Shift", "Esc", "上段补给站 → 山顶工点", "满载", "卸货", "AI 驾驶 B 车"):
             self.assertIn(key, hints)
         for count in (1, 2):
             self._wait(lambda: session.result_dialog is not None and "已保存" in session.history_status)
@@ -227,3 +285,61 @@ class TestTianmenUELobby(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "process"):
                 check.run_check(self.app, game, output)
         self.assertEqual(list(output.iterdir()), [])
+
+    def test_two_round_check_uses_the_selected_seats_in_order_and_detects_the_wrong_ue_seat(self):
+        from examples import check_tianmen_ue_delivery as check
+
+        output = self.history.parent
+        game = output / "trial.exe"
+        calls = []
+
+        def replay(stop, *, player="A", **kwargs):
+            calls.append((player, kwargs["check"]))
+            log = output / f"trip-{len(calls)}.log"
+            seat = "A" if swapped else player
+            log.write_text(
+                f"TIANMEN_DELIVERY_SEAT player={seat}\nCreating D3D12 RHI\nr.Shadow.Virtual.Enable:1\n"
+                "TIANMEN_DELIVERY phase=passing elapsed=0.01\ndone=1 success=1\n", encoding="utf-8",
+            )
+            subprocess.Popen([str(game), f"-ABSLOG={log}"])
+            return replace(_RESULT, elapsed_s=.01)
+
+        def fake_child(args):
+            child = Mock(pid=len(calls), args=args)
+            child.poll.return_value = 0
+            return child
+
+        with patch.object(check, "run_ue_delivery", replay), patch.object(check, "Popen", fake_child):
+            swapped = False
+            for players, realtime in (("AB", False), ("BA", True), ("BB", False)):
+                with self.subTest(players=players):
+                    calls.clear()
+                    rounds = check.run_check(self.app, game, output, players=players, realtime=realtime)
+                    self.assertEqual(calls, [(p, "realtime" if realtime else "route") for p in players])
+                    self.assertEqual([r["player"] for r in rounds], list(players))
+                    self.assertEqual([r["service"] for r in rounds],
+                                     ["unload" if p == "A" else "load" for p in players])
+            swapped = True
+            with self.assertRaisesRegex(RuntimeError, "seat"):
+                check.run_check(self.app, game, output, players="AB")
+            with self.assertRaises(ValueError):
+                check.run_check(self.app, game, output, players="BC")
+
+    def test_check_history_rejects_role_or_service_mismatch_even_with_the_right_match_ids(self):
+        from examples import check_tianmen_ue_delivery as check
+        from rover.desktop.tianmen_local_history import LocalDeliveryHistory
+
+        history = LocalDeliveryHistory(self.history)
+        history.record_with_retry("one", DeliveryChoice("short", "normal", "A", "B"), _RESULT)
+        with self.assertRaisesRegex(RuntimeError, "driver"):
+            check._check_history(self.history, 1, players="AA")
+        csv_path = self.history.with_suffix(".csv")
+        original = csv_path.read_text(encoding="utf-8-sig")
+        csv_path.write_text(original.replace("玩家", "AI"), encoding="utf-8-sig")
+        with self.assertRaisesRegex(RuntimeError, "CSV"):
+            check._check_history(self.history, 1, players="BA")
+        csv_path.write_text(original, encoding="utf-8-sig")
+        with closing(sqlite3.connect(self.history)) as db, db:
+            db.execute("UPDATE local_match_vehicles SET cargo_serviced = 0 WHERE seat = 'B'")
+        with self.assertRaisesRegex(RuntimeError, "service"):
+            check._check_history(self.history, 1, players="BA")

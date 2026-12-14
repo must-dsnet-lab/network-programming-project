@@ -149,7 +149,29 @@ class TestTianmenUEProcess(unittest.TestCase):
         self.send(5, .57, action_id=2, action="park")
         self.assertEqual(self.sim.advance.call_args_list[1].kwargs["action"], "park")
 
-    def _check_launch(self, check):
+    def test_only_a_matching_client_can_drive_the_selected_downhill_seat(self):
+        args = self._check_launch("realtime", player="B")
+        self.assertIn("-TianmenPlayerB", args)
+        self.assertIn("-TianmenDeliveryRealtime", args)
+        self.assertEqual(self.host.session.player, "B")
+        # An old A-only build must fail before it can control the downhill truck.
+        with self.assertRaisesRegex(RuntimeError, "B 车"):
+            self.send(1, 0)
+        self.assertIsNone(self.host.last_input)
+        self.assertIsNone(self.send(1, 0, player="C"))
+        state = self.send(1, 0, player="B")
+        self.assertGreater(state["b"]["s_m"], state["a"]["s_m"])
+        self.assertFalse(state["b"]["loaded"])
+        self.assertIsNone(self.send(2, .02))
+        self.assertIsNotNone(self.send(2, .02, player="B"))
+        args = self._check_launch(None)
+        self.assertNotIn("-TianmenPlayerB", args)
+        self.assertIsNone(self.send(1, 0, player="B"))
+        self.assertTrue(self.send(1, 0)["a"]["loaded"])
+        with self.assertRaises(ValueError):
+            self._check_launch("render", player="AB")
+
+    def _check_launch(self, check, player="A"):
         def capture_host(session, token, **options):
             self.host = DeliveryHost(session, "secret", **options)
             return self.host
@@ -160,7 +182,7 @@ class TestTianmenUEProcess(unittest.TestCase):
             patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
             self.assertRaises(FileNotFoundError),
         ):
-            run_ue_delivery(threading.Event(), game=Path(__file__), check=check)
+            run_ue_delivery(threading.Event(), game=Path(__file__), check=check, player=player)
         return launch.call_args.args[0]
 
     def test_realtime_check_drives_offscreen_at_wall_clock_speed_from_the_default_cab(self):
@@ -192,12 +214,14 @@ class TestTianmenUEProcess(unittest.TestCase):
 
     def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
         preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-        daily = preflight / "Engine59/Twin"
+        daily = Path("D:/RoverUE5/Checks/Stage13")
+        prior = preflight / "Engine59/Twin"
         fallback = preflight / "CabLayout"
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
         custom = preflight / "CabLayout/Other/game.exe"
         for override, game, logs, expected_game, expected_logs in (
             ("", None, None, daily / binary, daily / "Logs"),
+            (str(prior / binary), None, None, prior / binary, prior / "Logs"),
             (str(fallback / binary), None, None, fallback / binary, fallback / "Logs"),
             (str(custom), None, None, custom, custom.parent / "Logs"),
             (str(custom), daily / binary, preflight / "Review", daily / binary, preflight / "Review"),
@@ -217,6 +241,19 @@ class TestTianmenUEProcess(unittest.TestCase):
                 log = next(arg.removeprefix("-ABSLOG=") for arg in args if arg.startswith("-ABSLOG="))
                 self.assertEqual(Path(log).parent, expected_logs.resolve())
                 self.assertEqual(Path(launch.call_args.kwargs["env"]["TEMP"]), expected_logs.resolve().parent / "Temp")
+
+    def test_missing_daily_package_falls_back_to_preflight(self):
+        prior = Path("F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin")
+        game = prior / "Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe"
+        with (
+            patch.dict(os.environ, {"ROVER_TIANMEN_UE_GAME": ""}),
+            patch.object(Path, "is_file", lambda path: path == game),
+            patch.object(Path, "mkdir"),
+            patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
+            self.assertRaises(FileNotFoundError),
+        ):
+            run_ue_delivery(threading.Event())
+        self.assertEqual(Path(launch.call_args.args[0][0]), game.resolve())
 
     def test_missing_package_and_cancel_before_launch(self):
         with TemporaryDirectory() as folder:

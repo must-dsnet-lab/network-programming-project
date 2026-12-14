@@ -101,6 +101,15 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Reply(*Server, First);
     TestFalse(TEXT("Replay ignored"), Client.Receive(Frame));
     TestEqual(TEXT("No rollback on failed read"), Frame.Seq, 2);
+    FTianmenDeliveryLink Downhill;
+    if (!TestTrue(TEXT("Open downhill seat"), Downhill.Open(Endpoint->GetPort(), Token, true))) { return false; }
+    Downhill.Send(0, 0, false, 0, true, 1, TEXT("park"), false);
+    Input = ReadInput();
+    if (!TestTrue(TEXT("Received B input"), Input.IsValid())) { return false; }
+    TestEqual(TEXT("Client confirms selected seat"), Input->GetStringField(TEXT("player")), FString(TEXT("B")));
+    Reply(*Server, First);
+    if (!TestTrue(TEXT("B reads the same physical snapshot"), Downhill.Receive(Frame))) { return false; }
+    TestTrue(TEXT("Downhill driver sees B, AI gets A"), &Frame.Player() == &Frame.B && &Frame.Teammate() == &Frame.A);
     return true;
 }
 #endif

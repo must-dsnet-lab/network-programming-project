@@ -29,6 +29,7 @@ QComboBox, QPushButton { background: #203235; color: #edf1e7; padding: 6px 12px;
     border: 1px solid #526660; border-radius: 5px; }
 QComboBox:focus, QPushButton:focus { border-color: #d6aa66; }
 QComboBox:drop-down { width: 29px; }
+QComboBox#ueRole { padding: 12px 14px; }
 QComboBox QAbstractItemView { background: #203235; color: #edf1e7;
     selection-background-color: #45645b; }
 QPushButton#primary { background: #d6aa66; color: #182327; border-color: #d6aa66; font-weight: 700; }
@@ -76,13 +77,23 @@ class DeliveryLaunchDialog(QDialog):
         self.local_button = QPushButton("本机驾驶", objectName="modeChoice")
         self.local_button.clicked.connect(self._show_local_setup)
         self.ue_button = QPushButton("UE5 短途试驾", objectName="modeChoice")
+        self.ue_role_input = QComboBox(objectName="ueRole")
+        self.ue_role_input.setAccessibleName("试驾车辆")
+        self.ue_role_input.addItem("A 车 · 上山卸货", "A")
+        self.ue_role_input.addItem("B 车 · 下山装货", "B")
         self.lan_button = QPushButton("局域网联机", objectName="modeChoice")
         for button, description in (
             (self.local_button, "离线运行。单人带 AI，或在这台电脑上打开两个驾驶窗口。"),
-            (self.ue_button, "本机 · 普通难度 · 775 米。你驾驶 A 车，AI 驾驶 B 车。"),
+            (self.ue_button, "本机 · 普通难度 · 775 米。另一辆车由 AI 驾驶。"),
             (self.lan_button, "两台电脑各开一辆车。一位真人创建房间，另一位加入。"),
         ):
-            home_layout.addWidget(button)
+            if button is self.ue_button:
+                trial = QHBoxLayout()
+                trial.addWidget(button, 1)
+                trial.addWidget(self.ue_role_input)
+                home_layout.addLayout(trial)
+            else:
+                home_layout.addWidget(button)
             home_layout.addWidget(QLabel(description, objectName="modeDescription", wordWrap=True))
             home_layout.addSpacing(6)
         self.ue_error = QLabel(objectName="ueError", wordWrap=True)
@@ -99,13 +110,13 @@ class DeliveryLaunchDialog(QDialog):
         ue_layout = QVBoxLayout(self._ue_drive)
         ue_layout.setContentsMargins(0, 0, 0, 0)
         ue_layout.setSpacing(14)
-        ue_title = QLabel("UE5 短途试驾 · A 车上山")
-        ue_title.setFont(desktop_font(17, bold=True))
-        ue_layout.addWidget(ue_title)
-        ue_layout.addWidget(QLabel(
-            "试驾在独立窗口运行。途中在会车湾让行，到达山顶工点后停车、驻车并卸货。双车作业完成后在这里结算。",
-            objectName="modeDescription", wordWrap=True,
-        ))
+        self._ue_title = QLabel()
+        self._ue_title.setFont(desktop_font(17, bold=True))
+        ue_layout.addWidget(self._ue_title)
+        self._ue_route = QLabel()
+        ue_layout.addWidget(self._ue_route)
+        self._ue_mission = QLabel(objectName="modeDescription", wordWrap=True)
+        ue_layout.addWidget(self._ue_mission)
         ue_layout.addWidget(QLabel(
             "Shift 轻点升档，长按降档\n"
             "W 前进　S 倒车　A / D 转向　空格制动\n"
@@ -197,12 +208,28 @@ class DeliveryLaunchDialog(QDialog):
         self.continue_button.setDefault(True)
         self.route_input.setFocus()
 
-    def show_ue_drive(self) -> None:
-        self.choice = DeliveryChoice("short", "normal", "B")
+    def show_ue_drive(self) -> DeliveryChoice:
+        player = self.ue_role_input.currentData()
+        self.choice = DeliveryChoice("short", "normal", "B" if player == "A" else "A", player)
+        route = self._routes["short"]
+        if player == "A":
+            direction, cargo, service = "上山", "满载", "卸货"
+            origin, destination = route.start_label, "山顶工点"
+        else:
+            direction, cargo, service = "下山", "空载", "装货"
+            origin, destination = "山顶工点", route.start_label
+        self._ue_title.setText(f"UE5 短途试驾 · {player} 车{direction}")
+        self._ue_route.setText(f"{origin} → {destination}　·　{cargo}出发　·　{route.length_m:.0f} 米")
+        self._ue_mission.setText(
+            f"AI 驾驶 {self.choice.ai_truck} 车。先到会车湾的车辆入湾驻车让行。\n"
+            f"整车进入{destination}后停稳，按 P 驻车，再按 E {service}。\n"
+            "两车完成作业后，试驾窗口关闭并返回大厅结算。"
+        )
         self.local_button.setDefault(False)
         self.ue_stop_button.setText("结束试驾并返回大厅")
         self.ue_stop_button.setEnabled(True)
         self._pages.setCurrentWidget(self._ue_drive)
+        return self.choice
 
     def prepare_setup(self) -> None:
         """Return to mode selection, keeping the current local form values."""

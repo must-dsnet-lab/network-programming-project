@@ -23,6 +23,19 @@ def place(session, role, station, *, lateral=0.0, parked=False):
 
 
 class TestTianmenUESession(unittest.TestCase):
+    def test_player_is_fixed_for_a_round_and_does_not_swap_snapshot_slots(self):
+        default = TianmenUESession()
+        self.assertEqual(default.player, "A")
+        session = TianmenUESession(player="B")
+        self.assertEqual(session.player, "B")
+        self.assertEqual(session.simulation.ai_truck, "A")
+        self.assertEqual(session.snapshot(), default.snapshot())
+        with self.assertRaises(AttributeError):
+            session.player = "A"
+        for invalid in ("", "a", "AB", None):
+            with self.subTest(player=invalid), self.assertRaises(ValueError):
+                TianmenUESession(player=invalid)
+
     def test_short_delivery_starts_parked_in_the_level_coordinate_system(self):
         session = TianmenUESession()
         sim = session.simulation
@@ -86,6 +99,25 @@ class TestTianmenUESession(unittest.TestCase):
         self.assertGreater(after, middle)
         self.assertLess(after - middle, .8 * (middle - before))
 
+    def test_player_b_drives_downhill_and_halt_only_parks_b(self):
+        session = TianmenUESession(player="B")
+        initial = session.snapshot()
+        advance(session, 60, throttle=1)
+        self.assertEqual(session.snapshot()["b"], initial["b"])
+        advance(session, action="park")
+        advance(session, 60, throttle=1, steer=.3)
+        moving = session.snapshot()
+        self.assertGreater(moving["a"]["s_m"], initial["a"]["s_m"])
+        self.assertLess(moving["b"]["s_m"], initial["b"]["s_m"])
+        self.assertFalse(moving["b"]["reversing"])
+        self.assertEqual(moving["b"]["steer"], .3)
+        session.halt()
+        stopped = session.snapshot()
+        self.assertEqual(stopped["a"], moving["a"])
+        self.assertEqual(stopped["b"], moving["b"] | dict(parked=True, speed_mps=0, steer=0))
+        advance(session, 10, throttle=1)
+        self.assertEqual(session.snapshot()["b"], stopped["b"])
+
     def test_halt_neutralizes_pedals_and_steering_and_requires_park_release(self):
         session = TianmenUESession()
         advance(session, action="park")
@@ -141,12 +173,36 @@ class TestTianmenUESession(unittest.TestCase):
             self.assertIs(session.result, result)
             self.assertEqual(session.snapshot(), final)
 
-    def test_first_truck_on_the_approach_has_to_yield(self):
-        session = TianmenUESession()
-        self.assertEqual(session.snapshot()["yielding_truck"], "")
-        place(session, "A", session.simulation.road.bay_start_m - 19, parked=True)
+    def test_player_b_must_park_to_load_then_wait_for_ai_a_to_unload(self):
+        session = TianmenUESession(player="B")
+        place(session, "B", 5175)
+        place(session, "A", 5800)
+        advance(session, action="service")
+        self.assertFalse(session.snapshot()["b"]["serviced"])
+        advance(session, action="park")
+        advance(session, action="service")
+        loaded = session.snapshot()
+        self.assertTrue(loaded["b"]["loaded"] and loaded["b"]["serviced"])
+        self.assertFalse(loaded["a"]["serviced"] or loaded["done"])
+        place(session, "A", 5950, parked=True)
         advance(session)
-        self.assertEqual(session.snapshot()["yielding_truck"], "A")
+        final = session.snapshot()
+        self.assertTrue(final["success"] and final["a"]["serviced"])
+        self.assertFalse(final["a"]["loaded"])
+        self.assertEqual(final["b"], loaded["b"])
+        self.assertEqual([vehicle.truck_id for vehicle in session.result.vehicles], ["A", "B"])
+
+    def test_first_truck_on_the_approach_has_to_yield(self):
+        for player in ("A", "B"):
+            for first in ("A", "B"):
+                with self.subTest(player=player, first=first):
+                    session = TianmenUESession(player=player)
+                    self.assertEqual(session.snapshot()["yielding_truck"], "")
+                    road = session.simulation.road
+                    approach = road.bay_start_m - 19 if first == "A" else road.bay_end_m + 19
+                    place(session, first, approach, parked=True)
+                    advance(session)
+                    self.assertEqual(session.snapshot()["yielding_truck"], first)
 
     def test_early_cargo_releases_any_stale_meeting_instruction(self):
         session = TianmenUESession()
@@ -171,9 +227,13 @@ class TestTianmenUESession(unittest.TestCase):
         self.assertEqual(session.snapshot(), old)
 
     def test_autopilot_traverses_the_meeting_bay_and_both_stations_at_60_hz(self):
-        session = TianmenUESession()
+        for player in ("A", "B"):
+            with self.subTest(player=player):
+                self._check_short_delivery(TianmenUESession(player=player))
+
+    def _check_short_delivery(self, session):
         phases = set()
-        seen_steering = False
+        seen_steering = set()
         for _ in range(300):
             advance(session, 60, autopilot=True)
             state = session.snapshot()
@@ -186,13 +246,17 @@ class TestTianmenUESession(unittest.TestCase):
                 self.assertLessEqual(abs(state[role]["pitch_deg"]), 90)
                 self.assertGreaterEqual(state[role]["speed_mps"], 0)
                 self.assertTrue(0 <= state[role]["s_m"] <= 6000)
-            seen_steering |= abs(state["b"]["steer"]) > .01
+                if abs(state[role]["steer"]) > .01:
+                    seen_steering.add(role)
             if state["done"]:
                 break
-        self.assertTrue(seen_steering)
+        self.assertEqual(seen_steering, {"a", "b"})
         self.assertTrue({"ready_to_pass", "passing", "ready_to_merge", "complete"} <= phases)
         self.assertTrue(state["success"])
         self.assertGreater(session.result.bay_wait_s, 0)
+        self.assertFalse(state["a"]["loaded"])
+        self.assertTrue(state["b"]["loaded"])
+        self.assertEqual([v.collision_count for v in session.result.vehicles], [0, 0])
         for role in ("a", "b"):
             self.assertTrue(state[role]["in_zone"] and state[role]["parked"] and state[role]["serviced"])
             self.assertEqual(state[role]["health"], 100)

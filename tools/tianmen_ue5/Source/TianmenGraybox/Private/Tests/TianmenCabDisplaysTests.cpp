@@ -81,6 +81,75 @@ bool FTianmenCabDeliveryTaskTest::RunTest(const FString& Parameters)
     return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenCabDownhillTaskTest, "Tianmen.CabScreens.DownhillTask",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenCabDownhillTaskTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame Frame;
+    Frame.bPlayerB = true;
+    Frame.A.bLoaded = true;
+    Frame.A.bParked = false;
+    Frame.A.SpeedMps = 3.0;
+    Frame.Phase = TEXT("waiting");
+    auto Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("B returns to A's departure station"), Task.Destination, FString(TEXT("上段补给站")));
+    TestEqual(TEXT("B starts empty"), Task.Cargo, FString(TEXT("空载")));
+    TestEqual(TEXT("Only B is parked"), Task.NextStep, FString(TEXT("P 解除驻车")));
+    TestTrue(TEXT("A is the moving teammate"), Task.Teammate.Contains(TEXT("A 车行驶中")));
+    FVehicleView View;
+    ApplyDeliveryFrame(Frame, View);
+    TestTrue(TEXT("B starts in P even while A is moving"), View.bParked && View.SpeedKmh == 0.0);
+    Frame.B.bParked = false;
+    TestEqual(TEXT("Drive downhill to load"), DeliveryTask(Frame, true).NextStep, FString(TEXT("驶往装货区")));
+    TestEqual(TEXT("B needs a speed setting after releasing P"), ApplyDeliveryFrame(Frame, View).NextStep,
+        FString(TEXT("TAP SHIFT TO SELECT SPEED")));
+    Frame.B.bReversing = true;
+    Frame.B.SpeedMps = 1.0;
+    ApplyDeliveryFrame(Frame, View);
+    TestEqual(TEXT("Reverse keeps B's speed magnitude"), View.SpeedKmh, 3.6);
+    TestEqual(TEXT("B's reverse state wins over A's forward motion"), TaskGearLabel(View, true), FString(TEXT("R 倒车")));
+    Frame.B.bReversing = false;
+    Frame.B.SpeedMps = 0.0;
+
+    Frame.YieldingTruck = TEXT("A");
+    TestTrue(TEXT("B waits for A to enter the bay"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("等 A 车")));
+    Frame.Phase = TEXT("ready_to_pass");
+    TestEqual(TEXT("B can pass A"), DeliveryTask(Frame, true).NextStep, FString(TEXT("低速会车")));
+    Frame.YieldingTruck = TEXT("B");
+    Frame.Phase = TEXT("waiting");
+    TestTrue(TEXT("B must enter its assigned bay"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("入湾")));
+    Frame.B.bParked = true;
+    Frame.Phase = TEXT("passing");
+    TestEqual(TEXT("B stays parked until A clears"), DeliveryTask(Frame, true).NextStep, FString(TEXT("等 A 车通过")));
+    Frame.Phase = TEXT("ready_to_merge");
+    TestTrue(TEXT("B can leave the bay"), DeliveryTask(Frame, true).NextStep.Contains(TEXT("出湾")));
+
+    Frame.Phase = TEXT("complete");
+    Frame.B.bInZone = true;
+    Frame.B.bParked = false;
+    Frame.B.SpeedMps = 0.5;
+    TestEqual(TEXT("Brake in B's destination"), DeliveryTask(Frame, true).NextStep, FString(TEXT("制动停车")));
+    Frame.B.SpeedMps = 0.0;
+    TestEqual(TEXT("Park B before service"), DeliveryTask(Frame, true).NextStep, FString(TEXT("P 驻车")));
+    Frame.B.bParked = true;
+    Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("B loads instead of unloading"), Task.NextStep, FString(TEXT("E 装货")));
+    TestFalse(TEXT("Loading is not highlighted as unloading"), Task.bIsUnloadStep);
+    TestEqual(TEXT("English loading prompt"), DeliveryTask(Frame, false).NextStep, FString(TEXT("E LOAD")));
+    Frame.B.bServiced = Frame.B.bLoaded = true;
+    Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("B cargo collected once"), Task.Cargo, FString(TEXT("已装货")));
+    TestEqual(TEXT("Wait for A's delivery"), Task.NextStep, FString(TEXT("等待 A 车卸货")));
+    Frame.A.bServiced = true;
+    Frame.A.bLoaded = false;
+    Frame.bDone = Frame.bSuccess = true;
+    Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("A unloaded at the summit"), Task.Teammate, FString(TEXT("A 车已卸货")));
+    TestEqual(TEXT("Both roles settled"), Task.NextStep, FString(TEXT("运输完成")));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenCabRouteDataTest, "Tianmen.CabScreens.RouteData",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 

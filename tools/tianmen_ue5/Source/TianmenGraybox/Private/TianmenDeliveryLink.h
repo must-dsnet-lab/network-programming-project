@@ -30,14 +30,18 @@ struct FTianmenDeliveryFrame
     bool bSuccess = false;
     FTianmenDeliveryPose A;
     FTianmenDeliveryPose B;
+    bool bPlayerB = false;
+
+    const FTianmenDeliveryPose& Player() const { return bPlayerB ? B : A; }
+    const FTianmenDeliveryPose& Teammate() const { return bPlayerB ? A : B; }
 };
 
 // One ephemeral loopback socket per delivery. Only the game thread uses it.
 class FTianmenDeliveryLink
 {
 public:
-    bool Open();
-    bool Open(int32 Port, const FString& SessionToken);
+    bool Open(bool bDownhill = false);
+    bool Open(int32 Port, const FString& SessionToken, bool bDownhill = false);
     void Send(double Throttle, double Steer, bool bBrake, int32 Limit, bool bFocused,
         int32 ActionId, const FString& Action, bool bFinishedAck);
     // Non-blocking. Leaves Out untouched if there is no newer valid state.
@@ -48,6 +52,7 @@ private:
     TSharedPtr<FInternetAddr> Endpoint;
     TSharedPtr<FInternetAddr> Sender;
     FString Token;
+    bool bPlayerB = false;
     int32 LastSent = 0;
     int32 LastReceived = 0;
     int32 LastAction = 0;
