@@ -202,6 +202,7 @@ bool ReadStations(const FJsonObject& Root, FRoute& Route)
         const FRoadSample& A = Route.Samples[FMath::Max(0, After - 1)];
         const FRoadSample& B = Route.Samples[After];
         const double Fraction = After == 0 ? 0.0 : (ChainageM - A.ChainageM) / (B.ChainageM - A.ChainageM);
+        Station.ChainageM = ChainageM;
         Station.LocationCm = FMath::Lerp(A.LocationCm, B.LocationCm, Fraction);
         Route.Stations.Add(MoveTemp(Station));
     }
@@ -302,14 +303,26 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     FTaskAssignmentView Task;
     const auto& Player = Frame.Player();
     const auto& Other = Frame.Teammate();
-    // Short delivery: B returns to the same supply station that A left.
-    Task.Destination = Frame.bPlayerB ? Label(TEXT("上段补给站"), TEXT("UPPER SUPPLY"))
-        : Label(TEXT("山顶工程站"), TEXT("SUMMIT WORKSITE"));
+    const bool bLong = Frame.Route == TEXT("long");
+    const bool bMedium = Frame.Route == TEXT("medium");
+    const TCHAR* Origin = bLong ? Label(TEXT("山脚总站"), TEXT("BASE DEPOT"))
+        : bMedium ? Label(TEXT("山腰转运站"), TEXT("MID TRANSFER")) : Label(TEXT("上段补给站"), TEXT("UPPER SUPPLY"));
+    const TCHAR* Material = bLong ? Label(TEXT("碎石"), TEXT("GRAVEL"))
+        : bMedium ? Label(TEXT("成捆钢管"), TEXT("STEEL PIPES")) : Label(TEXT("袋装水泥"), TEXT("CEMENT"));
+    const TCHAR* Leg = bLong ? Label(TEXT("长途"), TEXT("LONG"))
+        : bMedium ? Label(TEXT("中途"), TEXT("MEDIUM")) : Label(TEXT("短途"), TEXT("SHORT"));
+    const TCHAR* Difficulty = Frame.Difficulty == TEXT("hard") ? Label(TEXT("困难"), TEXT("HARD"))
+        : Frame.Difficulty == TEXT("easy") ? Label(TEXT("简单"), TEXT("EASY")) : Label(TEXT("普通"), TEXT("NORMAL"));
+    Task.TripLabel = FString::Printf(TEXT("%s · %s"), Leg, Difficulty);
+    Task.Durability = FString::Printf(TEXT("%s %.1f%%"), Label(TEXT("耐久"), TEXT("HP")), Player.Health);
+    Task.bLowHealth = Player.Health <= 25.0;
+    Task.Destination = Frame.bPlayerB ? Origin : Label(TEXT("山顶工程站"), TEXT("SUMMIT WORKSITE"));
     if (Player.bServiced)
     {
         Task.Cargo = Frame.bPlayerB ? Label(TEXT("已装货"), TEXT("LOADED")) : Label(TEXT("已卸货"), TEXT("UNLOADED"));
     }
     else { Task.Cargo = Player.bLoaded ? Label(TEXT("满载"), TEXT("LOADED")) : Label(TEXT("空载"), TEXT("EMPTY")); }
+    Task.Cargo = FString::Printf(TEXT("%s · %s"), Material, *Task.Cargo);
     Task.Teammate = Frame.bPlayerB ? TEXT("A ") : TEXT("B ");
     if (Other.bServiced)
     {
@@ -327,6 +340,14 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     {
         Task.NextStep = Frame.bSuccess ? Label(TEXT("运输完成"), TEXT("DELIVERY COMPLETE"))
             : Label(TEXT("运输失败"), TEXT("DELIVERY FAILED"));
+        if (!Frame.bSuccess && Frame.Reason == TEXT("fall"))
+        {
+            Task.NextStep = Frame.FallingTruck + Label(TEXT(" 车坠落"), TEXT(" FELL"));
+        }
+        else if (!Frame.bSuccess && Frame.Reason == TEXT("damage"))
+        {
+            Task.NextStep = Label(TEXT("车辆耐久耗尽"), TEXT("TRUCK DISABLED"));
+        }
     }
     else if (Player.bServiced)
     {
@@ -387,6 +408,9 @@ FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehi
     Vehicle.SpeedKmh = Player.SpeedMps * 3.6;
     Vehicle.bParked = Player.bParked;
     Vehicle.bReverse = Player.bReversing;
+    Vehicle.StartM = Frame.StartM;
+    Vehicle.EndM = Frame.EndM;
+    Vehicle.BayCenterM = Frame.BayCenterM;
     const bool bChinese = Vehicle.ChineseFont != nullptr;
     auto Assignment = DeliveryTask(Frame, bChinese);
     if (!Vehicle.bParked && !Vehicle.bReverse && !Vehicle.SpeedLimitKmh && !Player.bInZone && !Player.bServiced
@@ -417,6 +441,10 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
     Screen.Box(FVector2D(0, 0), FVector2D(Width, 56), Panel);
     Screen.Box(FVector2D(0, 55), FVector2D(Width, 2), Rule);
     Screen.Text(Screen.Label(TEXT("运输任务"), TEXT("TRANSPORT TASK")), FVector2D(TaskLeft, 6), 3.0);
+    if (!Assignment.TripLabel.IsEmpty())
+    {
+        Screen.Text(Assignment.TripLabel, FVector2D(244, 12), 2.1, Muted, false, Divider - 259.0);
+    }
     Screen.Text(Screen.Label(TEXT("车况"), TEXT("VEHICLE")), FVector2D(VehicleLeft, 11), 2.4);
     Screen.Line(FVector2D(Divider, 16), FVector2D(Divider, Height - 22), 2.0f, Rule);
 
@@ -481,6 +509,10 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
     {
         DrawVehicleLine(Screen.Label(TEXT("驶离路面"), TEXT("OFF ROAD")), 230.0, 2.35, Warning);
     }
+    else if (!Assignment.Durability.IsEmpty())
+    {
+        DrawVehicleLine(Assignment.Durability, 230.0, 2.15, Assignment.bLowHealth ? Warning : TextColor);
+    }
     else if (!Vehicle.bParked && !Vehicle.bReverse && Vehicle.SpeedKmh < 0.5)
     {
         DrawVehicleLine(Screen.Label(TEXT("待起步"), TEXT("READY")), 230.0, 2.25, Muted);
@@ -521,7 +553,7 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
     const double Heading = FMath::DegreesToRadians(Vehicle.HeadingDegrees);
     const FVector2D Forward(FMath::Cos(Heading), FMath::Sin(Heading));
     const FNavigationHints Hints = Vehicle.bOffRoad ? FNavigationHints{}
-        : FindNavigationHints(Route, Vehicle.LocationCm, Forward, OtherTruckLocationsCm);
+        : FindNavigationHints(Route, Vehicle.LocationCm, Forward, OtherTruckLocationsCm, Vehicle.BayCenterM);
     const auto DrawDistance = [&](const TCHAR* Label, const TOptional<int32>& Distance, double Y)
     {
         Screen.Text(Label, FVector2D(16, Y), 3.35, Muted);
@@ -554,7 +586,7 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
         {
             const double RoadHeight = (Route.Samples[Index - 1].LocationCm.Z + Sample.Z) * 0.5;
             const double ChainageM = (Route.Samples[Index - 1].ChainageM + Route.Samples[Index].ChainageM) * 0.5;
-            const bool bLocal = FMath::Abs(ChainageM - FocusChainageM) <= LocalChainageRadiusM;
+            const bool bLocal = Vehicle.OnLeg(ChainageM) && FMath::Abs(ChainageM - FocusChainageM) <= LocalChainageRadiusM;
             Lines.Add({Previous, Point, RoadHeight - Vehicle.LocationCm.Z, bLocal});
         }
         Previous = Point;
@@ -595,7 +627,7 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
         for (double AtM = FirstArrowM; AtM <= FocusChainageM + LocalChainageRadiusM; AtM += ArrowSpacingM)
         {
             const double AheadM = (AtM - FocusChainageM) * Hints.RoadDirection;
-            if (AheadM < 10.0 || AheadM > LocalChainageRadiusM - 4.0) { continue; }
+            if (!Vehicle.OnLeg(AtM) || AheadM < 10.0 || AheadM > LocalChainageRadiusM - 4.0) { continue; }
             const int32 After = Algo::LowerBoundBy(Route.Samples, AtM, &FRoadSample::ChainageM);
             if (After == 0 || After == Route.Samples.Num()) { continue; }
 
@@ -619,6 +651,8 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
     double StationDistanceSquared = TNumericLimits<double>::Max();
     for (const FStation& Station : Route.Stations)
     {
+        if (Vehicle.EndM > Vehicle.StartM && !FMath::IsNearlyEqual(Station.ChainageM, Vehicle.StartM, 0.1)
+            && !FMath::IsNearlyEqual(Station.ChainageM, Vehicle.EndM, 0.1)) { continue; }
         const FVector2D At = ToScreen(Station.LocationCm);
         const double DistanceSquared = FVector::DistSquared(Station.LocationCm, Vehicle.LocationCm);
         if (MapBounds.IsInside(At) && DistanceSquared < StationDistanceSquared)

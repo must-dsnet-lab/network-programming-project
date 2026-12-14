@@ -23,6 +23,42 @@ def place(session, role, station, *, lateral=0.0, parked=False):
 
 
 class TestTianmenUESession(unittest.TestCase):
+    def test_all_routes_and_difficulties_keep_their_stations_and_settle_both_roles(self):
+        for route, label, start, bay in (("short", "短途", 5175, 5645), ("medium", "中途", 4075, 4800),
+                                          ("long", "长途", 50, 3050)):
+            for difficulty in ("easy", "normal", "hard"):
+                for player in ("A", "B"):
+                    with self.subTest(route=route, difficulty=difficulty, player=player):
+                        session = TianmenUESession(player, route=route, difficulty=difficulty)
+                        sim = session.simulation
+                        self.assertEqual(sim.ai_truck, "B" if player == "A" else "A")
+                        self.assertEqual(sim.difficulty.value, difficulty)
+                        self.assertEqual((sim.road.bay_start_m + sim.road.bay_end_m) / 2, bay)
+                        state = session.snapshot()
+                        self.assertEqual((state["route"], state["difficulty"]), (route, difficulty))
+                        self.assertEqual((state["start_m"], state["end_m"], state["bay_center_m"]),
+                                         (start, 5950, bay))
+                        self.assertEqual((state["a"]["s_m"], state["b"]["s_m"]), (start, 5950))
+                        self.assertEqual((state["reason"], state["falling_truck"]), ("", ""))
+                        advance(session, action="park", throttle=1)
+                        self.assertFalse(session.snapshot()[player.lower()]["parked"])
+                        place(session, "A", 5950, parked=True)
+                        place(session, "B", start, parked=True)
+                        advance(session, action="service")
+                        final = session.snapshot()
+                        self.assertTrue(final["done"] and final["success"])
+                        self.assertEqual(session.result.route_label, label)
+                        self.assertEqual((final["reason"], final["falling_truck"]), ("", ""))
+                        self.assertFalse(final["a"]["loaded"])
+                        self.assertTrue(final["b"]["loaded"])
+                        self.assertEqual((final["a"]["health"], final["b"]["health"]), (100, 100))
+
+    def test_invalid_route_or_difficulty_is_not_replaced_with_a_default(self):
+        for options in (dict(route=""), dict(route="bad"), dict(route=None), dict(difficulty="medium"),
+                        dict(difficulty=None), dict(difficulty="HARD")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                TianmenUESession(**options)
+
     def test_player_is_fixed_for_a_round_and_does_not_swap_snapshot_slots(self):
         default = TianmenUESession()
         self.assertEqual(default.player, "A")
@@ -42,6 +78,7 @@ class TestTianmenUESession(unittest.TestCase):
         self.assertEqual(sim.ai_truck, "B")
         state = session.snapshot()
         self.assertEqual(state["elapsed_s"], 0)
+        self.assertEqual((state["route"], state["difficulty"]), ("short", "normal"))
         self.assertFalse(state["done"])
         self.assertFalse(state["success"])
         self.assertEqual(state["phase"], "waiting")
@@ -158,20 +195,35 @@ class TestTianmenUESession(unittest.TestCase):
         self.assertEqual(session.snapshot(), final)
 
     def test_an_open_valley_fall_ends_only_its_own_round(self):
-        for _ in range(2):
-            session = TianmenUESession()
+        for role in ("A", "B"):
+            session = TianmenUESession(role)
             self.assertIsNone(session.result)
-            place(session, "A", 5410, lateral=session.simulation.road.bounds(5410)[0] - .5)
+            place(session, role, 5410, lateral=session.simulation.road.bounds(5410)[0] - .5)
             advance(session, 300)
             result, final = session.result, session.snapshot()
-            self.assertEqual(result.falling_truck, "A")
+            self.assertEqual(result.falling_truck, role)
+            self.assertEqual((final["reason"], final["falling_truck"]), ("fall", role))
             self.assertTrue(final["done"])
             self.assertFalse(final["success"])
-            self.assertLess(final["a"]["health"], 100)
-            self.assertLessEqual(abs(final["a"]["pitch_deg"]), 90)
+            self.assertLess(final[role.lower()]["health"], 100)
+            self.assertLessEqual(abs(final[role.lower()]["pitch_deg"]), 90)
             advance(session, 10, throttle=1, action="service")
             self.assertIs(session.result, result)
             self.assertEqual(session.snapshot(), final)
+
+    def test_zero_durability_is_distinct_from_a_fall_and_settles_only_once(self):
+        session = TianmenUESession("B", route="long", difficulty="hard")
+        sim = session.simulation
+        a = sim.vehicle("A")
+        sim._vehicles["A"] = replace(a, impact=replace(a.impact, health=0.0))
+        advance(session)
+        final = session.snapshot()
+        self.assertTrue(final["done"])
+        self.assertFalse(final["success"])
+        self.assertEqual((final["reason"], final["falling_truck"]), ("damage", ""))
+        self.assertEqual((final["a"]["health"], final["b"]["health"]), (0, 100))
+        advance(session, 10, action="service")
+        self.assertEqual(session.snapshot(), final)
 
     def test_player_b_must_park_to_load_then_wait_for_ai_a_to_unload(self):
         session = TianmenUESession(player="B")

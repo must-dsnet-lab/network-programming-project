@@ -22,6 +22,7 @@
 #include "ProceduralMeshComponent.h"
 #include "TimerManager.h"
 #include "TianmenCabDisplays.h"
+#include "TianmenDeliveryLink.h"
 #include "TianmenBridgeProbe.h"
 #include "TianmenGrayboxHUD.h"
 #include "TianmenDriveModel.h"
@@ -133,15 +134,18 @@ void ATianmenGrayboxGameMode::InitializeScene()
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")))
     {
-        OpenScenario(Truck, TEXT("Short"));
-        const ATargetPoint* Summit = FindMarker(TEXT("Summit"));
-        if (Truck && Truck->HasRoadSupport() && Summit)
+        const auto Trip = FTianmenDeliveryOptions::FromCommandLine();
+        const FName Summit(TEXT("Summit"));
+        const FName Start = Trip.bPlayerB ? Summit : Trip.OriginMarker();
+        const ATargetPoint* Other = FindMarker(Trip.bPlayerB ? Trip.OriginMarker() : Summit);
+        OpenScenario(Truck, Start);
+        if (Trip.IsValid() && Truck && ActiveScenario == Start && Truck->HasRoadSupport() && Other)
         {
             FActorSpawnParameters Spawn;
             Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
             ParkedTruck = GetWorld()->SpawnActor<ATianmenGrayboxTruck>(ATianmenGrayboxTruck::StaticClass(),
-                Summit->GetActorLocation(), Summit->GetActorRotation(), Spawn);
-            if (ParkedTruck && Truck->StartDelivery(ParkedTruck)) { return; }
+                Other->GetActorLocation(), Other->GetActorRotation(), Spawn);
+            if (ParkedTruck && Truck->StartDelivery(ParkedTruck, Trip)) { return; }
         }
         UE_LOG(LogTemp, Error, TEXT("TIANMEN_DELIVERY_START_FAILED"));
         FPlatformMisc::RequestExitWithStatus(false, 1);

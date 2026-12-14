@@ -114,6 +114,17 @@ class DeliveryResult:
     falling_truck: TruckId | None = None
     reason: Literal["both_left"] | None = None
 
+    @property
+    def failure_reason(self) -> str:
+        """Classify the outcome without changing the authoritative result fields."""
+        if self.succeeded:
+            return ""
+        if self.falling_truck:
+            return "fall"
+        if self.reason:
+            return self.reason
+        return "damage" if any(vehicle.health <= 0 for vehicle in self.vehicles) else "collision"
+
 
 @dataclass(frozen=True)
 class TrafficVehicle:

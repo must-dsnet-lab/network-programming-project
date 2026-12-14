@@ -32,6 +32,10 @@ bool FTianmenNavigationHintsTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("Arrows follow increasing road chainage when driving uphill"), Ahead.RoadDirection, 1);
     TestEqual(TEXT("The next truck is found along the same pass"), Ahead.VehicleM.Get(-1), 25);
     TestEqual(TEXT("The distance ends at the first bay entrance"), Ahead.BayM.Get(-1), 42);
+    TestFalse(TEXT("An unassigned bay does not trigger a prompt"),
+        FindNavigationHints(Route, Ego, FVector2D(1.0, 0.0), Locations, 6.0).BayM.IsSet());
+    TestEqual(TEXT("Assigned bay uses the approach edge"),
+        FindNavigationHints(Route, Ego, FVector2D(1.0, 0.0), Locations, 57.0).BayM.Get(-1), 42);
     TestTrue(TEXT("A sharp bend begins before its corner"),
         Ahead.BendM.Get(-1) > 70 && Ahead.BendM.Get(-1) < 90);
     const FNavigationHints Downhill = FindNavigationHints(Route, Ego, FVector2D(-1.0, 0.0), Locations);

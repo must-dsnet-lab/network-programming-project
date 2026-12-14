@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 from rover.core.mountain_traffic import DeliveryResult
 from rover.desktop.appearance import desktop_font
 from rover.desktop.mountain_delivery_launch import DeliveryChoice, _DIFFICULTIES, _STYLE
+from rover.desktop.mountain_delivery_result import delivery_failure_text
 
 
 _SCHEMA = """
@@ -95,7 +96,7 @@ class LocalDeliveryHistory:
                 """,
                 (match_id, datetime.now(UTC).isoformat(), choice.route, result.route_label,
                  choice.difficulty, result.succeeded, result.elapsed_s, result.bay_wait_s,
-                 result.falling_truck, result.reason),
+                 result.falling_truck, result.failure_reason or None),
             )
             if inserted.rowcount == 0:
                 return
@@ -120,7 +121,7 @@ class LocalDeliveryHistory:
 
     def rows(self) -> list[tuple[str, ...]]:
         return [
-            (*_match_summary(row), f"{row['elapsed_s']:.1f} 秒",
+            (*_match_summary(row, include_failure=True), f"{row['elapsed_s']:.1f} 秒",
              _driver_summary(row["a_driver"], row["a_collisions"]),
              _driver_summary(row["b_driver"], row["b_collisions"]))
             for row in self._records()
@@ -159,10 +160,9 @@ class LocalDeliveryHistory:
                 writer = csv.writer(stream)
                 writer.writerow(_CSV_HEADERS)
                 for row in records:
-                    failure = f"{row['falling_truck']} 车坠落" if row["falling_truck"] else row["reason"] or ""
                     writer.writerow((
                         row["match_id"], *_match_summary(row), round(row["elapsed_s"], 3),
-                        round(row["bay_wait_s"], 3), failure,
+                        round(row["bay_wait_s"], 3), _failure_text(row),
                         _driver_name(row["a_driver"]), "是" if row["a_cargo"] else "否",
                         row["a_collisions"], row["a_health"],
                         _driver_name(row["b_driver"]), "是" if row["b_cargo"] else "否",
@@ -190,10 +190,20 @@ def _query_matches(database: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
-def _match_summary(row: sqlite3.Row) -> tuple[str, ...]:
+def _failure_text(row: sqlite3.Row) -> str:
+    if row["succeeded"]:
+        return ""
+    return delivery_failure_text(row["reason"], row["falling_truck"],
+                                 (seat.upper() for seat in ("a", "b") if row[f"{seat}_health"] <= 0))
+
+
+def _match_summary(row: sqlite3.Row, *, include_failure: bool = False) -> tuple[str, ...]:
     timestamp = datetime.fromisoformat(row["ended_at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     difficulty = row["difficulty"]
-    return timestamp, row["route_label"], _DIFFICULTIES.get(difficulty, difficulty), "完成" if row["succeeded"] else "失败"
+    outcome = "完成" if row["succeeded"] else "失败"
+    if include_failure and (failure := _failure_text(row)):
+        outcome += f" · {failure}"
+    return timestamp, row["route_label"], _DIFFICULTIES.get(difficulty, difficulty), outcome
 
 
 def _driver_name(kind: str) -> str:

@@ -54,11 +54,88 @@ class TestTianmenUELobby(unittest.TestCase):
         }
         self.assertEqual(buttons, {"本机驾驶", "UE5 短途试驾", "局域网联机", "本机记录"})
         self.assertTrue(session.launcher.local_button.isDefault())
-        selectors = [box for box in session.launcher.findChildren(QComboBox) if box.isVisible()]
-        self.assertEqual(len(selectors), 1)
-        self.assertEqual(selectors[0].currentData(), "A")
-        self.assertIn("上山卸货", selectors[0].currentText())
-        self.assertIsNone(session.launcher.choice)
+        lobby = session.launcher
+        selectors = [box for box in lobby.findChildren(QComboBox) if box.isVisible()]
+        self.assertCountEqual(selectors, [lobby.ue_role_input, lobby.ue_route_input, lobby.ue_difficulty_input])
+        self.assertEqual(lobby.ue_role_input.currentData(), "A")
+        self.assertIn("上山卸货", lobby.ue_role_input.currentText())
+        self.assertEqual(lobby.ue_route_input.currentData(), "short")
+        self.assertEqual(lobby.ue_difficulty_input.currentData(), "normal")
+        self.assertIsNone(lobby.choice)
+
+    def test_ue_routes_and_difficulties_reach_the_bridge_and_survive_launch_failure(self):
+        session = self._session(None)
+        lobby = session.launcher
+        with patch("rover.desktop.tianmen_ue_process.run_ue_delivery",
+                   side_effect=RuntimeError("此试驾包不支持所选路线。")) as run:
+            for route, label, station, cargo, distance in (
+                ("short", "短途", "上段补给站", "袋装水泥", 775),
+                ("medium", "中途", "山腰转运站", "成捆钢管", 1875),
+                ("long", "长途", "山脚总站", "碎石", 5900),
+            ):
+                for difficulty, level in (("easy", "简单"), ("normal", "普通"), ("hard", "困难")):
+                    with self.subTest(route=route, difficulty=difficulty):
+                        lobby.ue_route_input.setCurrentIndex(lobby.ue_route_input.findData(route))
+                        lobby.ue_difficulty_input.setCurrentIndex(lobby.ue_difficulty_input.findData(difficulty))
+                        self.assertEqual(lobby.ue_button.text(), f"UE5 {label}试驾")
+                        lobby.ue_button.click()
+                        hints = " ".join(item.text() for item in lobby.findChildren(QLabel) if item.isVisible())
+                        for text in (f"{station} → 山顶工程站", cargo, f"{level}难度", f"{distance} 米", "上山", "卸货"):
+                            self.assertIn(text, hints)
+                        self._wait(lobby.ue_button.isVisible)
+                        self.assertEqual(run.call_args.kwargs, dict(player="A", route=route, difficulty=difficulty))
+                        self.assertIn("不支持所选路线", lobby.ue_error.text())
+                        self.assertEqual(lobby.ue_route_input.currentData(), route)
+                        self.assertEqual(lobby.ue_difficulty_input.currentData(), difficulty)
+        self.assertEqual(run.call_count, 9)
+        self.assertFalse(self.history.exists())
+
+    def test_failed_long_trip_retries_original_settings_then_switches_seat_route_and_difficulty(self):
+        attempts = []
+
+        def runner(stop, *, player="A", route="short", difficulty="normal"):
+            attempts.append((player, route, difficulty))
+            if len(attempts) == 1:
+                return DeliveryResult("长途", False, 42.0, 0.0,
+                                      (DeliveryVehicleResult("A", False, 0, 100.0),
+                                       DeliveryVehicleResult("B", False, 1, 0.0)), falling_truck="B")
+            return replace(_RESULT, route_label="长途" if route == "long" else "中途")
+
+        session = self._session(runner)
+        lobby = session.launcher
+        lobby.ue_role_input.setCurrentIndex(lobby.ue_role_input.findData("B"))
+        lobby.ue_route_input.setCurrentIndex(lobby.ue_route_input.findData("long"))
+        lobby.ue_difficulty_input.setCurrentIndex(lobby.ue_difficulty_input.findData("hard"))
+        lobby.ue_button.click()
+        for attempt in (1, 2):
+            hints = " ".join(item.text() for item in lobby.findChildren(QLabel) if item.isVisible())
+            for text in ("山顶工程站 → 山脚总站", "5900 米", "碎石", "困难难度", "装货", "AI 驾驶 A 车",
+                         "指定会车湾距起点约 2883 米"):
+                self.assertIn(text, hints)
+            self._wait(lambda: session.result_dialog is not None and session.history_status.startswith("已保存"))
+            summary = " ".join(item.text() for item in session.result_dialog.findChildren(QLabel))
+            for text in ("长途", "困难难度", "你驾驶 B 车", "B 车坠落" if attempt == 1 else "运输完成"):
+                self.assertIn(text, summary)
+            if attempt == 1:
+                session.result_dialog.retry_button.click()
+        session.result_dialog.lobby_button.click()
+        self.assertEqual(lobby.ue_route_input.currentData(), "long")
+        self.assertEqual(lobby.ue_difficulty_input.currentData(), "hard")
+        lobby.ue_role_input.setCurrentIndex(lobby.ue_role_input.findData("A"))
+        lobby.ue_route_input.setCurrentIndex(lobby.ue_route_input.findData("medium"))
+        lobby.ue_difficulty_input.setCurrentIndex(lobby.ue_difficulty_input.findData("easy"))
+        lobby.ue_button.click()
+        self._wait(lambda: session.result_dialog is not None and session.history_status.startswith("已保存"))
+        self.assertEqual(attempts, [("B", "long", "hard")] * 2 + [("A", "medium", "easy")])
+        with closing(sqlite3.connect(self.history)) as db:
+            self.assertEqual(db.execute(
+                "SELECT route_key, difficulty, seat, succeeded FROM local_matches AS m "
+                "JOIN local_match_vehicles USING(match_id) WHERE driver_kind='human' ORDER BY m.rowid"
+            ).fetchall(), [("long", "hard", "B", 0), ("long", "hard", "B", 1), ("medium", "easy", "A", 1)])
+        with self.history.with_suffix(".csv").open(encoding="utf-8-sig", newline="") as stream:
+            rows = [(row["路线"], row["难度"], row["结果"], row["B 车驾驶方式"]) for row in csv.DictReader(stream)]
+        self.assertCountEqual(rows, [("长途", "困难", "失败", "玩家"), ("长途", "困难", "完成", "玩家"),
+                                     ("中途", "简单", "完成", "AI")])
 
     def test_ue_downhill_role_is_retained_for_retry_and_recorded_as_the_human_driver(self):
         players = []
@@ -76,7 +153,7 @@ class TestTianmenUELobby(unittest.TestCase):
         lobby.ue_button.click()
         self.assertFalse(select.isVisible())
         hints = " ".join(label.text() for label in lobby.findChildren(QLabel) if label.isVisible())
-        for hint in ("B 车下山", "山顶工点 → 上段补给站", "空载", "装货", "AI 驾驶 A 车"):
+        for hint in ("B 车下山", "山顶工程站 → 上段补给站", "空载", "装货", "AI 驾驶 A 车"):
             self.assertIn(hint, hints)
         for attempt in (1, 2):
             self._wait(lambda: session.result_dialog is not None and "已保存" in session.history_status)
@@ -134,7 +211,8 @@ class TestTianmenUELobby(unittest.TestCase):
         self.assertFalse(lobby.lan_button.isVisible())
         self.assertFalse(lobby.local_button.isVisible())
         hints = " ".join(label.text() for label in lobby.findChildren(QLabel) if label.isVisible())
-        for key in ("P", "E", "Shift", "Esc", "上段补给站 → 山顶工点", "满载", "卸货", "AI 驾驶 B 车"):
+        for key in ("P", "E", "Shift", "Esc", "上段补给站 → 山顶工程站", "满载", "卸货", "AI 驾驶 B 车",
+                    "指定会车湾距起点约 453 米"):
             self.assertIn(key, hints)
         for count in (1, 2):
             self._wait(lambda: session.result_dialog is not None and "已保存" in session.history_status)

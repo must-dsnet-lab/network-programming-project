@@ -89,7 +89,7 @@ if ($LASTEXITCODE) { throw 'Integration tests failed' }
 
 2026-12-14 以 `5af20db` 为起点，更新短途驾驶姿态和定向光阴影设置。用 UE 5.9.0 的 `Build.bat TianmenGraybox Win64 Development` 增量构建游戏模块，替换独立包内层 Win64 可执行文件，沿用既有烘焙资产。打包程序的 SHA-256 为 `CF30A3CB513DB5A0B4862259F6D5292FDD6D1E41E88D5A30C1B6FCEC50477D5E`。本轮没有重新生成关卡。运行方式和实速回归见[大厅短途](mountain-engine-migration.md#ue5-local-delivery)。
 
-- 上面是 1.2 的构建记录。[1.3 角色互换](mountain-engine-migration.md#ue5-role-swap) 优先查找本机 `D:/RoverUE5/Checks/Stage13`，缺包时沿用 `Preflight/Engine59/Twin`。旧版只支持驾驶 A 车。指定旧包路径或使用 `Preflight/CabLayout/Start-Tianmen-Delivery.cmd` 可回退到原 5.8.4 二进制。回退仅切换 UE 包，继续共用工作区的 Python。
+- 上面是 1.2 的构建记录。[1.4 路线与难度](mountain-engine-migration.md#ue5-route-matrix) 优先查找本机 `D:/RoverUE5/Checks/Stage14`，缺包时依次查找 [1.3 短途双角色](mountain-engine-migration.md#ue5-role-swap) 的 `D:/RoverUE5/Checks/Stage13` 和 `Preflight/Engine59/Twin`。其中 1.3 可选 A/B，仅支持短途普通。更早的本机包只支持驾驶 A 车。指定旧包路径或使用 `Preflight/CabLayout/Start-Tianmen-Delivery.cmd` 可回退到原 5.8.4 二进制。回退仅切换 UE 包，继续共用工作区的 Python。
 - 编辑器用 `Engine59/Twin/Open-Tianmen-Editor.cmd`。本机 Unreal Assistant 使用 Custom 命令，直接指向本地的 `Codex-UE.cmd`，由它给子进程提供 Node、ACP 和回环直连设置。换机器需另行配置。验证时只读查询当前关卡与选中 Actor，核对实际工具返回。对话功能、编辑器工具与打包游戏相互独立。凭据和个人偏好留在本机。
 - 首次六机位测试遭遇 USB 存储中断，舍弃未完成样本。校验内层程序并比对 5 个已烘焙容器与索引后改用内置 NVMe 副本，报告和日志集中在本机 `D:/RoverUE5/Checks/20261214-Daily59/Evidence`。该目录的上一级也保留同版试驾入口，便于独立复核。
 
@@ -112,10 +112,29 @@ if ($LASTEXITCODE) { throw 'Integration tests failed' }
 | 操作台、屏幕及车身 | `DashboardReview` 下的 `RuntimeDashboardPanels.glb`、`RuntimeDashboardDisplays.glb` 和 `RuntimeBodyWithoutDash.glb`。调整后的镜座另需 `RuntimeBodyWithAdjustedMirrors.glb`。由[操作台导入器](../tools/tianmen_ue5/editor/build_runtime_dashboard.py)生成 `/Game/Tianmen/Cab/RuntimeDashboard`。离线重塑台面和调整镜座的脚本另依赖 NumPy 与本地原始网格。 |
 | 台面塑料与屏幕 | `DashboardReview/RuntimeMaterials` 内的 `TwinDashboardPlastic_BC.png`、`TwinDashboardPlastic_N.png` 和 `TwinDashboardPlastic_R.png` 取自原车 Cab04。屏幕黑底由导入器生成。保留原纹理、裁切说明及人工确认的安装数据。 |
 | 后视镜 | 源码目录 `tools/tianmen_ue5/Source/TianmenGraybox/Private` 下的 `TianmenTwinMirrorPlacement.inl` 是镜座偏移配置，和[镜座脚本](../tools/tianmen_ue5/editor/build_adjusted_twin_mirrors.py)一同维护。同目录 `TianmenTwinMirrorLensData.inl` 内含从原车提取的反射面网格，按本地资产管理。灰盒源码复验时不带该文件。 |
-| 中文字体 | `DashboardReview/RuntimeMaterials/DashboardChinese.ttf` 及同目录 `DashboardChinese-OFL.txt`，许可记录为 SIL OFL 1.1。短途版用 [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 500 补齐本机子集的 30 个字。传入 `-DashboardInput` 且提供字体时，构建脚本通过 `-ExecutePythonScript` 运行[字体导入器](../tools/tianmen_ue5/editor/import_dashboard_font.py)，核对 `Logs/dashboard-font.log`、随包版权与许可文本、中文显示及缺字情况。未导入时可能回退到英文。 |
+| 中文字体 | `DashboardReview/RuntimeMaterials/DashboardChinese.ttf` 及同目录 `DashboardChinese-OFL.txt`，许可记录为 SIL OFL 1.1。短途版用 [Noto Sans SC](https://fonts.google.com/noto/specimen/Noto+Sans+SC) 500 补齐本机子集的 30 个字。[1.4 版](mountain-engine-migration.md#ue5-route-matrix) 另补 19 个字，保留旧字宽。字体文件 SHA-256 为 `a657ce48484009204ec74b34bbca3ea471b3ee00da1577acfcd1e5b5de154859`。传入 `-DashboardInput` 且提供字体时，构建脚本通过 `-ExecutePythonScript` 运行[字体导入器](../tools/tianmen_ue5/editor/import_dashboard_font.py)，核对 `Logs/dashboard-font.log`、随包版权与许可文本、中文显示及缺字情况。未导入时可能回退到英文。 |
 | 候选车与后续素材 | [Vinish、Fuso 与 Twin 选型记录](mountain-engine-migration.md#ue5-truck-comparison)。候选模型、参考视频和截图不属于灰盒构建依赖。对新素材记录作者、来源、具体许可、署名、修改、使用位置及替代方式。Fab 素材逐项核对其实际许可，参照 [Fab 标准许可](https://www.fab.com/eula)。 |
 
 复验本机完整包时，另建独立输出目录并先备齐上述模型、材质和字体。向同一构建脚本传入 `-RequireTwinTruck` 和 `-DashboardInput`，后者指向已备齐输入的 `DashboardReview` 副本。检查 `Logs/runtime-dashboard-import.log` 的 `TIANMEN_RUNTIME_DASHBOARD_ASSETS_OK`，再查烘焙和打包日志，实拍车身、四面镜、仪表与双屏。完整包和灰盒包分别记录，不能用一份结果代替另一份。
+
+新增车内文字后，可先在装有 `fontTools` 的工具环境检查字库。以下命令从仓库根目录执行，把 `$font` 设为实际字体文件。仍需在打包后的任务屏检查字形与间距。
+
+```powershell
+$font = 'D:/RoverUE5/Checks/Stage14/DashboardReview/RuntimeMaterials/DashboardChinese.ttf'
+@'
+import sys
+from pathlib import Path
+from fontTools.ttLib import TTFont
+src = Path("tools/tianmen_ue5/Source/TianmenGraybox/Private")
+required = {ord(c) for name in ("CabDisplays", "GrayboxDashboard", "CabNavigationHints", "GrayboxGameMode")
+            for c in (src / f"Tianmen{name}.cpp").read_text(encoding="utf-8") if "\u4e00" <= c <= "\u9fff"}
+with TTFont(sys.argv[1]) as font:
+    missing = required - font.getBestCmap().keys()
+if missing:
+    sys.exit("缺少汉字 " + "".join(map(chr, sorted(missing))))
+print("车内汉字检查通过")
+'@ | python -X utf8 - $font
+```
 
 ## 4. 提交前检查
 

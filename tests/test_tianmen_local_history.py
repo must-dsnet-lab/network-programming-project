@@ -1,8 +1,10 @@
 import codecs
+from contextlib import closing
 import csv
 import io
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -68,6 +70,34 @@ class TestTianmenLocalCsv(unittest.TestCase):
         self.assertFalse(self.history.path.exists())
         self.assertFalse(self.csv_path.exists())
         self.opener.assert_not_called()
+
+    def test_damage_persists_the_reason_and_names_the_truck_even_for_old_history(self):
+        choice = DeliveryChoice("long", "hard", "B")
+        vehicles = (DeliveryVehicleResult("A", False, 1, 0.0), DeliveryVehicleResult("B", False, 0, 100.0))
+        result = DeliveryResult("长途", False, 5.0, 0.0, vehicles)
+        self.assertTrue(self.history.record_with_retry("impact", choice, result))
+        with closing(sqlite3.connect(self.history.path)) as db, db:
+            self.assertEqual(db.execute("SELECT reason, falling_truck FROM local_matches").fetchone(), ("damage", None))
+            db.execute("UPDATE local_matches SET reason=NULL")
+        self.assertIn("A 车耐久耗尽", self._dialog().table.item(0, 3).text())
+        self.history.export_csv()
+        with self.csv_path.open(encoding="utf-8-sig", newline="") as export:
+            row = next(csv.DictReader(export))
+        self.assertEqual((row["结果"], row["失败原因"]), ("失败", "A 车耐久耗尽"))
+
+    def test_fall_or_explicit_interruption_takes_priority_over_zero_health(self):
+        choice = DeliveryChoice("short", "hard", "A", "B")
+        vehicles = (DeliveryVehicleResult("A", False, 0, 100.0), DeliveryVehicleResult("B", False, 1, 0.0))
+        self.history.record("fall", choice, DeliveryResult("短途", False, 5.0, 0.0, vehicles, "B"))
+        self.history.record("left", choice, DeliveryResult("短途", False, 6.0, 0.0, vehicles, reason="both_left"))
+        with closing(sqlite3.connect(self.history.path)) as db:
+            self.assertEqual(db.execute("SELECT reason, falling_truck FROM local_matches ORDER BY rowid").fetchall(),
+                             [("fall", "B"), ("both_left", None)])
+        self.history.export_csv()
+        with self.csv_path.open(encoding="utf-8-sig", newline="") as export:
+            reasons = {row["对局编号"]: row["失败原因"] for row in csv.DictReader(export)}
+        self.assertEqual(reasons["fall"], "B 车坠落")
+        self.assertNotIn("耐久耗尽", reasons["left"])
 
     def test_replacement_and_opener_failures_leave_a_useful_status(self):
         self.assertTrue(self._record("first"))

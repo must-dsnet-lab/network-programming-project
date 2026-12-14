@@ -57,7 +57,7 @@ class DeliverySession(QObject):
     def _start_ue(self) -> None:
         if self._ue_stop is not None or self.drive is not None or self.result_dialog is not None:
             return
-        player = self.launcher.show_ue_drive().host_truck
+        choice = self.launcher.show_ue_drive()
         self._start_history_attempt()
         self._ue_stop = stop = Event()
         notify = self._ue_finished
@@ -69,10 +69,18 @@ class DeliverySession(QObject):
                 if runner is None:
                     from rover.desktop.tianmen_ue_process import run_ue_delivery
 
-                    result = run_ue_delivery(stop, player=player)
+                    result = run_ue_delivery(stop, player=choice.host_truck, route=choice.route,
+                                             difficulty=choice.difficulty)
                 else:
-                    # Existing A-only checks accept just the stop event.
-                    result = runner(stop) if player == "A" else runner(stop, player=player)
+                    # Older injected runners accept only a stop event or a non-default seat.
+                    options = {}
+                    if choice.host_truck != "A":
+                        options["player"] = choice.host_truck
+                    if choice.route != "short":
+                        options["route"] = choice.route
+                    if choice.difficulty != "normal":
+                        options["difficulty"] = choice.difficulty
+                    result = runner(stop, **options)
             except RuntimeError as exc:
                 error = str(exc) or "无法启动 UE5 试驾。"
             except Exception as exc:
@@ -223,7 +231,8 @@ class DeliverySession(QObject):
         choice = self.launcher.choice
         if parent is self.launcher and choice is not None:
             layout.insertWidget(1, QLabel(
-                f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车", objectName="modeDescription",
+                f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车　·　{choice.difficulty_label}",
+                objectName="modeDescription", wordWrap=True,
             ))
         if self.history_status:
             label = QLabel(self.history_status, objectName="localHistoryStatus", wordWrap=True)

@@ -19,6 +19,10 @@ struct FVehicleView
     bool bOffRoad = false;
     FString ScenarioLabel;
     UFont* ChineseFont = nullptr;
+    double StartM = 0.0;
+    double EndM = 0.0;
+    double BayCenterM = 0.0;
+    bool OnLeg(double M) const { return EndM <= StartM || (M >= StartM && M <= EndM); }
 };
 
 struct FTaskAssignmentView
@@ -28,6 +32,9 @@ struct FTaskAssignmentView
     FString Cargo;
     FString Teammate;
     bool bIsUnloadStep = false;
+    FString TripLabel;
+    FString Durability;
+    bool bLowHealth = false;
 };
 
 FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);
@@ -45,6 +52,7 @@ struct FStation
     FString Id;
     FString Name;
     FVector LocationCm;
+    double ChainageM = 0.0;
 };
 
 struct FParkingBay

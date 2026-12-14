@@ -13,7 +13,7 @@ from rover.desktop.tianmen_ue_process import DeliveryHost, run_ue_delivery
 
 class TestTianmenUEProcess(unittest.TestCase):
     def setUp(self):
-        self.sim = Mock(result=None)
+        self.sim = Mock(result=None, player="A", route="short", difficulty="normal")
         self.sim.snapshot.return_value = {"done": False, "a": {"parked": True}, "b": {"parked": True}}
         self.host = DeliveryHost(self.sim, "secret")
         self.peer = ("127.0.0.1", 15000)
@@ -28,7 +28,9 @@ class TestTianmenUEProcess(unittest.TestCase):
     def test_only_valid_fresh_controls_from_the_same_process_can_progress(self):
         for bogus in ({"token": "old"}, {"seq": 0}, {"v": 1}, {"steer": 1.1}, {"limit": 49},
                       {"throttle": True}, {"action": "reset"}, {"limit": 1e20}, {"brake": 1},
-                      {"steer": float("nan")}, {"autopilot": True}):
+                      {"steer": float("nan")}, {"autopilot": True}, {"player": "A"}, {"route": "short"},
+                      {"route": "medium"}, {"route": []}, {"difficulty": "normal"}, {"difficulty": "easy"},
+                      {"difficulty": {}}, {"difficulty": "unknown"}):
             seq = bogus.pop("seq", 1)
             self.assertIsNone(self.send(seq, 0, **bogus))
         self.assertIsNone(self.send(1, 0, ("192.0.2.1", 12345)))
@@ -171,7 +173,72 @@ class TestTianmenUEProcess(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._check_launch("render", player="AB")
 
-    def _check_launch(self, check, player="A"):
+    def test_route_and_difficulty_options_are_acknowledged_on_every_input(self):
+        for route in ("short", "medium", "long"):
+            for difficulty in ("easy", "normal", "hard"):
+                for player in ("A", "B"):
+                    with self.subTest(route=route, difficulty=difficulty, player=player):
+                        args = self._check_launch(None, player=player, route=route, difficulty=difficulty)
+                        fields = {"player": "B"} if player == "B" else {}
+                        self.assertEqual("-TianmenPlayerB" in args, player == "B")
+                        for name, value, default in (("route", route, "short"), ("difficulty", difficulty, "normal")):
+                            prefix = f"-Tianmen{name.title()}="
+                            flags = [arg for arg in args if arg.startswith(prefix)]
+                            self.assertEqual(flags, [] if value == default else [prefix + value])
+                            if value != default:
+                                fields[name] = value
+                        state = self.send(1, 0, **fields)
+                        self.assertEqual((state["v"], state["route"], state["difficulty"]), (2, route, difficulty))
+                        self.assertEqual(state["start_m"], state["a"]["s_m"])
+                        self.assertEqual(state["end_m"], state["b"]["s_m"])
+                        self.assertTrue(state["start_m"] < state["bay_center_m"] < state["end_m"])
+                        self.assertEqual((state["reason"], state["falling_truck"]), ("", ""))
+                        self.assertEqual((state["a"]["health"], state["b"]["health"]), (100, 100))
+                        for key in fields:
+                            incomplete = fields.copy()
+                            del incomplete[key]
+                            self.assertIsNone(self.send(2, .01, **incomplete))
+                        self.assertEqual(self.host.last_input, 0)
+                        self.assertIsNotNone(self.send(2, .02, **fields))
+
+    def test_old_clients_cannot_silently_start_an_unsupported_trip(self):
+        for options, fields in ((dict(route="long"), {}), (dict(route="long", player="B"), {}),
+                                (dict(difficulty="hard", player="B"), dict(player="B")),
+                                (dict(route="medium", difficulty="easy"), dict(route="medium"))):
+            with self.subTest(options=options):
+                self._check_launch("route", **options)
+                self.assertIsNone(self.send(1, 0, token="old"))
+                with self.assertRaisesRegex(RuntimeError, r"1\.4"):
+                    self.send(1, 0, **fields)
+                self.assertIsNone(self.host.last_input)
+                self.assertEqual(self.host.session.snapshot()["elapsed_s"], 0)
+
+    def test_wrong_trip_cannot_advance_or_acknowledge_a_result(self):
+        self._check_launch("input", route="long", difficulty="hard")
+        wrong = dict(route="medium", difficulty="easy")
+        selected = dict(route="long", difficulty="hard")
+        self.assertIsNone(self.send(1, 0, **wrong))
+        self.assertIsNotNone(self.send(1, 0, **selected))
+        self.assertIsNone(self.send(2, .02, **wrong))
+        self.assertEqual(self.host.last_input, 0)
+        sim = self.host.session.simulation
+        sim.leave_delivery_seat("A")
+        sim.leave_delivery_seat("B")
+        state = self.send(2, .02, **selected)
+        self.assertTrue(state["done"])
+        self.assertFalse(state["success"])
+        self.assertEqual((state["reason"], state["falling_truck"]), ("both_left", ""))
+        self.assertIsNone(self.send(3, .03, finished_ack=True, **wrong))
+        self.assertFalse(self.host.acknowledged)
+        self.send(3, .03, finished_ack=True, **selected)
+        self.assertTrue(self.host.acknowledged)
+
+    def test_invalid_route_and_difficulty_are_rejected_before_launch(self):
+        for options in (dict(route="medium -NullRHI"), dict(difficulty="difficult")):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self._check_launch(None, **options)
+
+    def _check_launch(self, check, player="A", **trip):
         def capture_host(session, token, **options):
             self.host = DeliveryHost(session, "secret", **options)
             return self.host
@@ -182,7 +249,7 @@ class TestTianmenUEProcess(unittest.TestCase):
             patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
             self.assertRaises(FileNotFoundError),
         ):
-            run_ue_delivery(threading.Event(), game=Path(__file__), check=check, player=player)
+            run_ue_delivery(threading.Event(), game=Path(__file__), check=check, player=player, **trip)
         return launch.call_args.args[0]
 
     def test_realtime_check_drives_offscreen_at_wall_clock_speed_from_the_default_cab(self):
@@ -214,13 +281,15 @@ class TestTianmenUEProcess(unittest.TestCase):
 
     def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
         preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-        daily = Path("D:/RoverUE5/Checks/Stage13")
+        daily = Path("D:/RoverUE5/Checks/Stage14")
+        previous = daily.with_name("Stage13")
         prior = preflight / "Engine59/Twin"
         fallback = preflight / "CabLayout"
         binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
         custom = preflight / "CabLayout/Other/game.exe"
         for override, game, logs, expected_game, expected_logs in (
             ("", None, None, daily / binary, daily / "Logs"),
+            (str(previous / binary), None, None, previous / binary, previous / "Logs"),
             (str(prior / binary), None, None, prior / binary, prior / "Logs"),
             (str(fallback / binary), None, None, fallback / binary, fallback / "Logs"),
             (str(custom), None, None, custom, custom.parent / "Logs"),
@@ -242,18 +311,33 @@ class TestTianmenUEProcess(unittest.TestCase):
                 self.assertEqual(Path(log).parent, expected_logs.resolve())
                 self.assertEqual(Path(launch.call_args.kwargs["env"]["TEMP"]), expected_logs.resolve().parent / "Temp")
 
-    def test_missing_daily_package_falls_back_to_preflight(self):
+    def test_missing_daily_package_falls_back_to_stage13_then_preflight(self):
+        previous = Path("D:/RoverUE5/Checks/Stage13")
         prior = Path("F:/RoverUE5/TianmenGraybox/Preflight/Engine59/Twin")
-        game = prior / "Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe"
-        with (
-            patch.dict(os.environ, {"ROVER_TIANMEN_UE_GAME": ""}),
-            patch.object(Path, "is_file", lambda path: path == game),
-            patch.object(Path, "mkdir"),
-            patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
-            self.assertRaises(FileNotFoundError),
-        ):
-            run_ue_delivery(threading.Event())
-        self.assertEqual(Path(launch.call_args.args[0][0]), game.resolve())
+        binary = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
+        for root in (previous, prior):
+            with (
+                self.subTest(root=root),
+                patch.dict(os.environ, {"ROVER_TIANMEN_UE_GAME": ""}),
+                patch.object(Path, "is_file", lambda path: path in (root / binary, prior / binary)),
+                patch.object(Path, "mkdir"),
+                patch("subprocess.Popen", side_effect=FileNotFoundError) as launch,
+                self.assertRaises(FileNotFoundError),
+            ):
+                run_ue_delivery(threading.Event())
+            self.assertEqual(Path(launch.call_args.args[0][0]), (root / binary).resolve())
+
+    def test_nonzero_process_exit_after_ack_retains_failure_and_reports_status(self):
+        with TemporaryDirectory() as temp, patch("subprocess.Popen") as launch, \
+                patch("rover.desktop.tianmen_ue_process.DeliveryHost") as host:
+            game = Path(temp) / "game.exe"
+            game.touch()
+            child = launch.return_value.__enter__.return_value
+            child.returncode = child.poll.return_value = 0xC0000005
+            host.return_value.last_input = 1.0
+            host.return_value.sent_result = host.return_value.acknowledged = True
+            with self.assertRaisesRegex(RuntimeError, r"0xC0000005.*已确认结算.*delivery-"):
+                run_ue_delivery(threading.Event(), game=game)
 
     def test_missing_package_and_cancel_before_launch(self):
         with TemporaryDirectory() as folder:

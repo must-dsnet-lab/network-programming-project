@@ -1,5 +1,6 @@
 """Display the final statistics for one mountain delivery round."""
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal
 
 from PySide6.QtCore import Qt
@@ -10,6 +11,20 @@ from rover.desktop.mountain_delivery_launch import _STYLE
 
 if TYPE_CHECKING:
     from rover.core.mountain_traffic import DeliveryResult
+
+
+def delivery_failure_text(reason: str | None, falling_truck: str | None, depleted: Iterable[str]) -> str:
+    if falling_truck:
+        return f"{falling_truck} 车坠落"
+    if reason == "both_left":
+        return "两名驾驶员均已退出房间"
+    if reason == "collision":
+        return "车辆碰撞"
+    # Older local matches have no damage code, but preserve both trucks' final health.
+    trucks = "、".join(depleted)
+    if trucks:
+        return f"{trucks} 车耐久耗尽"
+    return "车辆耐久耗尽" if reason == "damage" else reason or ""
 
 
 class DeliveryResultDialog(QDialog):
@@ -34,8 +49,11 @@ class DeliveryResultDialog(QDialog):
         course.addRow("路线", route)
         course.addRow("本轮用时", QLabel(f"{result.elapsed_s:.1f} 秒"))
         course.addRow("会车停等", QLabel(f"{result.bay_wait_s:.1f} 秒"))
-        if result.falling_truck is not None:
-            course.addRow("失败原因", QLabel(f"{result.falling_truck} 车坠落"))
+        # The LAN dialog already adds its own room departure notice.
+        if not result.succeeded and result.reason != "both_left":
+            failure = delivery_failure_text(result.failure_reason, result.falling_truck,
+                                            (v.truck_id for v in result.vehicles if v.health <= 0))
+            course.addRow("失败原因", QLabel(failure))
         layout.addLayout(course)
 
         vehicles = QHBoxLayout()

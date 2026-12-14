@@ -35,12 +35,12 @@ const FTianmenDeliveryFrame* ATianmenGrayboxTruck::GetDeliveryFrame() const
     return Delivery && Delivery->State.Seq > 0 ? &Delivery->State : nullptr;
 }
 
-bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other)
+bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other, const FTianmenDeliveryOptions& Options)
 {
     auto Driver = MakeShared<FTianmenDeliveryDriver>();
-    const bool bDownhill = FParse::Param(FCommandLine::Get(), TEXT("TianmenPlayerB"));
-    if (!Driver->Link.Open(bDownhill)) { return false; }
-    UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SEAT player=%s"), bDownhill ? TEXT("B") : TEXT("A"));
+    if (!Driver->Link.Open(Options)) { return false; }
+    UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY_SEAT player=%s route=%s difficulty=%s"),
+        Options.bPlayerB ? TEXT("B") : TEXT("A"), *Options.Route, *Options.Difficulty);
     // Two full Twin trucks passing at arm's length overflow the non-Nanite marking
     // queue at Epic's -1.5. Only tune the standalone delivery process, respecting overrides.
     if (!GIsEditor)
@@ -129,6 +129,11 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     const auto MoveType = Frame.Seq == 0 ? ETeleportType::TeleportPhysics : ETeleportType::None;
     if (Driver.Link.Receive(Frame))
     {
+        if (MoveType == ETeleportType::TeleportPhysics)
+        {
+            UE_LOG(LogTemp, Display, TEXT("TIANMEN_ITINERARY start=%.1f bay=%.1f end=%.1f"),
+                Frame.StartM, Frame.BayCenterM, Frame.EndM);
+        }
         Driver.LastReply = Now;
         Driver.bAwaiting = false;
         if (Frame.ActionAck == Driver.ActionId) { Driver.Action.Reset(); }
@@ -158,6 +163,11 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         }
         if (Frame.Phase != PreviousPhase || (Frame.bDone && !Driver.FinishedAt))
         {
+            if (Frame.bDone)
+            {
+                UE_LOG(LogTemp, Display, TEXT("TIANMEN_RESULT health=%.1f/%.1f reason=%s fall=%s"),
+                    Frame.A.Health, Frame.B.Health, *Frame.Reason, *Frame.FallingTruck);
+            }
             UE_LOG(LogTemp, Display, TEXT("TIANMEN_DELIVERY phase=%s elapsed=%.2f A=%.1f B=%.1f loaded=%d/%d done=%d success=%d"),
                 *Frame.Phase, Frame.ElapsedS, Frame.A.StationM, Frame.B.StationM,
                 int(Frame.A.bLoaded), int(Frame.B.bLoaded), int(Frame.bDone), int(Frame.bSuccess));

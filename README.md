@@ -150,7 +150,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 #### UE5 开发与复现
 
-`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 开发分支提供独立试驾和从原大厅进入的单机短途。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
+`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 开发分支提供独立试驾和从原大厅进入的单机运输，可选短、中、长途及三档难度。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
 
 | 当前工作 | 复验目标 |
 | --- | --- |
@@ -159,8 +159,9 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 1.1 车辆与通信 | 固定地图尺度，统一占位车和 Twin 车身判定。用短途任务验证 Python 到 UE5 的本机快照。[接入约定](docs/mountain-engine-migration.md#ue5-integration-baseline) |
 | 1.2 大厅短途 | [从大厅运行 775 米短途](docs/mountain-engine-migration.md#ue5-local-delivery)。驾驶 A 车，与 B 车 AI 会车，两端装卸后在大厅结算并重开。 |
 | 1.3 切换驾驶位 | [在同一大厅选 A 或 B](docs/mountain-engine-migration.md#ue5-role-swap)。选 B 车空载下山，AI 驾驶 A 车上山。两车完成装卸后共同结算。 |
+| 1.4 路线与难度 | [三条路线、三档难度、两个驾驶位](docs/mountain-engine-migration.md#ue5-route-matrix)。单人和 AI 配合，按本局路线会车、装卸，成功或失败后可重开。 |
 
-配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在「UE5 短途试驾」旁选「A 车 · 上山卸货」或「B 车 · 下山装货」，再点试驾按钮。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
+配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在大厅先选驾驶位、路线与难度，再点随路线变化的「UE5 …试驾」。A 车满载上山卸货，B 车空载下山装货。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。早期 2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
 
 [阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
 

@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 
 from rover.core.mountain_traffic import TruckId
 from rover.desktop.appearance import desktop_font
+from rover.desktop.mountain_cargo import cargo_name
 
 if TYPE_CHECKING:
     from rover.core.tianmen_delivery import DeliveryRoute
@@ -29,7 +30,6 @@ QComboBox, QPushButton { background: #203235; color: #edf1e7; padding: 6px 12px;
     border: 1px solid #526660; border-radius: 5px; }
 QComboBox:focus, QPushButton:focus { border-color: #d6aa66; }
 QComboBox:drop-down { width: 29px; }
-QComboBox#ueRole { padding: 12px 14px; }
 QComboBox QAbstractItemView { background: #203235; color: #edf1e7;
     selection-background-color: #45645b; }
 QPushButton#primary { background: #d6aa66; color: #182327; border-color: #d6aa66; font-weight: 700; }
@@ -48,6 +48,10 @@ class DeliveryChoice:
     @property
     def two_windows(self) -> bool:
         return self.ai_truck is None
+
+    @property
+    def difficulty_label(self) -> str:
+        return _DIFFICULTIES[self.difficulty] + "难度"
 
 
 class DeliveryLaunchDialog(QDialog):
@@ -76,30 +80,42 @@ class DeliveryLaunchDialog(QDialog):
         home_layout.addStretch(1)
         self.local_button = QPushButton("本机驾驶", objectName="modeChoice")
         self.local_button.clicked.connect(self._show_local_setup)
-        self.ue_button = QPushButton("UE5 短途试驾", objectName="modeChoice")
+        self.ue_button = QPushButton(objectName="modeChoice")
         self.ue_role_input = QComboBox(objectName="ueRole")
         self.ue_role_input.setAccessibleName("试驾车辆")
         self.ue_role_input.addItem("A 车 · 上山卸货", "A")
         self.ue_role_input.addItem("B 车 · 下山装货", "B")
-        self.lan_button = QPushButton("局域网联机", objectName="modeChoice")
-        for button, description in (
-            (self.local_button, "离线运行。单人带 AI，或在这台电脑上打开两个驾驶窗口。"),
-            (self.ue_button, "本机 · 普通难度 · 775 米。另一辆车由 AI 驾驶。"),
-            (self.lan_button, "两台电脑各开一辆车。一位真人创建房间，另一位加入。"),
-        ):
-            if button is self.ue_button:
-                trial = QHBoxLayout()
-                trial.addWidget(button, 1)
-                trial.addWidget(self.ue_role_input)
-                home_layout.addLayout(trial)
-            else:
-                home_layout.addWidget(button)
-            home_layout.addWidget(QLabel(description, objectName="modeDescription", wordWrap=True))
-            home_layout.addSpacing(6)
+        self.ue_route_input = QComboBox(objectName="ueRoute")
+        self.ue_route_input.setAccessibleName("试驾路线")
+        for route in routes:
+            self.ue_route_input.addItem(f"{route.label} · {route.length_m:.0f} 米", route.key)
+        self.ue_difficulty_input = QComboBox(objectName="ueDifficulty")
+        self.ue_difficulty_input.setAccessibleName("试驾难度")
+        for key, label in _DIFFICULTIES.items():
+            self.ue_difficulty_input.addItem(label + "难度", key)
+        self.ue_difficulty_input.setCurrentIndex(self.ue_difficulty_input.findData("normal"))
+        home_layout.addWidget(self.local_button)
+        home_layout.addWidget(QLabel("离线运行。单人带 AI，或在这台电脑上打开两个驾驶窗口。",
+                                     objectName="modeDescription", wordWrap=True))
+        home_layout.addSpacing(6)
+        home_layout.addWidget(self.ue_button)
+        trial = QHBoxLayout()
+        for selector in (self.ue_role_input, self.ue_route_input, self.ue_difficulty_input):
+            trial.addWidget(selector)
+            selector.currentIndexChanged.connect(self._update_ue_details)
+        home_layout.addLayout(trial)
+        self._ue_details = QLabel(objectName="modeDescription", wordWrap=True)
+        home_layout.addWidget(self._ue_details)
         self.ue_error = QLabel(objectName="ueError", wordWrap=True)
         self.ue_error.setTextFormat(Qt.TextFormat.PlainText)
-        self.ue_error.hide()
         home_layout.addWidget(self.ue_error)
+        self._update_ue_details()
+        home_layout.addSpacing(6)
+        self.lan_button = QPushButton("局域网联机", objectName="modeChoice")
+        home_layout.addWidget(self.lan_button)
+        home_layout.addWidget(QLabel("两台电脑各开一辆车。一位真人创建房间，另一位加入。",
+                                     objectName="modeDescription", wordWrap=True))
+        home_layout.addSpacing(6)
         self.history_button = QPushButton("本机记录")
         self.history_button.setAutoDefault(False)
         home_layout.addWidget(self.history_button, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -113,7 +129,7 @@ class DeliveryLaunchDialog(QDialog):
         self._ue_title = QLabel()
         self._ue_title.setFont(desktop_font(17, bold=True))
         ue_layout.addWidget(self._ue_title)
-        self._ue_route = QLabel()
+        self._ue_route = QLabel(wordWrap=True)
         ue_layout.addWidget(self._ue_route)
         self._ue_mission = QLabel(objectName="modeDescription", wordWrap=True)
         ue_layout.addWidget(self._ue_mission)
@@ -208,20 +224,41 @@ class DeliveryLaunchDialog(QDialog):
         self.continue_button.setDefault(True)
         self.route_input.setFocus()
 
-    def show_ue_drive(self) -> DeliveryChoice:
+    def _ue_choice(self) -> DeliveryChoice:
         player = self.ue_role_input.currentData()
-        self.choice = DeliveryChoice("short", "normal", "B" if player == "A" else "A", player)
-        route = self._routes["short"]
-        if player == "A":
+        return DeliveryChoice(self.ue_route_input.currentData(), self.ue_difficulty_input.currentData(),
+                              "B" if player == "A" else "A", player)
+
+    def _ue_stations(self, choice: DeliveryChoice) -> tuple[str, str]:
+        station = self._routes[choice.route].start_label
+        return (station, "山顶工程站") if choice.host_truck == "A" else ("山顶工程站", station)
+
+    def _update_ue_details(self) -> None:
+        choice = self._ue_choice()
+        origin, destination = self._ue_stations(choice)
+        self.ue_button.setText(f"UE5 {self._routes[choice.route].label}试驾")
+        self._ue_details.setText(f"{origin} → {destination}　·　{cargo_name(choice.route)}　·　AI 驾驶 {choice.ai_truck} 车")
+        self.ue_error.hide()
+
+    def show_ue_drive(self) -> DeliveryChoice:
+        # Keep the finished round's immutable selection for retry until returning to the lobby.
+        if self.choice is None:
+            self.choice = self._ue_choice()
+        choice = self.choice
+        route = self._routes[choice.route]
+        origin, destination = self._ue_stations(choice)
+        bay_start, bay_end = route.bay_zone
+        if choice.host_truck == "A":
             direction, cargo, service = "上山", "满载", "卸货"
-            origin, destination = route.start_label, "山顶工点"
+            bay_distance = bay_start - route.start_m
         else:
             direction, cargo, service = "下山", "空载", "装货"
-            origin, destination = "山顶工点", route.start_label
-        self._ue_title.setText(f"UE5 短途试驾 · {player} 车{direction}")
-        self._ue_route.setText(f"{origin} → {destination}　·　{cargo}出发　·　{route.length_m:.0f} 米")
+            bay_distance = route.end_m - bay_end
+        self._ue_title.setText(f"UE5 {route.label}试驾 · {choice.host_truck} 车{direction} · {choice.difficulty_label}")
+        self._ue_route.setText(f"{origin} → {destination}　·　{route.length_m:.0f} 米　·　{cargo_name(route.key)}")
         self._ue_mission.setText(
-            f"AI 驾驶 {self.choice.ai_truck} 车。先到会车湾的车辆入湾驻车让行。\n"
+            f"你{cargo}出发，AI 驾驶 {choice.ai_truck} 车。\n"
+            f"指定会车湾距起点约 {bay_distance:.0f} 米，先到的车入湾驻车让行。\n"
             f"整车进入{destination}后停稳，按 P 驻车，再按 E {service}。\n"
             "两车完成作业后，试驾窗口关闭并返回大厅结算。"
         )

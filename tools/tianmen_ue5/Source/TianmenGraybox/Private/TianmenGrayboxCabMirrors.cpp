@@ -4,10 +4,15 @@
 #include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/LocalPlayer.h"
+#include "GameFramework/PlayerController.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Math/RotationMatrix.h"
 #include "Misc/App.h"
 #include "ProceduralMeshComponent.h"
+#include "SceneView.h"
+#include "TianmenMirrorVisibility.h"
 #if __has_include("TianmenTwinMirrorLensData.inl")
 #include "TianmenTwinMirrorLensData.inl"
 #define TIANMEN_LOCAL_LENSES 1
@@ -330,17 +335,22 @@ void ATianmenGrayboxTruck::UpdateCabMirrors(double DeltaSeconds)
     }
     CabMirrorUpdateSeconds = FMath::Min(CabMirrorUpdateSeconds - Interval, Interval);
 #if TIANMEN_LOCAL_LENSES
+    const auto* Pilot = Cast<APlayerController>(GetController());
+    const auto* Local = Pilot ? Pilot->GetLocalPlayer() : nullptr;
+    FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
+    FSceneViewProjectionData Projection;
+    const bool bProjected = bTwin && Viewport && Local->GetProjectionData(Viewport, Projection)
+        && FMath::IsNearlyZero(Projection.ProjectionMatrix.M[2][0])
+        && FMath::IsNearlyZero(Projection.ProjectionMatrix.M[2][1]);
     for (int32 Scanned = 0; Scanned < ActiveMirrorCount; ++Scanned)
     {
         const int32 Index = CabNextMirror;
         CabNextMirror = (CabNextMirror + 1) % ActiveMirrorCount;
         if (bTwin)
         {
-            const FVector Center = TwinMirrorLenses[Index]->GetComponentTransform().TransformPosition(
-                TianmenTwinLens::Meshes[Index].Center);
-            const FVector Direction = (Center - Camera->GetComponentLocation()).GetSafeNormal();
-            const double ViewCone = FMath::Cos(FMath::DegreesToRadians(Camera->FieldOfView * 0.5 + 14.0));
-            if (FVector::DotProduct(Camera->GetForwardVector(), Direction) < ViewCone)
+            if (bProjected && !TianmenMirrors::MayBeVisible(TianmenTwinLens::Meshes[Index].Vertices,
+                TwinMirrorLenses[Index]->GetComponentTransform().GetRelativeTransform(Camera->GetComponentTransform()),
+                Projection.ProjectionMatrix.M[0][0], Projection.ProjectionMatrix.M[1][1]))
             {
                 continue;
             }

@@ -26,14 +26,14 @@ def _ai_steer(before: TruckState, after: TruckState, dt_s: float) -> float:
 
 
 class TianmenUESession:
-    """One short delivery with a fixed player seat and an AI teammate."""
+    """One delivery with a fixed player seat and an AI teammate."""
 
-    def __init__(self, player: TruckId = "A") -> None:
+    def __init__(self, player: TruckId = "A", *, route: str = "short", difficulty: str = "normal") -> None:
         if player not in ("A", "B"):
             raise ValueError("player must be A or B")
         self._player = player
         self._ai: TruckId = "B" if player == "A" else "A"
-        _, self.simulation = build_delivery("short", difficulty="normal", ai_truck=self._ai)
+        _, self.simulation = build_delivery(route, difficulty=difficulty, ai_truck=self._ai)
         self._pedal = 0.0
         self._reverse_requested = False
         self._steer = {"A": 0.0, "B": 0.0}
@@ -41,6 +41,15 @@ class TianmenUESession:
     @property
     def player(self) -> TruckId:
         return self._player
+
+    @property
+    def route(self) -> str:
+        assert self.simulation.delivery is not None
+        return self.simulation.delivery.key
+
+    @property
+    def difficulty(self) -> str:
+        return self.simulation.difficulty.value
 
     @property
     def result(self) -> DeliveryResult | None:
@@ -143,14 +152,23 @@ class TianmenUESession:
 
     def snapshot(self) -> dict:
         result = self.result
+        route = self.simulation.delivery
+        assert route is not None
         # An early delivery can disable bay instructions without ending the round.
         phase = self.simulation.passing_phase or BayPassingPhase.COMPLETE
         return {
+            "route": route.key,
+            "difficulty": self.difficulty,
+            "start_m": route.start_m,
+            "end_m": route.end_m,
+            "bay_center_m": route.bay_center_m,
             "elapsed_s": self.simulation.elapsed_s,
             "phase": phase.value,
             "yielding_truck": self.simulation.yielding_truck or "",
             "done": result is not None,
             "success": result is not None and result.succeeded,
+            "reason": result.failure_reason if result else "",
+            "falling_truck": (result.falling_truck or "") if result else "",
             "a": self._vehicle_state("A"),
             "b": self._vehicle_state("B"),
         }

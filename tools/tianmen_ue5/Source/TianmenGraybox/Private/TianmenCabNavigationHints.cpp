@@ -87,7 +87,7 @@ TOptional<int32> FindBend(const TArray<FRoadSample>& Samples, double EgoM, doubl
 }
 
 FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& VehicleLocationCm,
-    const FVector2D& Forward, TConstArrayView<FVector> OtherTruckLocationsCm)
+    const FVector2D& Forward, TConstArrayView<FVector> OtherTruckLocationsCm, double AssignedBayM)
 {
     FNavigationHints Hints;
     const TOptional<FRoadProjection> Ego = ProjectTruck(Route.Samples, VehicleLocationCm);
@@ -114,6 +114,7 @@ FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& Vehicle
     double NearestBayM = LookAheadM;
     for (const FParkingBay& Bay : Route.Bays)
     {
+        if (AssignedBayM > 0.0 && (AssignedBayM < Bay.StartM || AssignedBayM > Bay.EndM)) { continue; }
         const double EntryM = Direction > 0.0 ? Bay.StartM : Bay.EndM;
         const double ExitM = Direction > 0.0 ? Bay.EndM : Bay.StartM;
         if (Direction * (ExitM - Ego->ChainageM) < 0.0) { continue; }

@@ -33,7 +33,7 @@ bool FTianmenCabDeliveryTaskTest::RunTest(const FString& Parameters)
     Frame.Phase = TEXT("waiting");
     auto Task = DeliveryTask(Frame, true);
     TestEqual(TEXT("Short trip destination"), Task.Destination, FString(TEXT("山顶工程站")));
-    TestEqual(TEXT("Truck A starts loaded"), Task.Cargo, FString(TEXT("满载")));
+    TestEqual(TEXT("Truck A starts loaded with cement"), Task.Cargo, FString(TEXT("袋装水泥 · 满载")));
     TestTrue(TEXT("Release the parking brake to start"), Task.NextStep.Contains(TEXT("P")));
     Frame.A.bParked = false;
     Frame.YieldingTruck = TEXT("A");
@@ -69,7 +69,7 @@ bool FTianmenCabDeliveryTaskTest::RunTest(const FString& Parameters)
     Frame.A.bServiced = true;
     Task = DeliveryTask(Frame, true);
     TestFalse(TEXT("Never offer unloading twice"), Task.bIsUnloadStep);
-    TestEqual(TEXT("Service complete"), Task.Cargo, FString(TEXT("已卸货")));
+    TestEqual(TEXT("Service complete"), Task.Cargo, FString(TEXT("袋装水泥 · 已卸货")));
     TestTrue(TEXT("Wait for teammate"), Task.NextStep.Contains(TEXT("B")));
     Frame.B.bServiced = Frame.B.bLoaded = true;
     Frame.bDone = Frame.bSuccess = true;
@@ -94,7 +94,7 @@ bool FTianmenCabDownhillTaskTest::RunTest(const FString& Parameters)
     Frame.Phase = TEXT("waiting");
     auto Task = DeliveryTask(Frame, true);
     TestEqual(TEXT("B returns to A's departure station"), Task.Destination, FString(TEXT("上段补给站")));
-    TestEqual(TEXT("B starts empty"), Task.Cargo, FString(TEXT("空载")));
+    TestEqual(TEXT("B starts empty"), Task.Cargo, FString(TEXT("袋装水泥 · 空载")));
     TestEqual(TEXT("Only B is parked"), Task.NextStep, FString(TEXT("P 解除驻车")));
     TestTrue(TEXT("A is the moving teammate"), Task.Teammate.Contains(TEXT("A 车行驶中")));
     FVehicleView View;
@@ -139,7 +139,7 @@ bool FTianmenCabDownhillTaskTest::RunTest(const FString& Parameters)
     TestEqual(TEXT("English loading prompt"), DeliveryTask(Frame, false).NextStep, FString(TEXT("E LOAD")));
     Frame.B.bServiced = Frame.B.bLoaded = true;
     Task = DeliveryTask(Frame, true);
-    TestEqual(TEXT("B cargo collected once"), Task.Cargo, FString(TEXT("已装货")));
+    TestEqual(TEXT("B cargo collected once"), Task.Cargo, FString(TEXT("袋装水泥 · 已装货")));
     TestEqual(TEXT("Wait for A's delivery"), Task.NextStep, FString(TEXT("等待 A 车卸货")));
     Frame.A.bServiced = true;
     Frame.A.bLoaded = false;
@@ -147,6 +147,45 @@ bool FTianmenCabDownhillTaskTest::RunTest(const FString& Parameters)
     Task = DeliveryTask(Frame, true);
     TestEqual(TEXT("A unloaded at the summit"), Task.Teammate, FString(TEXT("A 车已卸货")));
     TestEqual(TEXT("Both roles settled"), Task.NextStep, FString(TEXT("运输完成")));
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenDeliveryItineraryTest, "Tianmen.CabScreens.Itinerary",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenDeliveryItineraryTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame Frame;
+    Frame.bPlayerB = true;
+    Frame.Route = TEXT("medium");
+    Frame.Difficulty = TEXT("hard");
+    Frame.StartM = 4075;
+    Frame.EndM = 5950;
+    Frame.BayCenterM = 4800;
+    Frame.B.Health = 23.5;
+    FVehicleView Vehicle;
+    ApplyDeliveryFrame(Frame, Vehicle);
+    TestTrue(TEXT("Highlight this leg only"), Vehicle.OnLeg(4100) && !Vehicle.OnLeg(4000) && !Vehicle.OnLeg(5960));
+    TestEqual(TEXT("Navigation gets selected bay"), Vehicle.BayCenterM, 4800.0);
+    auto Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("Transfer depot"), Task.Destination, FString(TEXT("山腰转运站")));
+    TestEqual(TEXT("B collects pipes"), Task.Cargo, FString(TEXT("成捆钢管 · 空载")));
+    TestEqual(TEXT("Hard medium trip"), Task.TripLabel, FString(TEXT("中途 · 困难")));
+    TestTrue(TEXT("Driver's durability"), Task.bLowHealth && Task.Durability.Contains(TEXT("23.5%")));
+    Frame.Route = TEXT("long");
+    Frame.Difficulty = TEXT("easy");
+    Task = DeliveryTask(Frame, true);
+    TestEqual(TEXT("Long depot"), Task.Destination, FString(TEXT("山脚总站")));
+    TestEqual(TEXT("Easy long trip"), Task.TripLabel, FString(TEXT("长途 · 简单")));
+    Frame.bPlayerB = false;
+    Frame.A.bLoaded = true;
+    TestEqual(TEXT("A carries gravel"), DeliveryTask(Frame, true).Cargo, FString(TEXT("碎石 · 满载")));
+    Frame.bDone = true;
+    Frame.Reason = TEXT("fall");
+    Frame.FallingTruck = TEXT("B");
+    TestEqual(TEXT("Other truck fell"), DeliveryTask(Frame, true).NextStep, FString(TEXT("B 车坠落")));
+    Frame.Reason = TEXT("damage");
+    TestEqual(TEXT("Damage failure"), DeliveryTask(Frame, true).NextStep, FString(TEXT("车辆耐久耗尽")));
     return true;
 }
 

@@ -3,6 +3,17 @@
 #include "CoreMinimal.h"
 #include "SocketSubsystem.h"
 
+struct FTianmenDeliveryOptions
+{
+    bool bPlayerB = false;
+    FString Route = TEXT("short");
+    FString Difficulty = TEXT("normal");
+
+    bool IsValid() const;
+    FName OriginMarker() const;
+    static FTianmenDeliveryOptions FromCommandLine();
+};
+
 struct FTianmenDeliveryPose
 {
     FVector RoadCm = FVector::ZeroVector;
@@ -19,7 +30,7 @@ struct FTianmenDeliveryPose
     bool bInZone = false;
 };
 
-struct FTianmenDeliveryFrame
+struct FTianmenDeliveryFrame : FTianmenDeliveryOptions
 {
     int32 Seq = 0;
     int32 ActionAck = 0;
@@ -30,7 +41,11 @@ struct FTianmenDeliveryFrame
     bool bSuccess = false;
     FTianmenDeliveryPose A;
     FTianmenDeliveryPose B;
-    bool bPlayerB = false;
+    double StartM = 0.0;
+    double EndM = 0.0;
+    double BayCenterM = 0.0;
+    FString Reason;
+    FString FallingTruck;
 
     const FTianmenDeliveryPose& Player() const { return bPlayerB ? B : A; }
     const FTianmenDeliveryPose& Teammate() const { return bPlayerB ? A : B; }
@@ -40,8 +55,8 @@ struct FTianmenDeliveryFrame
 class FTianmenDeliveryLink
 {
 public:
-    bool Open(bool bDownhill = false);
-    bool Open(int32 Port, const FString& SessionToken, bool bDownhill = false);
+    bool Open(const FTianmenDeliveryOptions& Options);
+    bool Open(int32 Port, const FString& SessionToken, const FTianmenDeliveryOptions& Options = {});
     void Send(double Throttle, double Steer, bool bBrake, int32 Limit, bool bFocused,
         int32 ActionId, const FString& Action, bool bFinishedAck);
     // Non-blocking. Leaves Out untouched if there is no newer valid state.
@@ -52,7 +67,7 @@ private:
     TSharedPtr<FInternetAddr> Endpoint;
     TSharedPtr<FInternetAddr> Sender;
     FString Token;
-    bool bPlayerB = false;
+    FTianmenDeliveryOptions Trip;
     int32 LastSent = 0;
     int32 LastReceived = 0;
     int32 LastAction = 0;

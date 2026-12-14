@@ -20,6 +20,7 @@ class UTextureRenderTarget2D;
 class UMaterialInterface;
 class UFont;
 struct FTianmenDeliveryDriver;
+struct FTianmenDeliveryOptions;
 struct FTianmenDeliveryFrame;
 struct FTianmenDeliveryPose;
 
@@ -72,7 +73,7 @@ private:
 
     void SetParkingBrake();
     TSharedPtr<FTianmenDeliveryDriver> Delivery;
-    bool StartDelivery(ATianmenGrayboxTruck* Other);
+    bool StartDelivery(ATianmenGrayboxTruck* Other, const FTianmenDeliveryOptions& Options);
     void TickDelivery(float DeltaSeconds, const APlayerController& Player);
     void ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds, ETeleportType MoveType);
     void QueueDeliveryAction(const TCHAR* Action);

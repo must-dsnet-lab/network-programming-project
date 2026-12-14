@@ -89,6 +89,8 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Reply(*Server, First.Replace(TEXT("\"done\":false"), TEXT("\"done\":0")));
     Reply(*Server, First.Replace(TEXT("\"yielding_truck\":\"B\""), TEXT("\"yielding_truck\":\"C\"")));
     TestFalse(TEXT("Foreign, malformed and future replies rejected"), Client.Receive(Frame));
+    Reply(*Server, First.Replace(TEXT("\"phase\""), TEXT("\"route\":\"long\",\"difficulty\":\"hard\",\"phase\"")));
+    TestFalse(TEXT("Reject a state for another route and difficulty"), Client.Receive(Frame));
     Reply(*Server, First);
     Reply(*Server, First.Replace(TEXT("\"seq\":1"), TEXT("\"seq\":2")));
     Reply(*Server, First);
@@ -102,7 +104,7 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     TestFalse(TEXT("Replay ignored"), Client.Receive(Frame));
     TestEqual(TEXT("No rollback on failed read"), Frame.Seq, 2);
     FTianmenDeliveryLink Downhill;
-    if (!TestTrue(TEXT("Open downhill seat"), Downhill.Open(Endpoint->GetPort(), Token, true))) { return false; }
+    if (!TestTrue(TEXT("Open downhill seat"), Downhill.Open(Endpoint->GetPort(), Token, {true}))) { return false; }
     Downhill.Send(0, 0, false, 0, true, 1, TEXT("park"), false);
     Input = ReadInput();
     if (!TestTrue(TEXT("Received B input"), Input.IsValid())) { return false; }
@@ -110,6 +112,25 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Reply(*Server, First);
     if (!TestTrue(TEXT("B reads the same physical snapshot"), Downhill.Receive(Frame))) { return false; }
     TestTrue(TEXT("Downhill driver sees B, AI gets A"), &Frame.Player() == &Frame.B && &Frame.Teammate() == &Frame.A);
+    FTianmenDeliveryLink Long;
+    TestFalse(TEXT("Reject unknown route"), Long.Open(Endpoint->GetPort(), Token, {false, TEXT("bad")}));
+    const FTianmenDeliveryOptions Trip{true, TEXT("long"), TEXT("hard")};
+    if (!TestTrue(TEXT("Open hard long haul"), Long.Open(Endpoint->GetPort(), Token, Trip))) { return false; }
+    Long.Send(0, 0, false, 0, true, 1, TEXT("park"), false);
+    Input = ReadInput();
+    if (!TestTrue(TEXT("Received long input"), Input.IsValid())) { return false; }
+    TestEqual(TEXT("Long route confirmation"), Input->GetStringField(TEXT("route")), Trip.Route);
+    TestEqual(TEXT("Hard difficulty confirmation"), Input->GetStringField(TEXT("difficulty")), Trip.Difficulty);
+    const FString LongReply = First.Replace(TEXT("\"phase\""),
+        TEXT(R"("route":"long","difficulty":"hard","start_m":50,"end_m":5950,"bay_center_m":3050,)")
+        TEXT(R"("reason":"","falling_truck":"","phase")"));
+    Reply(*Server, First);
+    Reply(*Server, LongReply.Replace(TEXT("3050"), TEXT("6050")));
+    Reply(*Server, LongReply.Replace(TEXT("hard"), TEXT("normal")));
+    TestFalse(TEXT("Missing or mismatched trip ignored"), Long.Receive(Frame));
+    Reply(*Server, LongReply);
+    TestTrue(TEXT("Matched trip decoded"), Long.Receive(Frame));
+    TestEqual(TEXT("Selected bay comes from host"), Frame.BayCenterM, 3050.0);
     return true;
 }
 #endif

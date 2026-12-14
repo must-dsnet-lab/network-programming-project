@@ -14,5 +14,5 @@ struct FNavigationHints
 
 // Truck positions are chassis centers. Forward is the truck's horizontal heading.
 FNavigationHints FindNavigationHints(const FRoute& Route, const FVector& VehicleLocationCm,
-    const FVector2D& Forward, TConstArrayView<FVector> OtherTruckLocationsCm);
+    const FVector2D& Forward, TConstArrayView<FVector> OtherTruckLocationsCm, double AssignedBayM = 0.0);
 }

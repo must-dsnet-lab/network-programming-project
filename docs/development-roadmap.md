@@ -538,7 +538,11 @@ Windows 源码自动复跑短途 AB，在 240.6 秒仿真时间内完成会车�
 
 **1.2 后的引擎升级。** [UE 5.9.0 独立副本](ue5-assets.md#ue5-isolated-upgrade)现为日用包。保留 5.8.4 回退，继续跟踪原生分辨率的慢帧、整卡显存和人工会车表现。对照 [5.9 发行说明](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-5-9-release-notes)，重点试验视口圈注与机位书签、CPU/GPU 分析、资产定位、材质与蓝图修改。按 [Epic 外部代理说明](https://dev.epicgames.com/documentation/unreal-engine/run-external-ai-agents-in-the-unreal-assistant-panel-in-unreal-engine) 单独验证编辑器内的 Codex，先核对选中对象和地图。继续用运输仿真驱动游戏中的 AI 车辆。
 
-**1.3 角色互换。** [同一大厅先 A 后 B、先 B 后 A](mountain-engine-migration.md#ue5-role-swap) 均已通过本机自动检查。玩家选 B 时空载下山，AI 驾驶 A 上山，按原规则让行、装卸并共同结算。还需手驾复核近距离会车的阴影告警、方向盘连续性和 B 车任务提示。之后再扩展路线与难度。
+**1.3 角色互换。** [同一大厅先 A 后 B、先 B 后 A](mountain-engine-migration.md#ue5-role-swap) 均已通过本机自动检查。玩家选 B 时空载下山，AI 驾驶 A 上山，按原规则让行、装卸并共同结算。短途普通 A 车手驾已完成，方向盘顺滑，该局未见 VSM 黄字。
+
+**1.4 路线与难度。** [18 种组合与失败重开](mountain-engine-migration.md#ue5-route-matrix) 已用本机独立包自动验证。人工复验优先选中途 B 车困难，核对下山目标、AI 入湾、车内提示和结算记录。
+
+**接下来做 1.5 本机双窗口。** 让两名玩家共用同一局权威状态，验证双车会车、装卸、退出和结算，再做局域网双机复验。双窗口单独测显存和帧时间。
 
 ### 阶段验收
 

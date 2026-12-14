@@ -1,4 +1,4 @@
-"""One local short haul, with a Python simulation and one UE client."""
+"""One local delivery, with a Python simulation and one UE client."""
 
 import json
 import math
@@ -18,13 +18,16 @@ if TYPE_CHECKING:
 
 
 _PREFLIGHT = Path("F:/RoverUE5/TianmenGraybox/Preflight")
-_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage13")
+_DEFAULT_TRIAL = Path("D:/RoverUE5/Checks/Stage14")
 _ENGINE_TRIAL = _PREFLIGHT / "Engine59/Twin"
-_TRIALS = (_DEFAULT_TRIAL, _ENGINE_TRIAL, _PREFLIGHT / "CabLayout")
+_DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage13"), _ENGINE_TRIAL)
+_TRIALS = (*_DAILY_TRIALS, _PREFLIGHT / "CabLayout")
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
 _TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in _TRIALS}
 _KEYS = {"v", "kind", "token", "seq", "focused", "limit", "steer", "throttle", "brake",
          "action_id", "action", "finished_ack"}
+_CONFIRMATIONS = {"player": ("B",), "route": ("medium", "long"), "difficulty": ("easy", "hard")}
+_INPUT_KEYS = _KEYS | _CONFIRMATIONS.keys()
 _STEP = 1 / 60
 _PAUSE = .35
 _DISCONNECT = 5.0
@@ -39,8 +42,10 @@ def _read_controls(data: bytes, token: str) -> dict | None:
         return None
     if not isinstance(msg, dict):
         return None
-    # The original v2 client only understands A. Only a B-capable client adds this acknowledgement.
-    if msg.keys() != _KEYS and not (msg.keys() == _KEYS | {"player"} and msg["player"] == "B"):
+    # The original v2 input denotes A on a short, normal run. Only non-defaults are sent.
+    if not _KEYS <= msg.keys() <= _INPUT_KEYS:
+        return None
+    if any(key in msg and msg[key] not in choices for key, choices in _CONFIRMATIONS.items()):
         return None
     key = msg["token"]
     if not isinstance(key, str) or not key.isascii() or not secrets.compare_digest(key, token):
@@ -118,10 +123,15 @@ class DeliveryHost:
         msg = _read_controls(data, self._token)
         if msg is None or msg["seq"] <= self._seq:
             return None
-        # The launcher assigns the role. A datagram cannot change seats.
-        if (msg.get("player") == "B") != (self.session.player == "B"):
-            if self._peer is None and self.session.player == "B":
-                raise RuntimeError("当前试驾包不支持 B 车，请使用 1.3 版试驾包或选择 A 车。")
+        # Only the launcher selects the seat and trip. Never downgrade on an old client.
+        if self._peer is None:
+            if (("route" not in msg and self.session.route != "short")
+                    or ("difficulty" not in msg and self.session.difficulty != "normal")):
+                raise RuntimeError("当前试驾包未确认所选路线或难度，请使用 1.4 版试驾包或选择 A 车短途普通难度。")
+            if "player" not in msg and self.session.player == "B":
+                raise RuntimeError("当前试驾包不支持 B 车，请使用 1.3 或更新版试驾包或选择 A 车。")
+        if (msg.get("player", "A") != self.session.player or msg.get("route", "short") != self.session.route
+                or msg.get("difficulty", "normal") != self.session.difficulty):
             return None
         event = msg["action_id"]
         if event not in (self._ack, self._ack + 1) or (event > self._ack and not msg["action"]):
@@ -174,7 +184,7 @@ class DeliveryHost:
 
 def run_ue_delivery(
     stop: Event, *, game: Path | None = None, check: str | None = None, log_dir: Path | None = None,
-    player: str = "A",
+    player: str = "A", route: str = "short", difficulty: str = "normal",
 ) -> DeliveryResult | None:
     """Run in the lobby worker. Only a UE-confirmed final state can be recorded."""
     if stop.is_set():
@@ -188,13 +198,12 @@ def run_ue_delivery(
         if override:
             game = Path(override)
         else:
-            game = _DEFAULT_TRIAL / _BINARY
-            if not game.is_file():
-                game = _ENGINE_TRIAL / _BINARY
-    if not game.is_file():
+            game = next((root / _BINARY for root in _DAILY_TRIALS if (root / _BINARY).is_file()), None)
+    if game is None or not game.is_file():
         raise RuntimeError("找不到 UE5 试驾包，请检查安装位置或 ROVER_TIANMEN_UE_GAME。")
     from rover.core.tianmen_ue_session import TianmenUESession
 
+    session = TianmenUESession(player, route=route, difficulty=difficulty)
     game = game.resolve()
     folder = (log_dir or _TRIAL_ROOTS.get(game, game.parent) / "Logs").resolve()
     folder.mkdir(parents=True, exist_ok=True)
@@ -205,6 +214,10 @@ def run_ue_delivery(
             "-NoSplash", "-NoPause", f"-ABSLOG={log}"]
     if player == "B":
         args.append("-TianmenPlayerB")
+    if session.route != "short":
+        args.append(f"-TianmenRoute={session.route}")
+    if session.difficulty != "normal":
+        args.append(f"-TianmenDifficulty={session.difficulty}")
     if check:
         args += ["-Unattended", "-NoSound", "-TianmenDeliveryCheck"]
         if check == "input":
@@ -222,8 +235,7 @@ def run_ue_delivery(
         args += ["-fullscreen", "-ResX=2560", "-ResY=1600"]
 
     token = secrets.token_hex(16)
-    host = DeliveryHost(TianmenUESession(player), token, replay=check in ("route", "render"),
-                        autopilot=check == "realtime")
+    host = DeliveryHost(session, token, replay=check in ("route", "render"), autopilot=check == "realtime")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(.02)
@@ -239,7 +251,7 @@ def run_ue_delivery(
                         return None
                     now = monotonic()
                     if host.last_input is None and now - started > 60:
-                        raise RuntimeError("UE5 未响应。请检查试驾包是否支持短途运输。")
+                        raise RuntimeError("UE5 未响应。请检查试驾包是否支持此次运输任务。")
                     if end_at is not None and now > end_at:
                         raise RuntimeError("UE5 未按时确认结算，已结束本局。")
                     host.watchdog(now)
@@ -263,8 +275,12 @@ def run_ue_delivery(
                         child.kill()
             if stop.is_set():
                 return None
-            if child.returncode or host.last_input is None:
-                raise RuntimeError(f"UE5 试驾未正常连接或退出，请查看 {log.name}。")
+            if child.returncode:
+                state = "已确认结算" if host.acknowledged else "未确认结算"
+                code = child.returncode & 0xffffffff
+                raise RuntimeError(f"UE5 试驾异常退出（0x{code:08X}，{state}），请查看 {log.name}。")
+            if host.last_input is None:
+                raise RuntimeError(f"UE5 试驾退出前未连接大厅，请查看 {log.name}。")
             if host.sent_result and not host.acknowledged:
                 raise RuntimeError("UE5 未确认本局结算，请重新开始。")
             return host.session.result if host.acknowledged else None
