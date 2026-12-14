@@ -36,6 +36,8 @@ struct FTaskAssignmentView
     FString Durability;
     bool bLowHealth = false;
     bool bMustEnterBay = false;
+    bool bLinkLost = false;
+    int32 SignalStep = 0;
 
     FLinearColor NextStepColor() const;
 };

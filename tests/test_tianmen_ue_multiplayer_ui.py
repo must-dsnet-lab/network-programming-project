@@ -126,6 +126,51 @@ class TestUEMultiplayerUI(unittest.TestCase):
         )
         return session
 
+    def test_cab_reconnect_uses_the_same_game_and_only_resets_on_explicit_recovery(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        self.view["controls"]["A"].update(connected=False, fault_latched=True)
+        session._poll()
+        self.driver.set_peer_state.assert_called_with("offline")
+        first.done.set()
+        first.error = "连接中断"
+        session._poll()
+        self.driver.take_room_action.return_value = "reconnect"
+        session._poll()
+        second = session.connection
+        self.assertIsNot(first, second)
+        self.assertFalse(second.config.reset_fault)
+        second.consume_snapshot.return_value = None
+        second.done.set()
+        second.error = "本车已保护停车。重新加入时可以勾选「重连时显式复位本车」。"
+        second.reset_required = True
+        session._poll()
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        self.assertIsNot(session.connection, second)
+        self.assertTrue(session.connection.config.reset_fault)
+        session._poll()
+        self.assertFalse(session.window.connection_error)
+        self.assertEqual(self.factory.call_count, 1)
+
+    def test_esc_while_offline_returns_without_turning_an_outage_into_a_leave(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        link = session.connection
+        link.done.set()
+        link.error = "通信超时"
+        session._poll()
+        self.driver.done.set()
+        session._poll()
+        self.app.processEvents()
+        self.assertIsNone(session.window)
+        link.leave.assert_not_called()
+
     def test_missing_game_does_not_open_room_and_preserves_join_form(self):
         session = self._lan()
         dialog = session.dialog
@@ -196,9 +241,11 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.authority.leave_delivery_seat("A")
         self.authority.leave_delivery_seat("B")
         self.view["state"] = encode_delivery_snapshot(self.authority)
+        self.view["controls"]["A"].update(connected=True, fault_latched=True)
         session._poll()
         dialog = session.result
         self.assertTrue(dialog.isVisible())
+        self.assertEqual(session._result_peer_status.text(), "本局已结算")
         self.driver.acknowledged = True
         self.driver.done.set()
         session._poll()
@@ -244,6 +291,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.driver.update.assert_called_once_with(session.window.simulation, session.connection,
                                                    status="", fresh=True)
         self.assertTrue(session.result.isVisible())
+        self.assertEqual(session._result_peer_status.text(), "本局已结算")
 
     def test_disconnect_and_game_crash_can_both_recover_before_new_seat_is_confirmed(self):
         session = self._lan()
@@ -266,7 +314,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         replacement.start.assert_called_once()
         session.connection.activate_input.assert_called()
         replacement.update.assert_called_with(session.window.simulation, session.connection,
-                                              status="reconnecting", fresh=True)
+                                              status="retrying", fresh=True)
         self.view["controls"]["B"]["receiving"] = True
         session._poll()
         self.assertEqual(session.window.connection_error, "")

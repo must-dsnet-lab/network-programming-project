@@ -40,6 +40,7 @@ class _ScriptedDriver:
         self.release = Event()
         self.throttle = 0.
         self.focused = True
+        self.recovery = []
         self._next = 0.
 
     def _tick(self):
@@ -53,6 +54,11 @@ class _ScriptedDriver:
 
         def scripted_poll():
             packet = poll()
+            if packet is not None and self.status in ("reconnecting", "reset_required"):
+                if self.game is None:
+                    packet["action"] = "reconnect" if self.status == "reconnecting" else "recover"
+                if packet["action"]:
+                    self.recovery.append(packet["action"])
             if packet is not None and not self.status and packet["focused"]:
                 action = ""
                 if self.release.is_set():
@@ -77,7 +83,9 @@ class _ScriptedDriver:
             yield self._script(peer)
         else:
             kwargs.update(log_dir=self.output, check="render" if self.render else "route")
-            with UEPeer(seat, **kwargs) as peer:
+            probe = UEPeer(seat, **kwargs)
+            probe._args.append("-TianmenRecoveryCheck")
+            with probe as peer:
                 yield self._script(peer)
 
 
@@ -160,16 +168,30 @@ class MixedRoom(unittest.TestCase):
 
         # Disconnect one transport without a voluntary departure. Do not recreate the UE window.
         old_driver, old_link = self.ue.window.driver, self.ue.connection
+        self.script.throttle = 0.
+        self.script.focused = True
         old_link.close(keep_room=host_ue)
-        self.wait("interruption", lambda: self.ue.window.connection_error and
-                  self.ue.window.reconnect_button.isEnabled())
-        self.ue.window.reconnect_reset.setChecked(True)
-        self.ue.window.reconnect_button.click()
+        self.wait("cab requested reconnect", lambda: self.ue.connection is not old_link)
         self.assertIsNot(self.ue.connection, old_link)
         self.wait("same seat reconnected", lambda: self.ue.window.seat_confirmed and
                   not self.ue.window.connection_error and not self.script.status)
         self.assertIs(self.ue.window.driver, old_driver)
+        self.assertEqual(self.script.recovery[0], "reconnect")
+        self.assertEqual(self.ue.connection.config.reset_fault, "recover" in self.script.recovery)
+        print("cab actions", sorted(set(self.script.recovery)), flush=True)
         self.assertEqual(self.ue.connection.config.seat, seat)
+        # Drop only this seat's control stream. Keep TLS open for the actual
+        # watchdog snapshot, and require the separate Enter binding to recover.
+        self.script.recovery.clear()
+        stalled = self.ue.connection
+        with patch.object(stalled, "_send_input", return_value=None):
+            self.wait("cab requested explicit reset", lambda: "recover" in self.script.recovery)
+            self.wait("authority restored after reset", lambda: self.ue.connection is not stalled
+                      and self.ue.window.seat_confirmed and not self.ue.window.connection_error
+                      and not self.script.status)
+        self.assertIs(self.ue.window.driver, old_driver)
+        self.assertTrue(self.ue.connection.config.reset_fault)
+        self.wait("both see parked seat", lambda: both(lambda v: v.parking_brake))
         guest.window.close()
         self.wait("guest left", lambda: guest.connection is None)
         self.wait("AI took guest seat", lambda: host.window.simulation.ai_truck == "B")

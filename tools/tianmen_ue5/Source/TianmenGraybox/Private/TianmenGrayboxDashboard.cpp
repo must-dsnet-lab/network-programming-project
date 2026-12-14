@@ -294,11 +294,16 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
     {
         Assignment = TianmenCabDisplays::ApplyDeliveryFrame(*TaskFrame, View);
     }
+    RuntimeSignalSeconds = Assignment.bLinkLost ? FMath::Min(1.f, RuntimeSignalSeconds + DeltaSeconds) : 0.f;
+    if (Assignment.bLinkLost && RuntimeSignalSeconds < 0.6f)
+    {
+        Assignment.SignalStep = 1 + int32(RuntimeSignalSeconds * 15.f);
+    }
     // A parking or service acknowledgement can change either truck while the driver is stopped.
-    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s/%s/%s"), *View.ScenarioLabel,
+    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s/%s/%s/%d"), *View.ScenarioLabel,
         View.SpeedKmh, View.SpeedLimitKmh, View.bParked, View.bReverse, View.bOffRoad,
         *Assignment.NextStep, *Assignment.Destination, *Assignment.Cargo, *Assignment.Teammate,
-        *Assignment.TripLabel, *Assignment.Durability);
+        *Assignment.TripLabel, *Assignment.Durability, Assignment.SignalStep);
     if (RuntimeTaskState != TaskState && TianmenCabDisplays::DrawTask(this, RuntimeTaskTarget, View, Assignment))
     {
         RuntimeTaskState = TaskState;

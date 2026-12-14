@@ -1,6 +1,8 @@
 #include "TianmenGrayboxTruck.h"
 
+#include "Camera/PlayerCameraManager.h"
 #include "Components/StaticMeshComponent.h"
+#include "InputKeyEventArgs.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
@@ -18,10 +20,15 @@ struct FTianmenDeliveryDriver
     double LastReply = FPlatformTime::Seconds();
     double LastSend = -1.0;
     double FinishedAt = 0.0;
+    double LeaveAt = 0.0;
     int32 ActionId = 0;
     FString Action;
     bool bCheck = FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryCheck"));
     bool bInputCheck = bCheck && FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryInputCheck"));
+#if WITH_DEV_AUTOMATION_TESTS
+    bool bRecoveryCheck = bCheck && FParse::Param(FCommandLine::Get(), TEXT("Unattended"))
+        && FParse::Param(FCommandLine::Get(), TEXT("TianmenRecoveryCheck"));
+#endif
     bool bAccelerated = bCheck && !bInputCheck && !FParse::Param(FCommandLine::Get(), TEXT("TianmenDeliveryRealtime"));
     IConsoleVariable* ShadowBias = nullptr;
     bool bClosePass = false;
@@ -74,11 +81,19 @@ bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other, const FTia
 
 void ATianmenGrayboxTruck::QueueDeliveryAction(const TCHAR* Action)
 {
-    if (GetDeliveryFrame() && Delivery->Action.IsEmpty() && !Delivery->State.bDone && !Delivery->State.InputBlocked())
+    const auto* Frame = GetDeliveryFrame();
+    if (!Frame || !Delivery->Action.IsEmpty() || Frame->bDone || Delivery->LeaveAt) { return; }
+    if (FCString::Strcmp(Action, TEXT("reconnect")) == 0)
     {
-        ++Delivery->ActionId;
-        Delivery->Action = Action;
+        if (!Frame->bShared || Frame->Status != TEXT("reconnecting")) { return; }
     }
+    else if (FCString::Strcmp(Action, TEXT("recover")) == 0)
+    {
+        if (!Frame->bShared || Frame->Status != TEXT("reset_required")) { return; }
+    }
+    else if (Frame->InputBlocked()) { return; }
+    ++Delivery->ActionId;
+    Delivery->Action = Action;
 }
 
 void ATianmenGrayboxTruck::ServiceDelivery()
@@ -86,14 +101,39 @@ void ATianmenGrayboxTruck::ServiceDelivery()
     QueueDeliveryAction(TEXT("service"));
 }
 
+void ATianmenGrayboxTruck::ReconnectDelivery()
+{
+    QueueDeliveryAction(TEXT("reconnect"));
+}
+
+void ATianmenGrayboxTruck::RecoverDelivery()
+{
+    QueueDeliveryAction(TEXT("recover"));
+}
+
+void ATianmenGrayboxTruck::BeginLeaveDelivery()
+{
+    if (!Delivery || Delivery->State.bDone) { LeaveDelivery(); return; }
+    if (Delivery->LeaveAt) { return; }
+    constexpr float Duration = 0.35f;
+    Delivery->LeaveAt = FPlatformTime::Seconds() + Duration;
+    CancelKeyboardControls();
+    auto* PC = Cast<APlayerController>(GetController());
+    if (PC && PC->PlayerCameraManager)
+    {
+        PC->PlayerCameraManager->StartCameraFade(0.f, 1.f, Duration, FLinearColor::Black, false, true);
+    }
+}
+
 void ATianmenGrayboxTruck::LeaveDelivery()
 {
     FPlatformMisc::RequestExitWithStatus(false, 0);
 }
 
-void ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds, ETeleportType MoveType)
+double ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, ETeleportType MoveType)
 {
     // The host supplies road-surface coordinates and is the sole motion authority.
+    const FVector Previous = GetActorLocation();
     SetActorLocationAndRotation(Pose.RoadCm + FVector::UpVector * TianmenDrive::BodyCenterHeightCm,
         FRotator(Pose.Pitch, Pose.Yaw, 0.0), false, nullptr, MoveType);
     SpeedCmPerSecond = Pose.SpeedMps * (Pose.bReversing ? -100.0 : 100.0);
@@ -101,14 +141,19 @@ void ATianmenGrayboxTruck::ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, d
     // The navigation display includes only trucks which have received a road pose.
     bHasRoadSupport = true;
     if (TwinmotionCargo) { TwinmotionCargo->SetVisibility(Pose.bLoaded); }
+    // An interpolated chassis moves between room clock ticks. Roll with that displacement.
+    const double Distance = FVector::Dist(Previous, GetActorLocation());
+    const double Travel = MoveType == ETeleportType::None && Distance < 350.0
+        ? (Pose.bReversing ? -Distance : Distance) : 0.0;
     // Manual steering is drawn once per local frame below, even if UDP has no new pose.
-    if (Delivery && !Delivery->bCheck) { return; }
+    if (Delivery && !Delivery->bCheck) { return Travel; }
     Steering = Pose.Steer;
     if (TwinmotionVisual)
     {
-        UpdateTwinmotionWheels(SpeedCmPerSecond * Seconds,
+        UpdateTwinmotionWheels(Travel,
             TianmenDrive::Curvature(Steering, SpeedCmPerSecond, DriveGeometry()));
     }
+    return Travel;
 }
 
 void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerController& Player)
@@ -116,7 +161,8 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     auto& Driver = *Delivery;
     auto& Frame = Driver.State;
     const double Now = FPlatformTime::Seconds();
-    const double Before = Frame.ElapsedS;
+    double Travel = 0.0;
+    if (Driver.LeaveAt && Now >= Driver.LeaveAt) { LeaveDelivery(); return; }
     const FString PreviousPhase = Frame.Phase;
     const FString PreviousStatus = Frame.Status;
     ATianmenGrayboxTruck* Other = Driver.Other.Get();
@@ -143,9 +189,21 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         {
             UE_LOG(LogTemp, Display, TEXT("TIANMEN_SHARED seat=%s status=%s"), Frame.bPlayerB ? TEXT("B") : TEXT("A"),
                 Frame.Status.IsEmpty() ? TEXT("live") : *Frame.Status);
+#if WITH_DEV_AUTOMATION_TESTS
+            // Exercise the real key bindings in unattended local room tests only.
+            if (Driver.bRecoveryCheck && (Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("reset_required")))
+            {
+                const FKey Key = Frame.Status == TEXT("reconnecting") ? EKeys::R : EKeys::Enter;
+                if (auto* PC = Cast<APlayerController>(GetController()))
+                {
+                    PC->InputKey(FInputKeyEventArgs::CreateSimulated(Key, IE_Pressed, 1.f));
+                    PC->InputKey(FInputKeyEventArgs::CreateSimulated(Key, IE_Released, 0.f));
+                }
+            }
+#endif
         }
-        ApplyDeliveryPose(Frame.Player(), Frame.ElapsedS - Before, MoveType);
-        Other->ApplyDeliveryPose(Frame.Teammate(), Frame.ElapsedS - Before, MoveType);
+        Travel = ApplyDeliveryPose(Frame.Player(), MoveType);
+        Other->ApplyDeliveryPose(Frame.Teammate(), MoveType);
         // Use route separation, not camera distance across adjacent switchbacks.
         // Return to the regular bias after both trucks have cleared the bay.
         const double Separation = FMath::Abs(Frame.A.StationM - Frame.B.StationM);
@@ -209,12 +267,12 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
 
     const auto* Local = Player.GetLocalPlayer();
     FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
-    bool bFocused = Driver.bCheck || (Viewport && Viewport->IsForegroundWindow());
+    bool bFocused = !Driver.LeaveAt && (Driver.bCheck || (Viewport && Viewport->IsForegroundWindow()));
     if (!bFocused || Frame.InputBlocked()) { CancelKeyboardControls(); }
     ControlKeys.StepSteering(FMath::Min(double(DeltaSeconds), 0.1));
     auto Input = ControlKeys.MakeInput(Player.IsInputKeyDown(EKeys::W), Player.IsInputKeyDown(EKeys::S),
         Player.IsInputKeyDown(EKeys::SpaceBar), bParkingBrake);
-    if (Frame.InputBlocked())
+    if (Frame.InputBlocked() || Driver.LeaveAt)
     {
         Input.Throttle = Input.Steering = 0.0;
         Input.Braking = true;
@@ -224,7 +282,7 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         // The rim, steering dial and front wheels share this frame's keyboard angle.
         // Travel and cargo are still fully authoritative on the host.
         Steering = bFocused && Now - Driver.LastReply <= 0.35 ? Input.Steering : 0.0;
-        UpdateTwinmotionWheels(SpeedCmPerSecond * (Frame.ElapsedS - Before),
+        UpdateTwinmotionWheels(Travel,
             TianmenDrive::Curvature(Steering, SpeedCmPerSecond, DriveGeometry()));
     }
 

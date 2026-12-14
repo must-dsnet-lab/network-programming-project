@@ -65,7 +65,37 @@ class AndroidTianmenGuestTest(TestCase):
         connection.submit_input.assert_called_once_with(MountainDriveInput(0.0, 1.0, 0.0))
         connection.close.assert_called_once_with(keep_room=False)
         connection.leave.assert_not_called()
-        self.assertEqual(loads(guest.state())["status"], "closed")
+        state = loads(guest.state())
+        self.assertEqual(state["status"], "closed")
+        self.assertNotIn("departure_title", state)
+
+    def test_leave_without_a_usable_final_frame_never_promises_ai_or_settlement(self):
+        guest = self.guest()
+        _, sim = build_delivery("short", ai_truck=None)
+        config = DeliveryLanConfig(_HOST, 19477, "B", Path("test-ca.pem"), "driver")
+        sim.leave_delivery_seat("B")
+        stale = {"state": encode_delivery_snapshot(sim), "seat": "B",
+                 "controls": {"B": {"ai": True, "left": True}}}
+        for view in (None, dict(stale, seat="A"), dict(stale, state={}), dict(stale, controls={})):
+            with self.subTest(frame=view is not None):
+                connection = Mock(config=config, done=Event(), feedback=Queue(), login_expired=False,
+                                  left_voluntarily=Event(), error=None, leave_snapshot=view)
+                connection.consume_snapshot.return_value = None
+                guest._start(connection, "connecting")
+                self.assertNotIn("departure_title", loads(guest.state()))
+                guest._simulation = sim
+                guest._view = stale
+                guest._status = "joined"
+                self.assertTrue(loads(guest.leave())["ok"])
+                connection.consume_snapshot.return_value = stale
+                connection.left_voluntarily.set()
+                connection.done.set()
+                reply = loads(guest.state())
+                self.assertEqual(reply["status"], "closed")
+                self.assertEqual(reply.get("departure_title"), "已退出驾驶位")
+                self.assertIn("暂未收到", reply["message"])
+                self.assertNotIn("AI", reply["message"])
+                self.assertNotIn("view", reply)
 
     def test_guest_requires_explicit_reconnect_for_a_latch_after_receiving_control(self):
         guest = self.guest()
@@ -249,8 +279,26 @@ class AndroidTianmenGuestTest(TestCase):
             self.wait_for(state, lambda value: value.get("view", {}).get("controls", {}).get("B", {}).get("receiving"))
 
             self.assertTrue(loads(guest.leave())["ok"])
-            self.wait_for(state, lambda value: value["status"] == "closed")
+            left = self.wait_for(state, lambda value: value["status"] == "closed")
+            self.assertIn("AI 已接管 B 车", left["message"])
+            self.assertIn("我的联机记录", left["message"])
             self.wait_for(host.consume_snapshot, lambda view: view["controls"]["B"]["left"])
+
+            self.assertTrue(loads(guest.join(False))["ok"])
+            resumed = self.wait_for(state, lambda value: value.get("view", {}).get("controls", {}).get("B", {}).get("receiving"))
+            self.assertNotIn("departure_title", resumed)
+            host.leave()
+            self.assertTrue(host.done.wait(3))
+            self.wait_for(state, lambda value: value["view"]["controls"]["A"]["ai"])
+            self.assertTrue(loads(guest.leave())["ok"])
+            final = self.wait_for(state, lambda value: value["status"] == "closed")
+            self.assertEqual(final.get("departure_title"), "运输失败")
+            self.assertIn("双方", final["message"])
+            self.assertFalse(final["guest_reconnect"])
+            self.assertTrue(host.room.done.wait(5))
+            matches = list_player_matches(profile, host_login)
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["result"]["reason"], "both_left")
 
     def test_android_host_exports_windows_invite_and_can_return_to_its_seat(self):
         with TemporaryDirectory() as folder, ExitStack() as stack:
@@ -293,7 +341,8 @@ class AndroidTianmenGuestTest(TestCase):
             self.wait_for(windows.consume_snapshot, lambda view: view["controls"]["B"]["receiving"])
 
             self.assertTrue(loads(host.leave())["ok"])
-            self.wait_for(state, lambda value: value["status"] == "closed" and value["host_returnable"])
+            left = self.wait_for(state, lambda value: value["status"] == "closed" and value["host_returnable"])
+            self.assertIn("AI 已接管 B 车", left["message"])
             self.wait_for(windows.consume_snapshot, lambda view: view["controls"]["B"]["ai"])
             with patch("rover.desktop.mountain_lan_client.issue_login_seat_ticket",
                        side_effect=TianmenAccountError("test account service unavailable")):
@@ -322,6 +371,19 @@ class AndroidTianmenGuestTest(TestCase):
                 value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
             ))
             self.assertTrue(restored["view"]["state"]["vehicles"]["B"]["parking_brake"])
+
+            windows.leave()
+            self.assertTrue(windows.done.wait(3))
+            self.wait_for(state, lambda value: value["view"]["controls"]["A"]["ai"])
+            self.assertTrue(loads(host.leave())["ok"])
+            final = self.wait_for(state, lambda value: value["status"] == "closed" and not value["host_active"])
+            self.assertEqual(final.get("departure_title"), "运输失败")
+            self.assertIn("双方", final["message"])
+            self.assertIn("我的联机记录", final["message"])
+            self.assertFalse(final["host_returnable"])
+            matches = list_player_matches(profile, guest_login)
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0]["result"]["reason"], "both_left")
 
     def test_android_host_and_windows_peer_complete_cargo_and_share_central_settlement(self):
         scene, simulation = build_delivery("short", ai_truck=None)

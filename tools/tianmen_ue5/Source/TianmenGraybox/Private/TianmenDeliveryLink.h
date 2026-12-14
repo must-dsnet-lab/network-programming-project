@@ -48,6 +48,7 @@ struct FTianmenDeliveryFrame : FTianmenDeliveryOptions
     FString Reason;
     FString FallingTruck;
     FString Status;
+    FString Peer;
     bool InputBlocked() const { return bShared && !Status.IsEmpty() && Status != TEXT("ready"); }
 
     const FTianmenDeliveryPose& Player() const { return bPlayerB ? B : A; }

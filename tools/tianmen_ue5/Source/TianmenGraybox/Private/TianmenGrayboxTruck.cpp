@@ -368,7 +368,9 @@ void ATianmenGrayboxTruck::SetupPlayerInputComponent(UInputComponent* PlayerInpu
     if (FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")))
     {
         PlayerInputComponent->BindKey(EKeys::E, IE_Pressed, this, &ThisClass::ServiceDelivery);
-        PlayerInputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &ThisClass::LeaveDelivery);
+        PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ThisClass::ReconnectDelivery);
+        PlayerInputComponent->BindKey(EKeys::Enter, IE_Pressed, this, &ThisClass::RecoverDelivery);
+        PlayerInputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &ThisClass::BeginLeaveDelivery);
         return;
     }
     PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ThisClass::ResetScenario);

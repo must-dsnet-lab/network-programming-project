@@ -330,7 +330,12 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     else { Task.Cargo = Player.bLoaded ? Label(TEXT("满载"), TEXT("LOADED")) : Label(TEXT("空载"), TEXT("EMPTY")); }
     Task.Cargo = FString::Printf(TEXT("%s · %s"), Material, *Task.Cargo);
     Task.Teammate = Frame.bPlayerB ? TEXT("A ") : TEXT("B ");
-    if (Other.bServiced)
+    if (Frame.Peer == TEXT("offline")) { Task.Teammate += Label(TEXT("车已断线"), TEXT("OFFLINE")); }
+    else if (Frame.Peer == TEXT("ai")) { Task.Teammate += Label(TEXT("车 AI 驾驶"), TEXT("AI DRIVING")); }
+    else if (Frame.Peer == TEXT("protected")) { Task.Teammate += Label(TEXT("车控制中断"), TEXT("CONTROL LOST")); }
+    else if (Frame.Peer == TEXT("left")) { Task.Teammate += Label(TEXT("车已退出"), TEXT("LEFT")); }
+    else if (Frame.Peer == TEXT("waiting")) { Task.Teammate += Label(TEXT("车未入场"), TEXT("WAITING")); }
+    else if (Other.bServiced)
     {
         Task.Teammate += Frame.bPlayerB ? Label(TEXT("车已卸货"), TEXT("UNLOADED")) : Label(TEXT("车已装货"), TEXT("LOADED"));
     }
@@ -357,10 +362,15 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     }
     else if (Frame.InputBlocked())
     {
-        Task.NextStep = Frame.Status == TEXT("reconnecting")
-            ? Label(TEXT("已中断 · 等待恢复"), TEXT("LINK LOST / RECONNECT"))
-            : Frame.Status == TEXT("waiting") ? Label(TEXT("等待队友"), TEXT("WAIT FOR TEAMMATE"))
-            : Label(TEXT("已暂停"), TEXT("PAUSED"));
+        Task.bLinkLost = Frame.Status != TEXT("paused") && Frame.Status != TEXT("waiting");
+        if (Task.bLinkLost) { Task.Teammate = Label(TEXT("暂无数据"), TEXT("NO DATA")); }
+        if (Frame.Status == TEXT("reconnecting")) { Task.NextStep = Label(TEXT("已中断 · R 重试"), TEXT("LINK LOST / R RETRY")); }
+        else if (Frame.Status == TEXT("reset_required")) { Task.NextStep = Label(TEXT("Enter 复位并重试"), TEXT("ENTER RESET + RETRY")); }
+        else if (Frame.Status == TEXT("offline")) { Task.NextStep = Label(TEXT("已断线 · 等待"), TEXT("WAIT FOR NETWORK")); }
+        else if (Frame.Status == TEXT("login_required")) { Task.NextStep = Label(TEXT("Alt+Tab 回大厅"), TEXT("ALT+TAB TO SIGN IN")); }
+        else if (Frame.Status == TEXT("retrying")) { Task.NextStep = Label(TEXT("正在重试…"), TEXT("RECONNECTING")); }
+        else if (Frame.Status == TEXT("waiting")) { Task.NextStep = Label(TEXT("等待队友"), TEXT("WAIT FOR TEAMMATE")); }
+        else { Task.NextStep = Label(TEXT("已暂停"), TEXT("PAUSED")); }
     }
     else if (Player.bServiced)
     {
@@ -405,7 +415,8 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     else if (Frame.bPlayerB) { Task.NextStep = Label(TEXT("驶往装货区"), TEXT("DRIVE TO LOAD BAY")); }
     else { Task.NextStep = Label(TEXT("驶往卸货区"), TEXT("DRIVE TO UNLOAD BAY")); }
 
-    if (!Frame.bDone && !Player.bServiced && !Other.bServiced)
+    if (!Frame.bDone && !Frame.InputBlocked() && (Frame.Peer.IsEmpty() || Frame.Peer == TEXT("ai"))
+        && !Player.bServiced && !Other.bServiced)
     {
         if (bWaiting) { Task.Teammate += Label(TEXT(" · 待会车"), TEXT(" / APPROACH")); }
         else if (bReady) { Task.Teammate += Label(TEXT(" · 准备会车"), TEXT(" / READY TO PASS")); }
@@ -429,7 +440,7 @@ FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehi
     const bool bChinese = Vehicle.ChineseFont != nullptr;
     auto Assignment = DeliveryTask(Frame, bChinese);
     if (!Vehicle.bParked && !Vehicle.bReverse && !Vehicle.SpeedLimitKmh && !Player.bInZone && !Player.bServiced
-        && !Frame.bDone && Vehicle.SpeedKmh < 0.1 && Frame.YieldingTruck.IsEmpty())
+        && !Frame.bDone && !Frame.InputBlocked() && Vehicle.SpeedKmh < 0.1 && Frame.YieldingTruck.IsEmpty())
     {
         Assignment.NextStep = bChinese ? TEXT("轻点 Shift 升档") : TEXT("TAP SHIFT TO SELECT SPEED");
     }
@@ -485,7 +496,8 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
         double Y = 69.0;
         if (!Assignment.NextStep.IsEmpty())
         {
-            DrawTaskLine(Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Accent);
+            DrawTaskLine(Assignment.bLinkLost ? Screen.Label(TEXT("本车控制"), TEXT("DRIVER LINK"))
+                : Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Assignment.bLinkLost ? Warning : Accent);
             DrawTaskLine(Assignment.NextStep, Y + 31.0, 3.45, Assignment.NextStepColor());
             Y += 87.0;
         }
@@ -530,6 +542,14 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
     else if (!Vehicle.bParked && !Vehicle.bReverse && Vehicle.SpeedKmh < 0.5)
     {
         DrawVehicleLine(Screen.Label(TEXT("待起步"), TEXT("READY")), 230.0, 2.25, Muted);
+    }
+    // One brief broken trace along the divider. Never flash over the action or numbers.
+    if (Assignment.SignalStep > 0)
+    {
+        const double Y = 66.0 + 21.0 * Assignment.SignalStep;
+        Screen.Box({Divider - 16.0, Y}, {30.0, 3.0}, Accent);
+        Screen.Box({Divider - 8.0, Y + 6.0}, {15.0, 2.0}, Warning);
+        Screen.Box({Divider - 12.0, Y + 13.0}, {20.0, 2.0}, Muted);
     }
     return true;
 }

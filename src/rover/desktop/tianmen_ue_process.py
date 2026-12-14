@@ -69,7 +69,8 @@ def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | N
     key = msg["token"]
     if not isinstance(key, str) or not key.isascii() or not secrets.compare_digest(key, token):
         return None
-    if msg["kind"] != "input" or msg["action"] not in ("", "park", "service"):
+    if msg["kind"] != "input" or (msg["action"] not in ("", "park", "service")
+                                  and not (shared and msg["action"] in ("reconnect", "recover"))):
         return None
     if any(type(msg[k]) is not bool for k in ("focused", "brake", "finished_ack")):
         return None
@@ -84,25 +85,36 @@ def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | N
     return msg
 
 
-def _display_pose(before: dict, current: dict, fraction: float, dt_s: float = _STEP) -> dict:
-    """Interpolate only the visible chassis, never the speed, controls or mission state."""
+_POSE_FIELDS = ("x_cm", "y_cm", "z_cm", "yaw_deg", "pitch_deg")
+
+
+def _pose_delta(before: dict, current: dict, dt_s: float) -> tuple[float, ...] | None:
+    """Return a continuous step, or None for an immediate authoritative correction."""
     if (current["parked"] or before["parked"] or current["speed_mps"] == 0
             or before["reversing"] != current["reversing"]):
-        return current
-    axes = ("x_cm", "y_cm", "z_cm")
-    delta = [current[key] - before[key] for key in axes]
+        return None
+    delta = [current[key] - before[key] for key in _POSE_FIELDS[:3]]
     yaw = math.remainder(current["yaw_deg"] - before["yaw_deg"], 360)
     pitch = current["pitch_deg"] - before["pitch_deg"]
     # Allow for slope and turning about the rear axle, but snap to corrections and teleports.
     travel_cm = 100 * dt_s * max(before["speed_mps"], current["speed_mps"])
     if math.hypot(*delta) > max(1.0, 2 * travel_cm) or max(abs(yaw), abs(pitch)) > 5:
-        return current
-    pose = current.copy()
-    for key, movement in zip(axes, delta):
+        return None
+    return (*delta, yaw, pitch)
+
+
+def _blend_pose(before: dict, delta: tuple[float, ...], fraction: float, live: dict) -> dict:
+    """Interpolate only the visible chassis, never the speed, controls or mission state."""
+    pose = live.copy()
+    for key, movement in zip(_POSE_FIELDS, delta):
         pose[key] = before[key] + fraction * movement
-    pose["yaw_deg"] = math.remainder(before["yaw_deg"] + fraction * yaw, 360)
-    pose["pitch_deg"] = before["pitch_deg"] + fraction * pitch
+    pose["yaw_deg"] = math.remainder(pose["yaw_deg"], 360)
     return pose
+
+
+def _display_pose(before: dict, current: dict, fraction: float, dt_s: float = _STEP) -> dict:
+    delta = _pose_delta(before, current, dt_s)
+    return current if delta is None else _blend_pose(before, delta, fraction, current)
 
 
 class DeliveryHost:

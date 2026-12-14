@@ -126,6 +126,11 @@ void ATianmenGrayboxHUD::DrawHUD()
     };
     Box(0, 0, DesignWidth, DesignHeight, Base);
     Box(0, 0, 3, bMap ? DesignHeight : 44, Mint);
+    if (bMap && Frame && Frame->InputBlocked())
+    {
+        Box(0, DesignHeight + 3, DesignWidth, 36, Base);
+        Text(TianmenCabDisplays::DeliveryTask(*Frame, bChinese).NextStep, 16, DesignHeight + 21, DesignWidth - 32, Amber);
+    }
     if (!bMap)
     {
         TianmenCabDisplays::FVehicleView Vehicle;
@@ -140,6 +145,7 @@ void ATianmenGrayboxHUD::DrawHUD()
             const auto Job = TianmenCabDisplays::ApplyDeliveryFrame(*Frame, Vehicle);
             Context = FString::Printf(TEXT("%s  %s"), Frame->bPlayerB ? TEXT("B") : TEXT("A"), *Job.TripLabel);
             Notice = Job.NextStep + TEXT("    ") + Job.Durability;
+            if (!Frame->Peer.IsEmpty() && !Frame->InputBlocked()) { Notice += TEXT("    ") + Job.Teammate; }
         }
         else if (Mode == EMode::Delivery)
         {

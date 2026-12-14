@@ -74,6 +74,18 @@ class TestUEPeer(TestCase):
         with self.assertRaisesRegex(RuntimeError, "1.7"):
             self.send(shared=None)
 
+    def test_reconnect_and_explicit_reset_are_separate_and_never_drive_or_replay(self):
+        self.send()
+        self.seat.reply({"done": False}, status="reconnecting")
+        self.assertEqual(self.send(2, action_id=1, action="recover")["action"], "")
+        key = self.send(3, action_id=2, action="reconnect")
+        self.assertEqual((key["action"], key["throttle"], key["brake"]), ("reconnect", 0, True))
+        self.assertFalse(self.send(4, action_id=2, action="reconnect")["action"])
+        self.seat.reply({"done": False}, status="reset_required")
+        self.assertEqual(self.send(5, action_id=3, action="recover")["action"], "recover")
+        self.seat.reply({"done": False})
+        self.assertFalse(self.send(6, action_id=4, action="reconnect")["action"])
+
     def test_blocked_actions_acknowledged_but_not_replayed_after_resume(self):
         self.send()
         self.seat.reply({"done": False}, status="paused")

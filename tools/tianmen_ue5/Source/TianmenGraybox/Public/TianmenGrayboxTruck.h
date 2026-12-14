@@ -76,9 +76,12 @@ private:
     TSharedPtr<FTianmenDeliveryDriver> Delivery;
     bool StartDelivery(ATianmenGrayboxTruck* Other, const FTianmenDeliveryOptions& Options);
     void TickDelivery(float DeltaSeconds, const APlayerController& Player);
-    void ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, double Seconds, ETeleportType MoveType);
+    double ApplyDeliveryPose(const FTianmenDeliveryPose& Pose, ETeleportType MoveType);
     void QueueDeliveryAction(const TCHAR* Action);
     void ServiceDelivery();
+    void ReconnectDelivery();
+    void RecoverDelivery();
+    void BeginLeaveDelivery();
     void LeaveDelivery();
     void SwitchView();
     void ToggleOverview();
@@ -266,6 +269,7 @@ private:
 
     TSharedPtr<TianmenCabDisplays::FRoute> RuntimeDashboardRoute;
     FString RuntimeTaskState;
+    float RuntimeSignalSeconds = 0.f;
     FVector RuntimeNavigationLocation = FVector::ZeroVector;
     double RuntimeNavigationHeading = 0.0;
     double RuntimeNavigationRefreshSeconds = 0.0;

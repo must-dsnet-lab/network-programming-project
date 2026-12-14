@@ -440,7 +440,7 @@ public final class GuestActivity extends Activity {
     private void confirmCloseHost() {
         if (!hostActive || hostClosing || working) return;
         new AlertDialog.Builder(this).setTitle("关闭自建房间")
-                .setMessage("关闭后，已加入的队友将断开。")
+                .setMessage("关闭后队友将断开。若本局尚未结算，只会留下中止记录。想让队友继续驾驶，请保留房间。")
                 .setNegativeButton("取消", null)
                 .setPositiveButton("关闭房间", (dialog, which) -> {
                     setWorking(true);
@@ -693,6 +693,13 @@ public final class GuestActivity extends Activity {
             }
             debug("room=" + ("failed".equals(status) ? "FAIL" : "CLOSED"));
             showLobby(detail, "failed".equals(status));
+            String title = state.optString("departure_title");
+            if (!title.isEmpty() && resumed && !isFinishing()) {
+                String warning = state.optString("archive_warning");
+                new AlertDialog.Builder(this).setTitle(title)
+                        .setMessage(warning.isEmpty() ? detail : detail + "\n" + warning)
+                        .setPositiveButton("知道了", null).show();
+            }
             return;
         }
         JSONObject view = state.optJSONObject("view");

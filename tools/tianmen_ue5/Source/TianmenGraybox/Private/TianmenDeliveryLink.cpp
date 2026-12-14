@@ -102,11 +102,20 @@ static bool ReadTrip(const FJsonObject& State, FTianmenDeliveryFrame& Frame)
 
 static bool ReadStatus(const FJsonObject& State, FTianmenDeliveryFrame& Frame)
 {
-    if (!Frame.bShared) { return !State.HasField(TEXT("status")); }
+    if (!Frame.bShared) { return !State.HasField(TEXT("status")) && !State.HasField(TEXT("peer")); }
+    if (State.HasField(TEXT("peer")) && (!State.HasTypedField<EJson::String>(TEXT("peer"))
+        || !State.TryGetStringField(TEXT("peer"), Frame.Peer)
+        || !(Frame.Peer.IsEmpty() || Frame.Peer == TEXT("offline") || Frame.Peer == TEXT("ai")
+            || Frame.Peer == TEXT("left") || Frame.Peer == TEXT("protected") || Frame.Peer == TEXT("waiting"))))
+    {
+        return false;
+    }
     return State.HasTypedField<EJson::String>(TEXT("status"))
         && State.TryGetStringField(TEXT("status"), Frame.Status)
         && (Frame.Status.IsEmpty() || Frame.Status == TEXT("waiting") || Frame.Status == TEXT("paused")
-            || Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("ready"));
+            || Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("reset_required")
+            || Frame.Status == TEXT("retrying") || Frame.Status == TEXT("offline")
+            || Frame.Status == TEXT("login_required") || Frame.Status == TEXT("ready"));
 }
 
 static bool Decode(const FString& Packet, const FString& Token, int32 LastReceived, int32 LastSent,

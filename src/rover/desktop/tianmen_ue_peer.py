@@ -13,6 +13,9 @@ from rover.desktop.tianmen_ue_process import (
 )
 
 
+ROOM_KEYS = {"reconnecting": "reconnect", "reset_required": "recover"}
+
+
 class UEPeer:
     def __init__(self, player: str, *, route: str, difficulty: str, game: Path | None = None,
                  log_dir: Path | None = None, check: str | None = None, dual: bool = False):
@@ -49,6 +52,7 @@ class UEPeer:
         self._last: float | None = None
         self._seq = self._ack = 0
         self._blocked = False
+        self._status = ""
         self._terminal_at: float | None = None
         self.acknowledged = False
 
@@ -137,6 +141,9 @@ class UEPeer:
             latest["focused"] = not lost_focus
             if self._blocked or lost_focus:
                 latest.update(throttle=0.0, steer=0.0, brake=True)
+            if lost_focus or (self._blocked and action != ROOM_KEYS.get(self._status)):
+                action = ""
+            elif not self._blocked and action in ROOM_KEYS.values():
                 action = ""
             latest["action"] = action
         return latest
@@ -144,8 +151,10 @@ class UEPeer:
     def reply(self, state: dict, *, status: str = "") -> None:
         if self._address is None:
             return
-        if status not in ("", "ready", "waiting", "paused", "reconnecting"):
+        if status not in ("", "ready", "waiting", "paused", "reconnecting", "reset_required",
+                          "retrying", "offline", "login_required"):
             raise ValueError("Invalid seat status")
+        self._status = status
         self._blocked = status not in ("", "ready")
         payload = dict(state, v=2, kind="state", token=self._token, seq=self._seq,
                        status=status, action_ack=self._ack)

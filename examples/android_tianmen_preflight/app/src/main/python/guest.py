@@ -22,6 +22,7 @@ from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountP
 _FILE_LIMIT = 16_384
 _BRAKE = MountainDriveInput(0.0, 1.0, 0.0)
 _UNREADABLE_STATE = "房间数据无法读取，请核对两端版本后重新加入。"
+_HISTORY_HINT = "可在电脑登录同一账号，打开「局域网联机 → 我的联机记录」查看。"
 _FEEDBACK = {
     "parked": "驻车制动已接合。",
     "released": "驻车制动已解除。",
@@ -104,6 +105,7 @@ class GuestSession:
         self._view = None
         self._status = "idle"
         self._message = None
+        self._departure_title = None
         self._archive_warning = None
         self._leaving = False
         self._lan_available = True
@@ -187,6 +189,7 @@ class GuestSession:
     def _start(self, connection: DeliveryLanConnection, message: str) -> str:
         self._connection = connection
         self._status, self._message, self._leaving = "joining", message, False
+        self._departure_title = None
         self._archive_warning = None
         self._view = self._simulation = None
         self._map = "null"
@@ -327,6 +330,28 @@ class GuestSession:
         self._message = "正在退出房间。" if self._leaving else None
         self._reconnect_target = None
 
+    def _confirmed_departure(self, connection: DeliveryLanConnection) -> tuple[str, str]:
+        # The last driving frame may predate the other driver's exit. Only the
+        # authenticated post-leave snapshot can confirm a takeover or settlement.
+        unknown = "已退出驾驶位", "已确认退席，暂未收到本局结果。"
+        view, seat = connection.leave_snapshot, connection.config.seat
+        if self._simulation is None or not isinstance(view, dict) or view.get("seat") != seat:
+            return unknown
+        try:
+            apply_delivery_snapshot(self._simulation, view["state"])
+        except (KeyError, TypeError, ValueError):
+            return unknown
+        outcome = self._simulation.delivery_result
+        if outcome is not None:
+            title = "运输完成" if outcome.succeeded else "运输失败"
+            reason = "双方均已退出驾驶位，本次运输失败。\n" if outcome.reason == "both_left" else ""
+            return title, f"{reason}{outcome.route_label} · 本轮用时 {outcome.elapsed_s:.1f} 秒"
+        controls = view.get("controls")
+        own = controls.get(seat) if isinstance(controls, dict) else None
+        if isinstance(own, dict) and own.get("left") is True and own.get("ai") is True:
+            return "已退出驾驶位", f"AI 已接管 {seat} 车。房间开放时可以返回本局。"
+        return unknown
+
     def state(self) -> str:
         connection = self._connection
         feedback = None
@@ -361,7 +386,12 @@ class GuestSession:
                     self._status, self._message = "failed", connection.error
                 elif self._status not in ("failed", "closed"):
                     self._status = "closed"
-                    self._message = "已退出房间。" if connection.left_voluntarily.is_set() else "已与房间断开。"
+                    self._view = None
+                    if connection.left_voluntarily.is_set():
+                        self._departure_title, detail = self._confirmed_departure(connection)
+                        self._message = f"{detail}\n\n{_HISTORY_HINT}"
+                    else:
+                        self._message = "已与房间断开。"
             try:
                 feedback = _FEEDBACK.get(connection.feedback.get_nowait(), "房间拒绝了这项操作。")
             except Empty:
@@ -372,6 +402,7 @@ class GuestSession:
         seat = hosted.config.seat if hosted is not None else self._invite.seat if self._invite is not None else None
         return _json({key: value for key, value in {
             "status": self._status, "message": self._message,
+            "departure_title": self._departure_title,
             "username": self._login.username if self._login is not None else None,
             "seat": seat,
             "view": self._view, "feedback": feedback,
@@ -430,6 +461,7 @@ class GuestSession:
 
     def close(self) -> str:
         self._status, self._message, self._leaving = "closed", "已与房间断开。", False
+        self._departure_title = None
         self._reconnect_target = None
         if self._busy():
             self._connection.submit_input(_BRAKE)

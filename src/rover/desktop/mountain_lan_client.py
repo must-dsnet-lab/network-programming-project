@@ -96,6 +96,10 @@ class _LanError(ConnectionError):
     """A room error already described in user-facing language."""
 
 
+class _ResetRequired(_LanError):
+    """An authority grant failed because the seat must be explicitly reset."""
+
+
 def _room_error(error: Exception) -> str:
     if isinstance(error, TianmenAccountError):
         return str(error)
@@ -112,7 +116,7 @@ def _room_error(error: Exception) -> str:
     if isinstance(error, FileNotFoundError):
         return "证书文件找不到，请重新选择房主的公开 CA。"
     if isinstance(error, TimeoutError):
-        return "连接或通信超时。请确认两台电脑在同一局域网且能互访，并核对房主的入站端口。"
+        return "通信超时，请检查双方局域网和房间端口。"
     if isinstance(error, ConnectionRefusedError):
         return "房间未接受连接。请确认房主已经创建房间，再核对 IPv4 和基准端口。"
     if isinstance(error, ConnectionError):
@@ -133,6 +137,8 @@ def _require(reply: dict[str, object], label: str) -> dict[str, object]:
     if reply.get("accepted") is not True:
         reason = reply.get("reason")
         detail = _AUTHORITY_ERRORS.get(reason) if isinstance(reason, str) else None
+        if reason == "fault_latched":
+            raise _ResetRequired(detail)
         raise _LanError(detail or f"{label}。请确认房间仍在运行后重新加入。")
     return reply
 
@@ -356,9 +362,11 @@ class DeliveryLanConnection:
         self.room = DeliveryLanRoom(config, host) if host is not None else None
         self.ca_file = config.ca_file
         self.error: str | None = None
+        self.reset_required = False
         self.login_expired = False
         self.done = Event()
         self.left_voluntarily = Event()
+        self.leave_snapshot: dict[str, object] | None = None
         self._stop = Event()
         self._leave_requested = Event()
         self._keep_room = False
@@ -519,6 +527,14 @@ class DeliveryLanConnection:
                 while not self._stop.is_set():
                     if self._leave_requested.is_set():
                         _require(client.request_delivery_leave(session), "退出房间失败")
+                        # The ACK only confirms departure. Read the result on this same
+                        # authenticated seat before closing, never reuse a pre-leave frame.
+                        try:
+                            view = client.request_delivery_snapshot(session)
+                            if view.get("seat") == config.seat:
+                                self.leave_snapshot = view
+                        except (OSError, RuntimeError, ValueError):
+                            pass  # A lost final frame cannot undo a confirmed departure.
                         self.left_voluntarily.set()
                         return
                     now = monotonic()
@@ -561,6 +577,7 @@ class DeliveryLanConnection:
                     self._stop.wait(max(0.0, _FRAME_S - (monotonic() - now)))
         except (OSError, RuntimeError, ValueError) as exc:
             if not self._stop.is_set():
+                self.reset_required = isinstance(exc, _ResetRequired)
                 self.login_expired |= isinstance(exc, TianmenLoginExpired)
                 self.error = (
                     "统一账号未能绑定这个座位。请核对邀请、账号及房主的账号服务配置。"

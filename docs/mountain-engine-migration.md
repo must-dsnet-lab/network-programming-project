@@ -289,8 +289,10 @@ Start-Process -FilePath $game -ArgumentList @('/Game/Tianmen/Maps/Lvl_TianmenGra
 
 - **同机双窗**　大厅驾驶位选「同机双窗 · A + B」。`DeliverySession` 打开两个 1280 × 800 窗口。每个 `UEPeer` 只接收自己进程的本地数据，核对随机令牌、驾驶位、路线、难度和递增序号。两窗由 `run_ue_dual` 共用一局 60 Hz 模拟。单套键鼠点击窗口或用 Alt + Tab 轮流操作。失焦车辆自动驻车，切回后按 P 松闸。两窗都确认结束后大厅保存一局，关闭一窗会提前结束未完成的本机试驾。
 - **局域网**　大厅登录后在房间页选择「UE5 驾驶室」或「PySide6 轻量版」。UE5 使用单个 2560 × 1600 目标窗口，保留 Qt 房间面板。房主先导出邀请，再进入驾驶。来宾导入邀请。两车准备就绪后才开始计时。UE 进程通过本机 UDP 与 `DeliveryLanUE` 交换输入和显示数据，沿用 `DeliveryLanConnection` 的账号票据、TLS 管理和签名 UDP 驾驶通道。局域网内只有房主运行车辆和会车裁决。插值只改变画面，客户端不另存本机成绩。
-- **恢复和退出**　失焦或数据过期时清理油门和待发按键，断线后在房间面板手动重连原席位。主动退席按原规则由 AI 接手，已结算的局不再交还控制。联机以房主上报的中央记录为准。失去连接与主动离开分开处理。
-- **移动端**　用 `examples/android_tianmen_preflight/build.ps1 -Guest` 生成 ARM64 0.3.4（版本码 7），延用原安卓触屏画面。两端使用当前工作区同一套车辆尺寸和道路裁决。0.3.3 当房主时仍使用旧几何。以新版做互换测试。先在电脑用当前局域网地址运行[账号服务](final-mountain-transport-scenario.md#tianmen-central-accounts)，双方使用相同服务配置和各自账号。房间邀请仅交给对应玩家。
+- **恢复和退出**　失焦或数据过期时清理油门和待发按键。UE5 驾驶室、第三人称和全图按提示操作。普通重试用 R，触发保护停车后确认安全再用 Enter 明确复位。失焦、正在重连和正常驾驶时不能触发这两项操作。复位后仍需手动解除驻车。房主断网时先恢复原局域网和 IPv4。需要重新登录时用 Alt + Tab 回房间面板。原有 Qt 控件仍可用。
+- **临时退席**　Esc 淡出后由大厅向房主请求退席。未得到确认时不声称 AI 已接管。保持同一大厅运行，用原账号进入「局域网联机」，房主点「返回我的房间」，来宾点「返回上次房间」。保留该房间的画面选项和原驾驶位，不复用复位选择。来宾的上次邀请仅留在本进程内，按钮不保证远端房间仍在运行。重开大厅、换账号服务或另建房间后，来宾按原流程加入。
+- **记录**　用「我的联机记录 → 刷新」查看房主上报的中央结果。最后主动退席的人收到最终快照时显示失败原因，先离开的一方可刷新记录。断线时提前关闭未结算的房间只留下中止记录。正常运输完成后退席保留原成绩，联机局不重复写入本机历史。
+- **移动端**　用 `examples/android_tianmen_preflight/build.ps1 -Guest` 生成 ARM64 0.3.5（版本码 8），保留原安卓触屏画面，增加主动退席后的处理结果提示。0.3.4 仍可联机。两端使用当前工作区同一套车辆尺寸和道路裁决。0.3.3 当房主时仍使用旧几何。以新版做互换测试。先在电脑用当前局域网地址运行[账号服务](final-mountain-transport-scenario.md#tianmen-central-accounts)，双方使用相同服务配置和各自账号。房间邀请仅交给对应玩家。
 
 #### 重跑与证据
 
@@ -316,6 +318,16 @@ python -X utf8 -B -m unittest discover -s tests -t . -v
 双窗 DX12 在 RTX 4060 Laptop 8 GiB 上离屏加速回放，每窗 1280 × 800。`PairRender` 同一轮中，A 帧时间 P50/P95 为 21.01/68.94 ms，B 为 21.53/70.63 ms。每 500 ms 采样一次整卡显存，峰值 6239 MiB，包含其他进程。最后一次 `StageOne` 的 A 为 18.17/58.75 ms，B 为 20.38/67.65 ms。两窗日志未见 VSM 标记队列溢出。帧时间仍有波动，不能据此认定手驾稳定 60 FPS。保留单窗原生分辨率复验。
 
 本机 `D:/RoverUE5/Checks/Stage17/Evidence` 中的 `StageOne`、`MixedRender.log`、`PairRender/gpu.csv`、`dual-switched.log`、`android-034-verified.log`、`automation.log`、`unit-full.log` 和 `unit-final.log` 可复查。Win64 自动化 17 项通过。Python 离屏回归报告 1113 项、4 项跳过，换原生桌面 Qt 并提供可选 cryptography 后，安卓证书和 OpenGL 专项共 9 项通过。 补充结算和断线同时到达的测试后，驾驶、房间、界面与安卓联机专项 110 项通过。
+
+#### 1.7 返场与平顺性修正
+
+2026-12-15，以 `c637e1d` 为基线。电脑端从原 Stage17 入口重开大厅。局域网仍由房主裁决，UE 收到的队友状态可区分断线、控制中断、主动退席、AI 接手和普通驻车。断线后任务屏短暂出现断续信号，随后保留按键提示，停止显示过期的会车信息。UE 仅传递操作意图，Qt 验证登录态、席位和房间，服务端确认后才恢复控制。
+
+房主每 20 毫秒推进，50 毫秒收一次状态时，常见相邻模拟间隔为 40 和 60 毫秒。原来的画面每次收包都重新插值。新版为两辆车各保留一小段姿态序列，用连续时钟播放，目标余量约 30 毫秒。清除停车、断线、跳变和结算前的旧姿态，车轮按显示位移滚动。没有外推车辆或改动驾驶速度。模拟匀速 5 米/秒、20 Hz 到包、最高 12 毫秒抖动和 60 Hz 采样时，第 2–6 秒的显示速度范围为 4.974–5.015 米/秒。这个数字不代表渲染帧率。
+
+本轮本机证据在 `Stage17/Evidence/Rejoin`。按上面的两条联调命令复跑，输出目录分别用 `joint-final`、`mixed-final`。双窗与移动端通信回环 3 项、UE5 与轻量版互换驾驶位 2 项、UE 自动化 17 项通过。混合联调向测试进程模拟 R 和 Enter 按键，分别断开连接和停发控制，检查原进程恢复及两端驻车。安卓触屏、实际切网和实驾体感仍需按[联合验收清单](tianmen-ue5-acceptance.md#drive-17)复验。双窗加速回放的帧时间 P95 分别为 59.88 和 65.98 毫秒，仍有波动。
+
+Python 3.12.10、PySide6 6.12.0，`python -X utf8 -B -m unittest discover -s tests -t . -v` 独立重跑报告 1140 项、4 跳过、无失败（`unit-isolated.log`）。在原生 Qt 和可选 cryptography 环境补跑 `python -B -X utf8 -m unittest tests.test_android_room_tls tests.test_mountain_gpu_renderer -v`，9 项通过。在并行工作期间，一次全量运行中 `test_delivery_requires_a_valid_udp_command_and_serves_cargo_through_the_seat_owner` 触发了 `fault_latched`。该用例独跑 6 次通过。保留原保护阈值，并保留 `unit-rejoin.log` 和 `udp-6.log` 供排查。Android 0.3.5 已核对包名、ARM64、版本码和签名。签名证书与 0.3.4 相同，设备覆盖安装另验。
 
 <a id="ue5-stage-results"></a>
 

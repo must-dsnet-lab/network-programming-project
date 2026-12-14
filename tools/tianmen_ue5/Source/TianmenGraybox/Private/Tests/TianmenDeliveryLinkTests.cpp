@@ -151,6 +151,13 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Pair.Send(0, 0, true, 0, true, 1, TEXT(""), false);
     Reply(*Server, WithStatus(TEXT("")).Replace(TEXT("\"seq\":1"), TEXT("\"seq\":2")));
     TestTrue(TEXT("Live seat can drive"), Pair.Receive(Frame) && !Frame.InputBlocked());
+    Pair.Send(0, 0, true, 0, true, 1, TEXT(""), false);
+    const FString Recovery = WithStatus(TEXT("reset_required")).Replace(TEXT("\"seq\":1"), TEXT("\"seq\":3,\"peer\":\"offline\""));
+    Reply(*Server, Recovery.Replace(TEXT("offline"), TEXT("unknown")));
+    TestFalse(TEXT("Invalid peer status rejected"), Pair.Receive(Frame));
+    Reply(*Server, Recovery);
+    TestTrue(TEXT("Reset prompt keeps seat blocked"), Pair.Receive(Frame) && Frame.InputBlocked());
+    TestEqual(TEXT("Peer status independent of parked pose"), Frame.Peer, FString(TEXT("offline")));
     return true;
 }
 #endif

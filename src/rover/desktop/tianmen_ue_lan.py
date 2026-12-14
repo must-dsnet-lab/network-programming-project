@@ -1,5 +1,6 @@
 """Bridge one UE window to an existing authoritative Tianmen LAN seat."""
 
+from collections import deque
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
@@ -7,8 +8,55 @@ from time import monotonic, sleep
 from rover.core.mountain_traffic import MountainTrafficSimulation, TrafficVehicle, TruckId
 from rover.core.tianmen_ue_session import UEPedals, estimate_steer, ue_snapshot
 from rover.desktop.mountain_lan_client import DeliveryLanConnection
-from rover.desktop.tianmen_ue_peer import UEPeer
-from rover.desktop.tianmen_ue_process import _PAUSE, _display_pose
+from rover.desktop.tianmen_ue_peer import ROOM_KEYS, UEPeer
+from rover.desktop.tianmen_ue_process import _PAUSE, _blend_pose, _pose_delta
+
+
+class _LanMotion:
+    """One chassis' playback clock. A correction on one seat must not jerk the other."""
+
+    def __init__(self) -> None:
+        self.steps: deque[tuple[float, float, dict, tuple[float, ...]]] = deque(maxlen=12)
+        self.cursor = self.last = self.interval = 0.0
+        self.rate = 1.0
+
+    def _advance(self, now: float) -> None:
+        # Never predict beyond the last received pose, even through a packet gap.
+        self.cursor = min(self.steps[-1][1], self.cursor + max(0, now - self.last) * self.rate)
+        self.last = now
+        while len(self.steps) > 1 and self.steps[0][1] <= self.cursor:
+            self.steps.popleft()
+
+    def push(self, before: dict, current: dict, start: float, end: float, now: float) -> None:
+        dt = end - start
+        delta = _pose_delta(before, current, dt)
+        if dt == 0 and delta is not None and not any(delta):
+            return
+        if delta is None or not 0 < dt <= _PAUSE:
+            self.steps.clear()
+            return
+        if not self.steps:
+            self.cursor, self.last, self.interval, self.rate = start, now, dt, 1.0
+        else:
+            self._advance(now)
+            # The 20 ms host clock and 50 ms polls alternate 40/60 ms steps.
+            # Keep one typical interval plus a small jitter reserve. Correct drift
+            # gradually instead of restarting interpolation at every receipt.
+            self.interval += .1 * (dt - self.interval)
+            error = end - self.cursor - (self.interval + .03)
+            target = 1 + max(-.08, min(.08, 2 * error))
+            self.rate += .2 * (target - self.rate)
+        self.steps.append((start, end, before, delta))
+
+    def sample(self, live: dict, now: float) -> dict:
+        if not self.steps:
+            return live
+        self._advance(now)
+        if self.cursor >= self.steps[-1][1]:
+            return live
+        start, end, before, delta = self.steps[0]
+        fraction = max(0, (self.cursor - start) / (end - start))
+        return _blend_pose(before, delta, fraction, live)
 
 
 class DeliveryLanUE:
@@ -35,9 +83,11 @@ class DeliveryLanUE:
         self._worker = Thread(target=self._run, name=f"tianmen-ue-lan-{player}", daemon=True)
         self._connection: DeliveryLanConnection | None = None
         self._status = "waiting"
+        self._peer_state = ""
+        self._room_action: str | None = None
         self._drain_pending = False
         self._frame: dict | None = None
-        self._previous: dict | None = None
+        self._motion = {key: _LanMotion() for key in ("a", "b")}
         self._received_at = 0.0
         self._vehicle: TrafficVehicle | None = None
         self._teammate: TrafficVehicle | None = None
@@ -65,10 +115,27 @@ class DeliveryLanUE:
         # A quick disconnect and resume can both fit between two UE polls.
         # Consume the pending packet even if UE never saw the paused status.
         self._drain_pending |= not self._status
+        if status != self._status:
+            self._room_action = None
         self._brake()
         self._status = status
-        self._previous = None
+        for motion in self._motion.values():
+            motion.steps.clear()
         self._connection = None
+
+    def set_peer_state(self, state: str) -> None:
+        with self._lock:
+            self._peer_state = state
+
+    def set_room_prompt(self, status: str) -> None:
+        with self._lock:
+            if self._status != status and not (self._frame and self._frame["done"]):
+                self._suspend(status)
+
+    def take_room_action(self) -> str | None:
+        with self._lock:
+            action, self._room_action = self._room_action, None
+            return action
 
     def pause(self) -> None:
         """Hold the last authoritative pose until Qt supplies a fresh frame."""
@@ -98,12 +165,12 @@ class DeliveryLanUE:
             terminal = simulation.delivery_result is not None
             if terminal:
                 self._brake()
-            self._previous = None
-            if (self._frame and self._teammate and not terminal and not status and not self._status
-                    and now - self._received_at <= _PAUSE):
-                dt = simulation.elapsed_s - self._frame["elapsed_s"]
+            previous = self._frame
+            if terminal or status or self._status or now - self._received_at > _PAUSE:
+                previous = None
+            if previous and self._teammate:
+                dt = simulation.elapsed_s - previous["elapsed_s"]
                 if 0 < dt <= _PAUSE:
-                    self._previous = self._frame
                     other_steer = estimate_steer(self._teammate.truck, teammate.truck, dt)
 
             self._connection = connection
@@ -112,17 +179,20 @@ class DeliveryLanUE:
             self._vehicle = simulation.vehicle(self._player)
             self._teammate = teammate
             self._frame = ue_snapshot(simulation, {self._player: self._steer, self._other: other_steer})
+            for key, motion in self._motion.items():
+                if previous is None:
+                    motion.steps.clear()
+                else:
+                    motion.push(previous[key], self._frame[key], previous["elapsed_s"], self._frame["elapsed_s"], now)
 
     def _display(self, now: float) -> dict:
         assert self._frame is not None
         current = self._frame.copy()
-        if self._previous is not None:
-            dt = current["elapsed_s"] - self._previous["elapsed_s"]
-            fraction = min(1.0, (now - self._received_at) / dt)
-            for key in ("a", "b"):
-                current[key] = _display_pose(self._previous[key], current[key], fraction, dt)
+        for key, motion in self._motion.items():
+            current[key] = motion.sample(current[key], now)
         role = self._player.lower()
         current[role] = dict(current[role], steer=self._steer)
+        current["peer"] = self._peer_state if not current["done"] else ""
         return current
 
     def _exchange(self, msg: dict | None, *, stale: bool = False) -> tuple[dict, str] | None:
@@ -136,6 +206,9 @@ class DeliveryLanUE:
             self._suspend()
         if stale or self._drain_pending or (msg is not None and not msg["focused"]):
             self._brake()
+        elif msg is not None and msg["action"] in ROOM_KEYS.values():
+            if not terminal and msg["action"] == ROOM_KEYS.get(self._status):
+                self._room_action = msg["action"]
         elif msg is not None and not self._status and not terminal and link is not None:
             assert self._vehicle is not None
             dt = 1 / 60 if self._control_at is None else min(.1, now - self._control_at)
