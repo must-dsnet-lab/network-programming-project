@@ -107,9 +107,14 @@ class HostPauseTests(unittest.TestCase):
     def test_guest_timeout_before_host_pause_requires_only_the_guest_to_reset(self):
         for owner, peer in (("A", "B"), ("B", "A")):
             with self.subTest(owner=owner):
-                self._check_guest_timeout_then_host_loss(owner, peer)
+                self._check_guest_timeout_then_host_return(owner, peer, leave=False)
 
-    def _check_guest_timeout_then_host_loss(self, owner, peer):
+    def test_host_can_reclaim_parked_ai_while_guest_is_still_disconnected(self):
+        for owner, peer in (("A", "B"), ("B", "A")):
+            with self.subTest(owner=owner):
+                self._check_guest_timeout_then_host_return(owner, peer, leave=True)
+
+    def _check_guest_timeout_then_host_return(self, owner, peer, *, leave):
         online = Event()
         online.set()
         host = "127.0.0.1"
@@ -142,7 +147,8 @@ class HostPauseTests(unittest.TestCase):
                     self.assertLess(monotonic(), deadline, view)
 
             old = stack.enter_context(ExitStack())
-            local, guest = connect(owner, old), connect(peer, stack)
+            peer_stack = stack.enter_context(ExitStack())
+            local, guest = connect(owner, old), connect(peer, peer_stack)
             for player in (local, guest):
                 player.acquire()
                 player.enable()
@@ -156,6 +162,37 @@ class HostPauseTests(unittest.TestCase):
             self.assertTrue(lost["state"]["vehicles"][peer]["parking_brake"])
             self.assertGreater(lost["state"]["vehicles"][owner]["truck"]["speed_mps"], 0)
             self.assertIsNone(lost["pause_reason"])
+            if leave:
+                peer_stack.close()
+                wait_for(local, lambda v: not v["controls"][peer]["connected"], local)
+                self.assertTrue(local.client.request_delivery_leave(local.session)["accepted"])
+                parked = wait_for(local, lambda v: v["pause_reason"] == "drivers_disconnected")
+                self.assertTrue(parked["controls"][owner]["ai"])
+                self.assertIsNone(parked["state"]["result"])
+                old.close()
+                returned = connect(owner, stack)
+                client, session = returned.client, returned.session
+                self.assertEqual(client.request_delivery_snapshot(session)["state"], parked["state"])
+                self.assertEqual(client.acquire_authority(session)["reason"], "seat_left")
+                handback = client.request_delivery_resume(session, reset_fault=False)
+                self.assertTrue(handback["accepted"])
+                returned.generation = handback["generation"]
+                returned.renewed_at_s = monotonic()
+                self.assertEqual(client.reset_control(session)["reason"], "fault_not_latched")
+                returned.enable()
+                resumed = wait_for(returned, lambda v: v["pause_reason"] is None, returned)
+                self.assertGreater(resumed["state"]["elapsed_s"], parked["state"]["elapsed_s"])
+                self.assertTrue(resumed["controls"][owner]["receiving"])
+                self.assertFalse(resumed["controls"][owner]["ai"])
+                self.assertTrue(resumed["state"]["vehicles"][owner]["parking_brake"])
+                self.assertFalse(resumed["controls"][peer]["connected"])
+                self.assertTrue(resumed["controls"][peer]["fault_latched"])
+                self.assertEqual(client.request_delivery_action(session, "park")["outcome"], "released")
+                moving = wait_for(
+                    returned, lambda v: v["state"]["vehicles"][owner]["truck"]["speed_mps"] > 0.1, returned,
+                )
+                self.assertEqual(moving["state"]["vehicles"][peer], parked["state"]["vehicles"][peer])
+                return
             online.clear()
             paused = wait_for(local, lambda v: v["pause_reason"] == "host_network_unavailable")
             for vehicle in paused["state"]["vehicles"].values():

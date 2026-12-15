@@ -15,6 +15,7 @@ from time import monotonic, sleep
 from rover.protocol.expert_management_codec import decode_expert_management, encode_expert_management
 from rover.protocol.tianmen_accounts import (
     DEFAULT_ACCOUNT_PORT,
+    LOGIN_LIFETIME_S,
     TianmenAccountError,
     TianmenAccountProfile,
     is_seat_ticket_value,
@@ -28,7 +29,6 @@ from rover.vehicle.tianmen_room_archive import TianmenRoomArchive
 
 _TICKET_LIFETIME_S = 30.0
 _MAX_TICKETS = 512
-_LOGIN_LIFETIME_S = 4 * 60 * 60
 _MAX_LOGINS = 512
 _FIELDS = {"type", "version", "request_id"}
 _ARCHIVE_REQUESTS = {"open_tianmen_room", "record_tianmen_room_event", "list_tianmen_player_matches"}
@@ -80,7 +80,7 @@ class _LoginSessions:
             if len(self._active) >= _MAX_LOGINS:
                 return None
             token = token_hex(32)
-            self._active[token] = (username, now + _LOGIN_LIFETIME_S)
+            self._active[token] = (username, now + LOGIN_LIFETIME_S)
             return token
 
     def lookup(self, token: object) -> str | None:

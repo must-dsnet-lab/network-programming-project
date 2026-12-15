@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from random import randrange
 import socket
+import ssl
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 import unittest
@@ -15,7 +16,7 @@ from rover.desktop.secure_connection import connect_expert_management
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
 from rover.protocol.control_codec import ControlCommand
-from rover.protocol.tianmen_accounts import TianmenAccountProfile
+from rover.protocol.tianmen_accounts import TianmenAccountProfile, TianmenLoginExpired
 from rover.transport.udp_transport import send_expert_control_command
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.tianmen_accounts import tianmen_account_listener
@@ -134,6 +135,73 @@ class TestMountainLanRoom(unittest.TestCase):
         room.close(wait=True)
         self.assertFalse(room.can_resume)
         provision.assert_not_called()
+
+    def test_local_host_only_can_reenter_its_authorized_seat_during_account_outage(self):
+        with TemporaryDirectory(prefix="rover-host-reentry-") as directory, ExitStack() as resources:
+            root = Path(directory)
+            certs = ensure_vehicle_certificate(root / "central", _HOST)
+            endpoint = resources.enter_context(tianmen_account_listener(certs, (_HOST, 0), root / "accounts.sqlite3"))
+            profile = TianmenAccountProfile(*endpoint, (certs / "ca.pem").read_text(encoding="ascii"))
+            register_tianmen_account(profile, "alice", "alice-test-password")
+            login = login_tianmen_account(profile, "alice", "alice-test-password")
+            config = DeliveryLanConfig(_HOST, _available_base_port(), "A", None, "owner", accounts=profile,
+                                       username="alice", login=login)
+            host = DeliveryLanConnection(config, DeliveryLanHost("short", "normal", root / "room", "guest"))
+            resources.callback(host.room.close, wait=True)
+            resources.callback(host.close, wait=True, keep_room=True)
+            host.start()
+            self._wait_for(host, lambda view: view["controls"]["A"]["driver_name"] == "alice")
+            host.close(wait=True, keep_room=True)
+            returning = replace(config, ca_file=host.ca_file)
+
+            def attempt(candidate, room=host.room):
+                conn = DeliveryLanConnection(candidate, returning_room=room)
+                resources.callback(conn.close, wait=True)
+                conn.start()
+                return conn
+
+            def rejected(candidate, room=host.room):
+                conn = attempt(candidate, room)
+                self.assertTrue(conn.done.wait(4))
+                self.assertIsNotNone(conn.error)
+                self.assertFalse(conn.reset_required)
+                return conn
+
+            exchange = "rover.desktop.tianmen_account_client._verified_tls_socket"
+            with patch(exchange, side_effect=ssl.SSLCertVerificationError()):
+                self.assertIn("TLS", rejected(returning).error)
+            room = host.room
+            ticket = room._local_return_ticket(returning, login, _HOST)
+            self.assertIsNotNone(ticket)
+            self.assertIsNone(room._redeem_local_return("B", "guest", ticket))
+            self.assertEqual(room._redeem_local_return("A", "owner", ticket), "alice")
+            self.assertIsNone(room._redeem_local_return("A", "owner", ticket))
+            with patch("rover.desktop.mountain_lan_client.monotonic", return_value=login.local_deadline):
+                self.assertIsNone(room._local_return_ticket(returning, login, _HOST))
+            with patch(exchange, side_effect=ConnectionRefusedError()):
+                rejected(returning, None)
+                rejected(replace(returning, seat="B", credential="guest"))
+                rejected(replace(returning, credential="different"))
+                rejected(replace(returning, login=replace(login, token="0" * 64)))
+                rejected(replace(returning, base_port=config.base_port + 1))
+                conn = attempt(returning)
+                conn.activate_input()
+                frame = self._wait_for(conn, lambda view: view["controls"]["A"]["receiving"])
+                self.assertEqual(frame["controls"]["A"]["driver_name"], "alice")
+                self.assertFalse(conn.config.reset_fault)
+                conn.close(wait=True)
+            with patch("rover.desktop.mountain_lan_client.issue_login_seat_ticket",
+                       side_effect=TianmenLoginExpired("登录已失效")):
+                self.assertTrue(rejected(returning).login_expired)
+            with patch(exchange, side_effect=ConnectionRefusedError()):
+                rejected(returning)
+            refreshed = replace(returning, login=login_tianmen_account(profile, "alice", "alice-test-password"))
+            online = attempt(refreshed)
+            self._wait_for(online, lambda view: view["controls"]["A"]["driver_name"] == "alice")
+            online.close(wait=True)
+            with patch(exchange, side_effect=ConnectionRefusedError()):
+                rejected(returning)
+                self._wait_for(attempt(refreshed), lambda view: view["controls"]["A"]["driver_name"] == "alice")
 
     def test_central_accounts_join_named_seats_and_publish_the_result_for_both_players(self):
         with TemporaryDirectory(prefix="rover-room-accounts-") as directory, ExitStack() as resources:

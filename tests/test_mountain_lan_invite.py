@@ -17,10 +17,12 @@ class TestDeliveryRoomInvite(unittest.TestCase):
             wanted.save(path)
             loaded = DeliveryRoomInvite.load(path)
             self.assertEqual(wanted, loaded)
-            config = loaded.connection_config(reset_fault=True)
+            config = loaded.connection_config()
             self.assertEqual(config.management_address, ("192.168.0.12", 19478))
             self.assertEqual(config.ca_pem, _CA)
-            self.assertTrue(config.reset_fault)
+            self.assertFalse(config.reset_fault)
+            with self.assertRaises(TypeError):
+                loaded.connection_config(reset_fault=True)
             self.assertNotIn("private-seat-credential", repr(loaded))
 
     def test_rejects_invalid_seat_and_private_key_material(self):

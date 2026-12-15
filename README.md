@@ -164,7 +164,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 1.5 同机双窗 | [两个 UE5 驾驶位](docs/mountain-engine-migration.md#ue5-shared)共用一局。短途两端装卸后只记一场本机运输。 |
 | 1.6 局域网 | 登录后在「驾驶画面」选择 UE5 或 PySide6，电脑和 Android 平板或手机可互换房主。Android 0.3.4 跟进车辆和道路数据。 |
 | 1.7 恢复与兼容 | UE5 断线按 `R` 重试，保护停车时按提示用 `Enter` 复位。同一大厅中可返回原画面和驾驶位。双方主动退席与中止分开记录，见[联合验收](docs/tianmen-ue5-acceptance.md#drive-17)。 |
-| 2.1 驾驶提示 | [重连与车内反馈](docs/mountain-engine-migration.md#ue5-21)已接入。房主断网或两席同时离线时，双方驻车，运输停表。断线留在原画面，按屏幕提示操作。平板用 Android 0.3.6 复验。 |
+| 2.1 驾驶提示 | [重连与车内反馈](docs/mountain-engine-migration.md#ue5-21)已接入。房主断网或两席同时离线时，双方驻车，运输停表。断线保留驾驶画面，三端都取消自动复位和预选框。平板用 Android 0.3.7 复验本车按需复位与独自返场。 |
 
 配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在大厅先选驾驶位、路线与难度，再点随路线变化的「UE5 …试驾」。A 车满载上山卸货，B 车空载下山装货。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。早期 2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
 

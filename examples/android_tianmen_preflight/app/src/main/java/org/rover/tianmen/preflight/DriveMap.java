@@ -96,7 +96,7 @@ public final class DriveMap extends View {
             paint.setColor(EDGE);
             paint.setTextSize(dp(14));
             paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("等待房主车辆状态", getWidth() / 2f, getHeight() / 2f, paint);
+            canvas.drawText("正在核对本局的账号和驾驶位…", getWidth() / 2f, getHeight() / 2f, paint);
             return;
         }
         originX = own.optDouble("x_m");

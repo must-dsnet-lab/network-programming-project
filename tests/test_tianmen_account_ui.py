@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QTableWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QLineEdit, QTableWidget
 
 from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -281,9 +281,8 @@ class TestTianmenAccountUi(unittest.TestCase):
         session._poll()
 
         self.assertTrue(window.reconnect_button.isVisible())
-        self.assertTrue(window.reconnect_reset.isVisible())
-        self.assertFalse(window.reconnect_button.isEnabled())
-        window.reconnect_reset.setChecked(True)
+        self.assertFalse(window.reconnect_panel.findChildren(QCheckBox))
+        self.assertEqual(window.reconnect_button.text(), "复位并重连")
         self.assertTrue(window.reconnect_button.isEnabled())
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
             window.reconnect_button.click()
@@ -336,10 +335,10 @@ class TestTianmenAccountUi(unittest.TestCase):
         self.assertFalse(session.window.reconnect_button.isEnabled())
         connection.done.set()
         session._poll()
-        self.assertIs(session.window.reconnect_reset.isVisible(), own_fault)
-        if own_fault:
-            self.assertFalse(session.window.reconnect_button.isEnabled())
-            session.window.reconnect_reset.click()
+        self.assertEqual(session.window.reconnect_button.text(), "复位并重连" if own_fault else "重连本局")
+        self.assertNotIn("勾选", str(session.window._room_message()))
+        self.assertFalse(session.window.reconnect_panel.findChildren(QCheckBox))
+        connection.leave.assert_not_called()
         self.assertTrue(session.window.reconnect_button.isEnabled())
 
     def test_host_probe_is_single_flight_and_stale_outage_is_rechecked_on_recovery(self):
@@ -405,6 +404,7 @@ class TestTianmenAccountUi(unittest.TestCase):
             window.reconnect_button.click()
         self.assertIs(session.window, window)
         self.assertEqual(connect.call_args.args[0].ca_file, room.ca_file)
+        self.assertIs(connect.call_args.kwargs["returning_room"], room)
         self.assertEqual(len(connect.call_args.args), 1)  # Reuse the room and its listener.
         connect.return_value.config = connect.call_args.args[0]
         connect.return_value.room = None

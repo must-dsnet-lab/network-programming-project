@@ -18,8 +18,8 @@ android {
         applicationId = guestBuild ? 'org.rover.tianmen.delivery' : 'org.rover.tianmen.preflight'
         minSdk = 24
         targetSdk = 36
-        versionCode = guestBuild ? 9 : 1
-        versionName = guestBuild ? '0.3.6' : '0.1.0'
+        versionCode = guestBuild ? 10 : 1
+        versionName = guestBuild ? '0.3.7' : '0.1.0'
         manifestPlaceholders = [
             roverTitle: guestBuild ? '天门山运输' : '天门山安卓预检',
             roverLauncher: guestBuild ? 'org.rover.tianmen.preflight.GuestActivity' : 'org.rover.tianmen.preflight.MainActivity',

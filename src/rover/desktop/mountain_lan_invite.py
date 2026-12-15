@@ -46,9 +46,9 @@ class DeliveryRoomInvite:
         except ValueError as exc:
             raise ValueError("邀请中的公开 CA 证书无效。") from exc
 
-    def connection_config(self, *, reset_fault: bool = False) -> DeliveryLanConfig:
+    def connection_config(self) -> DeliveryLanConfig:
         return DeliveryLanConfig(self.host, self.base_port, self.seat, None, self.credential,
-                                 reset_fault=reset_fault, ca_pem=self.ca_pem)
+                                 ca_pem=self.ca_pem)
 
     def save(self, path: Path) -> None:
         payload = {

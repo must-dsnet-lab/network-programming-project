@@ -17,7 +17,7 @@ from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
-from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile
+from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile, TianmenLoginExpired
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.tianmen_accounts import tianmen_account_listener
 from tests.test_mountain_lan_room import _available_base_port
@@ -72,6 +72,64 @@ class AndroidTianmenGuestTest(TestCase):
         self.assertFalse(state["reset_required"])
         self.assertNotIn("departure_title", state)
 
+    def test_recovery_is_in_cab_has_one_manual_action_and_never_leaves_or_resets_on_its_own(self):
+        guest = self.guest()
+        config = DeliveryLanConfig(_HOST, 19477, "B", Path("test-ca.pem"), "driver")
+        guest._invite = Mock(seat="B")
+        guest._invite.connection_config.return_value = config
+        guest._profile = Mock()
+        guest._login = Mock(username="guest")
+        connection = Mock(done=Event(), feedback=Queue(), login_expired=False, config=config,
+                          left_voluntarily=Event(), error=None)
+        connection.consume_snapshot.return_value = None
+        guest._start(connection, "connecting")
+        guest._status = "joined"
+        guest.set_lan_available(False)
+        offline = loads(guest.state())
+        self.assertTrue(offline["recovery_active"])
+        self.assertFalse(offline["recovery_ready"])
+        self.assertFalse(loads(guest.reconnect())["ok"])
+        connection.done.set()
+        guest.set_lan_available(True)
+        ready = loads(guest.state())
+        self.assertTrue(ready["recovery_ready"])
+        self.assertFalse(ready["reset_required"])
+        self.assertFalse(loads(guest.reconnect(True))["ok"])
+        self.assertFalse(loads(guest.join(True))["ok"])
+        connection.leave.assert_not_called()
+        with patch.dict(guest._start.__globals__, DeliveryLanConnection=Mock()) as registry:
+            create = registry["DeliveryLanConnection"]
+            retry = create.return_value
+            retry.done = Event()
+            retry.feedback = Queue()
+            retry.left_voluntarily = Event()
+            retry.consume_snapshot.return_value = None
+            retry.login_expired = False
+            retry.reset_required = True
+            retry.error = "本车保护停车"
+            self.assertTrue(loads(guest.reconnect())["ok"])
+            self.assertFalse(create.call_args.args[0].reset_fault)
+            self.assertFalse(loads(guest.reconnect())["ok"])
+            self.assertFalse(loads(guest.state())["recovery_ready"])
+            retry.done.set()
+            locked = loads(guest.state())
+            self.assertTrue(locked["reset_required"])
+            self.assertIn("复位并重连", locked["message"])
+            self.assertFalse(loads(guest.reconnect(False))["ok"])
+            self.assertTrue(loads(guest.reconnect(True))["ok"])
+            self.assertTrue(create.call_args.args[0].reset_fault)
+            retry.reset_required = False
+            retry.login_expired = True
+            retry.error = "登录已过期"
+            expired = loads(guest.state())
+            self.assertTrue(expired["recovery_active"])
+            self.assertFalse(expired["recovery_ready"])
+            self.assertFalse(expired["reset_required"])
+            self.assertFalse(loads(guest.reconnect(True))["ok"])
+            self.assertNotIn("username", expired)
+            retry.leave.assert_not_called()
+            self.assertEqual(create.call_count, 2)
+
     def test_pause_and_failed_rejoin_only_offer_reset_for_confirmed_own_lock(self):
         for reason in ("host_network_unavailable", "paused_error", "unknown", "fault_latched"):
             with self.subTest(reason=reason):
@@ -90,9 +148,30 @@ class AndroidTianmenGuestTest(TestCase):
                 self.assertEqual(state["reset_required"], reason == "fault_latched")
                 if reason != "unknown":
                     self.assertTrue(state["guest_reconnect_ready"])
-                    self.assertIn("显式复位" if reason == "fault_latched" else "房间已暂停", state["message"])
+                    self.assertIn("复位并重连" if reason == "fault_latched" else "房间已暂停", state["message"])
                 self.assertNotIn("departure_title", state)
                 connection.activate_input.assert_not_called()
+
+    def test_dismissing_a_broken_link_does_not_leave_and_new_invitation_cannot_inherit_consent(self):
+        guest = self.guest()
+        guest._invite = Mock(seat="B")
+        guest._profile, guest._login = Mock(), Mock(username="driver")
+        connection = Mock(done=Event(), feedback=Queue(), login_expired=False,
+                          left_voluntarily=Event(), reset_required=True, error="保护停车")
+        connection.consume_snapshot.return_value = None
+        guest._start(connection, "connecting")
+        connection.done.set()
+        self.assertTrue(loads(guest.state())["reset_required"])
+        self.assertTrue(loads(guest.dismiss_recovery())["ok"])
+        connection.leave.assert_not_called()
+        self.assertTrue(loads(guest.state())["reset_required"])
+        with patch.object(guest, "_load", return_value=Mock(seat="A", host=_HOST)):
+            self.assertTrue(loads(guest.invite("{}"))["ok"])
+        fresh = loads(guest.state())
+        self.assertFalse(fresh["recovery_active"])
+        self.assertFalse(fresh["reset_required"])
+        self.assertFalse(loads(guest.reconnect(True))["ok"])
+        self.assertFalse(loads(guest.join(True))["ok"])
 
     def test_leave_without_a_usable_final_frame_never_promises_ai_or_settlement(self):
         guest = self.guest()
@@ -139,7 +218,7 @@ class AndroidTianmenGuestTest(TestCase):
         state = loads(guest.state())
         self.assertTrue(state["guest_reconnect_ready"])
         self.assertTrue(state["reset_required"])
-        self.assertIn("显式复位", state["message"])
+        self.assertIn("复位并重连", state["message"])
 
     def test_guest_requires_explicit_reconnect_for_a_latch_after_receiving_control(self):
         guest = self.guest()
@@ -177,7 +256,7 @@ class AndroidTianmenGuestTest(TestCase):
         self.assertEqual(disconnected["status"], "closed")
         self.assertTrue(disconnected["guest_reconnect"])
         self.assertTrue(disconnected["reset_required"])
-        self.assertIn("显式复位", disconnected["message"])
+        self.assertIn("复位并重连", disconnected["message"])
         connection.close.assert_called_once_with(keep_room=False)
         connection.leave.assert_not_called()
         connection.done.set()
@@ -186,7 +265,7 @@ class AndroidTianmenGuestTest(TestCase):
         guest.set_lan_available(True)
         restored = loads(guest.state())
         self.assertTrue(restored["reset_required"])
-        self.assertIn("显式复位", restored["message"])
+        self.assertIn("复位并重连", restored["message"])
 
         reconnect = connection_with(snapshot(own_latched=True), snapshot(own_receiving=True))
         guest._start(reconnect, "reconnecting")
@@ -329,8 +408,16 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertTrue(interrupted["controls"]["A"]["receiving"])
             self.assertTrue(loads(guest.set_lan_available(True))["ok"])
             self.wait_for(state, lambda value: value["guest_reconnect_ready"])
-            self.assertTrue(loads(guest.join(True))["ok"])
-            self.wait_for(state, lambda value: value.get("view", {}).get("controls", {}).get("B", {}).get("receiving"))
+            self.assertFalse(loads(guest.reconnect(True))["ok"])
+            self.assertTrue(loads(guest.reconnect())["ok"])
+            recovered = self.wait_for(state, lambda value: not value["recovery_active"] or value["reset_required"])
+            if recovered["reset_required"]:
+                self.assertTrue(loads(guest.reconnect(True))["ok"])
+            recovered = self.wait_for(state, lambda value: (
+                value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
+            ))
+            self.assertFalse(recovered["recovery_active"])
+            self.assertTrue(recovered["view"]["state"]["vehicles"]["B"]["parking_brake"])
 
             self.assertTrue(loads(guest.leave())["ok"])
             left = self.wait_for(state, lambda value: value["status"] == "closed")
@@ -398,8 +485,9 @@ class AndroidTianmenGuestTest(TestCase):
             left = self.wait_for(state, lambda value: value["status"] == "closed" and value["host_returnable"])
             self.assertIn("AI 已接管 B 车", left["message"])
             self.wait_for(windows.consume_snapshot, lambda view: view["controls"]["B"]["ai"])
+            self.assertFalse(loads(host.return_to_host(True))["ok"])
             with patch("rover.desktop.mountain_lan_client.issue_login_seat_ticket",
-                       side_effect=TianmenAccountError("test account service unavailable")):
+                       side_effect=TianmenAccountError("test account explicitly denied")):
                 self.assertTrue(loads(host.return_to_host(False))["ok"])
                 failed_return = self.wait_for(state, lambda value: value["status"] == "failed")
                 self.assertTrue(failed_return["host_returnable"])
@@ -415,6 +503,7 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertTrue(loads(host.set_lan_available(False))["ok"])
             offline = self.wait_for(state, lambda value: value.get("host_reconnect", False))
             self.assertTrue(offline["host_active"])
+            self.assertTrue(offline["recovery_active"])
             self.assertFalse(offline["host_returnable"])
             self.assertFalse(offline["reset_required"])
             self.assertIn("房间已暂停", offline["message"])
@@ -424,12 +513,49 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertIn("手动重连", ready["message"])
             self.assertFalse(ready["reset_required"])
             self.assertEqual(loads(host.host_invite())["invitation"], data["invitation"])
-            self.assertTrue(loads(host.return_to_host(False))["ok"])
+            with patch("rover.desktop.mountain_lan_client.issue_login_seat_ticket",
+                       side_effect=TianmenLoginExpired("test login expired")):
+                self.assertTrue(loads(host.reconnect())["ok"])
+                expired = self.wait_for(state, lambda value: value["status"] == "failed")
+            self.assertTrue(expired["recovery_active"])
+            self.assertFalse(expired["recovery_ready"])
+            self.assertNotIn("username", expired)
+            self.assertTrue(loads(host.dismiss_recovery())["ok"])
+            self.assertTrue(loads(host.login("windows", "windows-test-password"))["ok"])
+            self.assertFalse(loads(host.return_to_host())["ok"])
+            self.assertFalse(state()["recovery_ready"])
+            self.assertTrue(loads(host.login("android", "android-test-password"))["ok"])
+            self.assertTrue(state()["recovery_ready"])
+            self.assertTrue(loads(host.reconnect())["ok"])
             restored = self.wait_for(state, lambda value: (
                 value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
             ))
             self.assertTrue(restored["view"]["state"]["vehicles"]["B"]["parking_brake"])
+            self.assertFalse(restored["recovery_active"])
 
+            # The Windows guest also runs the account service. Neither is needed for a
+            # verified local owner to resume the same live room after leaving the cab.
+            self.assertTrue(loads(host.leave())["ok"])
+            self.wait_for(state, lambda value: value["status"] == "closed" and value["host_returnable"])
+            windows.close(wait=True)
+            with patch("rover.desktop.tianmen_account_client._verified_tls_socket",
+                       side_effect=ConnectionRefusedError()):
+                self.assertTrue(loads(host.return_to_host())["ok"])
+                solo = self.wait_for(state, lambda value: (
+                    value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
+                    and not value["view"].get("pause_reason")
+                ))
+                self.assertFalse(solo["view"]["controls"]["A"]["connected"])
+                self.assertFalse(solo["view"]["controls"]["B"]["left"])
+                start = solo["view"]["state"]["vehicles"]["B"]["truck"]["s_m"]
+                self.assertTrue(loads(host.action("park"))["ok"])
+                self.wait_for(state, lambda value: (
+                    value["view"]["state"]["vehicles"]["B"]["truck"]["s_m"] < start - 0.1
+                ), tick=lambda: host.input(0.8, 0.0, 0.0, False))
+            windows = DeliveryLanConnection(replace(invite.connection_config(), accounts=profile, login=guest_login))
+            stack.callback(windows.close, wait=True)
+            windows.start()
+            self.wait_for(windows.consume_snapshot, lambda view: view["controls"]["B"]["receiving"])
             windows.leave()
             self.assertTrue(windows.done.wait(3))
             self.wait_for(state, lambda value: value["view"]["controls"]["A"]["ai"])

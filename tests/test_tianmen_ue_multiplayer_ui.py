@@ -11,7 +11,7 @@ from time import monotonic, sleep
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel
 
 from rover.core.mountain_traffic import DeliveryResult, DeliveryVehicleResult
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -121,7 +121,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.authority.elapsed_s = 2.5
         self.view = {"state": encode_delivery_snapshot(self.authority),
                      "controls": {"A": {"connected": True}, "B": {"connected": True, "receiving": True}}}
-        self.connect.side_effect = lambda config, host=None: Mock(
+        self.connect.side_effect = lambda config, host=None, returning_room=None: Mock(
             room=None, host=host, config=config, done=Event(), left_voluntarily=Event(), feedback=Queue(),
             consume_snapshot=Mock(return_value=self.view),
         )
@@ -143,7 +143,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
             session._check_host_lan()
             self.driver.set_room_prompt.assert_called_with("host_offline")
             self.assertFalse(session.window.reconnect_button.isEnabled())
-            self.assertFalse(session.window.reconnect_reset.isVisible())
+            self.assertEqual(session.window.reconnect_button.text(), "重连本局")
             link.done.set()
             addresses.return_value = [binding]
             session._check_host_lan()
@@ -156,6 +156,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
             self.assertIsNot(session.connection, link)
             self.assertFalse(session.connection.config.reset_fault)
             self.assertIs(session._active_room, room)
+            self.assertIs(self.connect.call_args.kwargs["returning_room"], room)
 
     def test_host_pause_then_both_offline_arms_brakes_and_reuses_live_guest_window(self):
         session = self._lan()
@@ -170,7 +171,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         first.done.set()
         session._poll()
         self.driver.set_room_prompt.assert_called_with("host_retry")
-        self.assertFalse(session.window.reconnect_reset.isVisible())
+        self.assertEqual(session.window.reconnect_button.text(), "重连本局")
         self.driver.take_room_action.return_value = "reconnect"
         session._poll()
         second = session.connection
@@ -199,7 +200,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         first.done.set()
         session._poll()
         self.driver.set_room_prompt.assert_called_with("host_retry")
-        self.assertFalse(session.window.reconnect_reset.isVisible())
+        self.assertEqual(session.window.reconnect_button.text(), "重连本局")
 
     def test_recovery_requires_actual_latch_and_fresh_consent_after_failed_attempt(self):
         session = self._lan()
@@ -212,21 +213,107 @@ class TestUEMultiplayerUI(unittest.TestCase):
         first.done.set()
         session._poll()
         self.driver.set_room_prompt.assert_called_with("reset_required")
-        self.assertTrue(session.window.reconnect_reset.isVisible())
-        self.assertFalse(session.window.reconnect_button.isEnabled())
+        self.assertEqual(session.window.reconnect_button.text(), "复位并重连")
+        self.assertTrue(session.window.reconnect_button.isEnabled())
+        self.assertFalse(session.window.reconnect_panel.findChildren(QCheckBox))
+        self.driver.take_room_action.return_value = "reconnect"
+        session._poll()
+        self.assertIs(session.connection, first)
+        first.leave.assert_not_called()
         self.driver.take_room_action.return_value = "recover"
         session._poll()
         second = session.connection
         self.assertTrue(second.config.reset_fault)
-        self.assertFalse(session.window.reconnect_reset.isChecked())
+        self.assertFalse(session.window.reconnect_button.isEnabled())
         second.consume_snapshot.return_value = None
         second.done.set()
         second.error = "通信超时"
         session._poll()
         self.driver.set_room_prompt.assert_called_with("reconnecting")
-        self.assertFalse(session.window.reconnect_reset.isVisible())
+        self.assertEqual(session.window.reconnect_button.text(), "重连本局")
         session.window.reconnect_button.click()
         self.assertFalse(session.connection.config.reset_fault)
+
+    def test_first_join_drops_preset_and_recovery_cannot_authorize_another_prompt(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(replace(self.config, reset_fault=True))
+        first = session.connection
+        self.assertFalse(first.config.reset_fault)
+        self.view["controls"]["B"].update(receiving=False, fault_latched=True)
+        session._poll()
+        first.done.set()
+        session._poll()
+        self.assertEqual(session.window.room_prompt, "reset_required")
+        self.driver.set_room_prompt.assert_called_with("reset_required")
+        first.activate_input.assert_not_called()
+        self.assertIs(session.connection, first)
+        session._reconnect_current()
+        self.assertIs(session.connection, first)  # Invoking a routine retry never implies consent.
+        session.window.reconnect_button.click()
+        session.window.reconnect_button.click()
+        self.assertEqual(self.connect.call_count, 2)
+        self.assertTrue(session.connection.config.reset_fault)
+
+    def test_host_pause_on_first_frame_retains_the_requested_cab_and_disallows_reset(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        first = session.connection
+        self.view["controls"]["B"].update(receiving=False)
+        self.view["pause_reason"] = "host_network_unavailable"
+        session._poll()
+        first.done.set()
+        session._poll()
+        self.assertIs(session.window.driver, self.driver)
+        self.driver.set_room_prompt.assert_called_with("host_retry")
+        first.activate_input.assert_not_called()
+        first.leave.assert_not_called()
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        self.assertIs(session.connection, first)
+
+    def test_reset_requires_new_confirmation_after_login(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        first.consume_snapshot.return_value = None
+        first.reset_required = True
+        first.done.set()
+        first.error = "本车已保护停车"
+        session._poll()
+        login, session._login = session._login, None
+        session.window.reconnect_button.click()
+        session.login_dialog.login = login
+        session.login_dialog.accept()
+        self.assertIs(session.connection, first)
+        self.assertEqual(session.window.room_prompt, "reset_required")
+        session.window.reconnect_button.click()
+        self.assertIsNot(session.connection, first)
+        self.assertTrue(session.connection.config.reset_fault)
+
+    def test_button_pressed_for_normal_retry_cannot_turn_into_a_reset_on_release(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        first.consume_snapshot.return_value = None
+        first.error = "通信超时"
+        first.done.set()
+        session._poll()
+        button = session.window.reconnect_button
+        self.assertEqual(button.text(), "重连本局")
+        button.pressed.emit()
+        first.reset_required = True
+        session._poll()
+        self.assertEqual(button.text(), "复位并重连")
+        button.clicked.emit()
+        self.assertIs(session.connection, first)
+        button.click()
+        self.assertTrue(session.connection.config.reset_fault)
 
     def test_cab_reconnect_uses_the_same_game_and_only_resets_on_explicit_recovery(self):
         session = self._lan()
@@ -247,7 +334,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.assertFalse(second.config.reset_fault)
         second.consume_snapshot.return_value = None
         second.done.set()
-        second.error = "本车已保护停车。重新加入时可以勾选「重连时显式复位本车」。"
+        second.error = "本车已保护停车。"
         second.reset_required = True
         session._poll()
         self.driver.take_room_action.return_value = "recover"
@@ -265,8 +352,12 @@ class TestUEMultiplayerUI(unittest.TestCase):
         session._poll()
         link = session.connection
         link.done.set()
-        link.error = "通信超时"
+        link.error = None
         session._poll()
+        self.assertTrue(session.window.isVisible())
+        self.assertNotIn("返回大厅", session.window.status.text())
+        self.assertTrue(session.window.reconnect_button.isEnabled())
+        link.leave.assert_not_called()
         self.driver.done.set()
         session._poll()
         self.app.processEvents()
@@ -311,9 +402,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         session._poll()
         self.driver.pause.assert_called()
         self.assertTrue(session.window.reconnect_button.isEnabled())
-        self.assertFalse(session.window.reconnect_reset.isVisible())
-        # A stale check mark cannot authorize a reset on an unconfirmed outage.
-        session.window.reconnect_reset.setChecked(True)
+        self.assertEqual(session.window.reconnect_button.text(), "重连本局")
         session.window.reconnect_button.click()
         second = session.connection
         self.assertIsNot(first, second)

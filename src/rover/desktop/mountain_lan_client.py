@@ -4,9 +4,11 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import errno
+from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
 from queue import Empty, Full, Queue
+from secrets import compare_digest, token_hex
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 import socket
@@ -17,7 +19,9 @@ from rover.core.mountain_traffic import TruckId
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.expert_management_client import ExpertManagementClient
 from rover.desktop.secure_connection import AuthenticationRejected, connect_expert_management
-from rover.desktop.tianmen_account_client import issue_login_seat_ticket, issue_seat_ticket, redeem_seat_ticket
+from rover.desktop.tianmen_account_client import (
+    AccountUnreachable, issue_login_seat_ticket, issue_seat_ticket, redeem_seat_ticket,
+)
 from rover.desktop.tianmen_room_archive_client import RoomArchivePublisher
 from rover.protocol.control_codec import AuthorityGeneration, ControlCommand
 from rover.protocol.tianmen_accounts import (
@@ -229,6 +233,9 @@ class DeliveryLanRoom:
         self._detached = Event()
         self._lan_offline = Event()
         self._lifecycle_lock = Lock()
+        self._owner_name = config.login.username if config.login is not None else None
+        self._owner_session: tuple[str, bytes, float] | None = None
+        self._return_ticket: tuple[str, float] | None = None
         self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
 
     def start(self) -> None:
@@ -249,6 +256,53 @@ class DeliveryLanRoom:
 
     def local_driver_left(self) -> None:
         self._detached.set()
+
+    def _matches_owner(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> bool:
+        return (self.can_resume and self.lan_available and login.username == self._owner_name
+                and address in ("127.0.0.1", self._config.host)
+                and config.management_address == self._config.management_address
+                and config.ca_file == self.ca_file and config.ca_pem is None
+                and config.accounts == self._config.accounts and config.seat == self._config.seat
+                and config.credential == self._config.credential)
+
+    def _remember_owner(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> None:
+        # Refresh only after centrally authenticated entry, never on a local retry.
+        with self._lifecycle_lock:
+            if self._matches_owner(config, login, address):
+                self._owner_session = (login.username, sha256(login.token.encode()).digest(), login.local_deadline)
+                self._return_ticket = None
+
+    def _expire_owner(self, login: TianmenLogin) -> None:
+        with self._lifecycle_lock:
+            if self._owner_session and compare_digest(self._owner_session[1], sha256(login.token.encode()).digest()):
+                self._owner_session = self._return_ticket = None
+
+    def _local_return_ticket(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> str | None:
+        """The Windows guest may also be running the account service. Keep an
+        already authenticated host's seat available on this device during that outage.
+        """
+        with self._lifecycle_lock:
+            if self._owner_session is None or not self._matches_owner(config, login, address):
+                return None
+            name, digest, expiry = self._owner_session
+            now = monotonic()
+            if (login.username != name or not compare_digest(sha256(login.token.encode()).digest(), digest)
+                    or now >= expiry):
+                return None
+            ticket = token_hex(32)
+            self._return_ticket = (ticket, min(expiry, now + 10.0))
+            return ticket
+
+    def _redeem_local_return(self, seat: TruckId, credential: str, ticket: str) -> str | None:
+        with self._lifecycle_lock:
+            if (self._return_ticket is None or self._owner_session is None or seat != self._config.seat
+                    or credential != self._config.credential or not compare_digest(self._return_ticket[0], ticket)):
+                return None
+            _, deadline = self._return_ticket
+            self._return_ticket = None
+            if self.can_resume and self.lan_available and monotonic() < deadline:
+                return self._owner_session[0]
+            return None
 
     def set_lan_available(self, available: bool) -> None:
         if available:
@@ -294,6 +348,9 @@ class DeliveryLanRoom:
 
             def verify_ticket(seat: TruckId, credential: str, ticket: str) -> str | None:
                 assert accounts is not None
+                owner = self._redeem_local_return(seat, credential, ticket)
+                if owner is not None:
+                    return owner
                 try:
                     scope = seat_ticket_scope(seat, credential)
                     return (archive.redeem(seat, ticket, scope) if archive is not None
@@ -333,6 +390,8 @@ class DeliveryLanRoom:
             self.login_expired = isinstance(error, TianmenLoginExpired)
             self.error = _room_error(error)
         finally:
+            with self._lifecycle_lock:
+                self._owner_session = self._return_ticket = None
             if opened and archive is not None:
                 archive.enqueue("closed", {})
                 deadline = monotonic() + 3.0
@@ -352,7 +411,8 @@ class DeliveryLanConnection:
     """Share fresh input and read-only snapshots with a desktop or mobile UI."""
 
     def __init__(self, config: DeliveryLanConfig, host: DeliveryLanHost | None = None,
-                 *, periodic_udp: bool = False, connection_host: str | None = None) -> None:
+                 *, periodic_udp: bool = False, connection_host: str | None = None,
+                 returning_room: DeliveryLanRoom | None = None) -> None:
         if host is None and config.ca_file is None and config.ca_pem is None:
             raise ValueError("请选择房主发来的 CA 证书。")
         if config.accounts is not None and config.login is None and (not config.username or not config.password):
@@ -363,6 +423,7 @@ class DeliveryLanConnection:
         self._login = config.login
         self.config = replace(config, password=None, login=None)
         self._connection_host = connection_host or config.host
+        self._returning_room = returning_room
         self.host = host
         self._periodic_udp = periodic_udp
         self.room = DeliveryLanRoom(config, host) if host is not None else None
@@ -503,14 +564,27 @@ class DeliveryLanConnection:
                     self.ca_file = self.room.ca_file
                     ca_pem = None
                 account_ticket = None
+                verified_room = self.room or self._returning_room
                 if config.accounts is not None:
                     scope = seat_ticket_scope(config.seat, config.credential)
                     if login is not None:
-                        account_ticket = issue_login_seat_ticket(config.accounts, login, scope)
+                        try:
+                            account_ticket = issue_login_seat_ticket(config.accounts, login, scope)
+                        except TianmenLoginExpired:
+                            if self._returning_room is not None:
+                                self._returning_room._expire_owner(login)
+                            raise
+                        except AccountUnreachable:
+                            if self._returning_room is None:
+                                raise
+                            verified_room = None
+                            account_ticket = self._returning_room._local_return_ticket(config, login, self._connection_host)
+                            if account_ticket is None:
+                                raise
                     else:
                         assert config.username is not None and password is not None
                         account_ticket = issue_seat_ticket(config.accounts, config.username, password, scope)
-                del password, login
+                del password
                 if self._stop.is_set():
                     return
                 client = resources.enter_context(connect_expert_management(
@@ -525,6 +599,9 @@ class DeliveryLanConnection:
                     udp.setblocking(False)
                 session = client.open_session()
                 opened_session = True
+                if verified_room is not None and login is not None:
+                    verified_room._remember_owner(replace(config, ca_file=self.ca_file), login, self._connection_host)
+                del login
                 driver = None
                 receiving = False
                 seat_controls = None

@@ -12,6 +12,7 @@ from typing import TypeGuard
 
 
 DEFAULT_ACCOUNT_PORT = 19476
+LOGIN_LIFETIME_S = 4 * 60 * 60
 _MAX_PROFILE_BYTES = 16_384
 _PROFILE_FIELDS = {"version", "host", "port", "ca_pem"}
 
@@ -28,6 +29,7 @@ class TianmenLoginExpired(TianmenAccountError):
 class TianmenLogin:
     username: str
     token: str = field(repr=False)
+    local_deadline: float = field(default=0.0, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

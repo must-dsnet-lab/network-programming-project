@@ -195,15 +195,7 @@ class SharedPackage(unittest.TestCase):
         self.ok(self.android.leave())
         self.wait(lambda: sim.ai_truck == "B")
 
-    def test_android_host(self):
-        self._accounts()
-        # Stage both trucks at their own docks. All cargo actions and settlement still go through the room.
-        scene, sim = build_delivery("short", ai_truck=None)
-        for seat in "AB":
-            vehicle = sim.vehicle(seat)
-            truck = _at_road_point(sim.road.at(sum(sim.destination_zone(seat)) / 2), 0,
-                                   vehicle.truck.dimensions, reverse=seat == "B")
-            sim._vehicles[seat] = replace(vehicle, truck=truck)
+    def _android_host(self, scene, sim):
         from rover.desktop.mountain_lan_client import mountain_remote_server
 
         def loopback(*args, **kwargs):
@@ -217,13 +209,59 @@ class SharedPackage(unittest.TestCase):
         path.write_text(self.ok(self.android.host_invite())["invitation"], encoding="utf-8")
         self._open(DeliveryRoomInvite.load(path).connection_config())
         self.wait(self._ready)
+
+    def test_android_returns_before_windows_guest_or_account_service(self):
+        self._accounts()
+        scene, sim = build_delivery("short", ai_truck=None)
+        self._android_host(scene, sim)
+        window, connection = self.room.window, self.room.connection
+        driver = window.driver
+        connection.close()
+        self.wait(lambda: window.connection_error and not self.mobile["view"]["controls"]["B"]["connected"])
+        with patch("rover.desktop.tianmen_account_client._verified_tls_socket", side_effect=ConnectionRefusedError()):
+            self.ok(self.android.leave())
+            self.wait(lambda: self.mobile["status"] == "closed" and self.mobile["host_returnable"])
+            self.ok(self.android.return_to_host())
+            self.wait(lambda: self.mobile.get("view", {}).get("controls", {}).get("A", {}).get("receiving"))
+            self.assertFalse(self.mobile["view"]["controls"]["B"]["connected"])
+            self.assertFalse(self.mobile["reset_required"])
+            self.assertIsNone(sim.ai_truck)
+            self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))
+            self.ok(self.android.action("park"))
+            self.wait(lambda: not sim.vehicle("A").parking_brake)
+            start = sim.vehicle("A").truck.s_m
+
+            def moving():
+                self.ok(self.android.input(.8, 0, 0, False))
+                return sim.vehicle("A").truck.s_m > start + .1
+
+            self.wait(moving)
+            self.assertTrue(sim.vehicle("B").parking_brake)
+            self.assertIs(self.room.connection, connection)
+        self.wait(lambda: window.reconnect_button.isEnabled())
+        window.reconnect_button.click()
+        self.wait(lambda: self.room.connection is not connection and self._ready() and not window.connection_error)
+        self.assertIs(self.room.window.driver, driver)
+        self.assertFalse(self.room.connection.config.reset_fault)
+        print("Windows guest offline, Android host left then drove solo, same UE seat restored PASS", flush=True)
+
+    def test_android_host(self):
+        self._accounts()
+        # Stage both trucks at their own docks. All cargo actions and settlement still go through the room.
+        scene, sim = build_delivery("short", ai_truck=None)
+        for seat in "AB":
+            vehicle = sim.vehicle(seat)
+            truck = _at_road_point(sim.road.at(sum(sim.destination_zone(seat)) / 2), 0,
+                                   vehicle.truck.dimensions, reverse=seat == "B")
+            sim._vehicles[seat] = replace(vehicle, truck=truck)
+        self._android_host(scene, sim)
         driver = self.room.window.driver
         # Simulate Android's network callback, keeping the same Android room,
         # UE process and private account service. The guest can return first.
         original = self.room.connection
         self.ok(self.android.set_lan_available(False))
         self.wait(lambda: self.mobile.get("host_reconnect") and self.room.window.room_prompt == "host_retry")
-        self.assertFalse(self.room.window.reconnect_reset.isVisible())
+        self.assertEqual(self.room.window.reconnect_button.text(), "重连本局")
         self.assertFalse(self.mobile["reset_required"])
         frozen = sim.elapsed_s
         until = monotonic() + .65  # Longer than the control timeout.
@@ -238,7 +276,7 @@ class SharedPackage(unittest.TestCase):
                   and not self.room.window.connection_error and sim.elapsed_s > frozen)
         self.assertTrue(sim.vehicle("A").parking_brake)
         self.assertFalse(self.room.connection.config.reset_fault)
-        self.ok(self.android.return_to_host(False))
+        self.ok(self.android.reconnect())
         self.wait(self._ready)
         self.assertIs(self.room.window.driver, driver)
         self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))

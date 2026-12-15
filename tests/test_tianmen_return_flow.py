@@ -8,7 +8,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel
 
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
@@ -49,7 +49,7 @@ class TestReturnFlow(unittest.TestCase):
         _, self.sim = build_delivery("short", ai_truck=None)
         self.sim.elapsed_s = 2.0
 
-    def _connection(self, config, host=None):
+    def _connection(self, config, host=None, *, returning_room=None):
         room = Mock(can_resume=True, done=Event(), ca_file=self.folder / "ca.pem") if host else None
         peer = Mock(room=room, host=host, done=Event(), feedback=Queue(), left_voluntarily=Event(),
                     config=replace(config, login=None), login_expired=False, leave_snapshot=None)
@@ -75,7 +75,7 @@ class TestReturnFlow(unittest.TestCase):
             invitation.save(path)
             with patch(f"{_UI}.QFileDialog.getOpenFileName", return_value=(str(path), "")):
                 dialog.invite_picker.click()
-            dialog.reset_fault.setChecked(True)
+            self.assertFalse(dialog.findChildren(QCheckBox))
             dialog.confirm_button.click()
             path.unlink()
         self.session._poll()
@@ -102,6 +102,7 @@ class TestReturnFlow(unittest.TestCase):
         self.assertEqual(dialog.renderer_input.currentData(), "ue5")
         dialog.return_button.click()
         self.assertIs(self.session._current_host_room(), peer.room)
+        self.assertIs(self.connect.call_args.kwargs["returning_room"], peer.room)
         self.assertIsNotNone(self.session._ue_game)
         self.assertEqual(self.session.connection.config.ca_file, peer.room.ca_file)
         self.assertIsNone(self.session.connection.host)
@@ -119,7 +120,18 @@ class TestReturnFlow(unittest.TestCase):
 
     def test_invitation_survives_a_leave_but_never_replays_login_or_reset(self):
         self._enter_ue()
+        # A real latch was confirmed on the last transport. Its authorization
+        # must not be remembered alongside the invitation for the next return.
+        initial = self.session.connection
+        initial.reset_required = True
+        initial.done.set()
+        initial.error = "本车已保护停车"
+        self.session._poll()
+        self.session.window.reconnect_button.click()
+        self.session._poll()
+        self.assertFalse(self.session.window.connection_error)
         previous = self._leave().config
+        self.assertTrue(previous.reset_fault)
         login = TianmenLogin(self.login.username, "renewed")
         self.session._login = login
         self.session.open()
@@ -129,7 +141,7 @@ class TestReturnFlow(unittest.TestCase):
         self.assertIn("返回上次房间", dialog.details.text())
         self.assertIn("B 车", dialog.return_room.currentText())
         self.assertEqual(dialog.renderer_input.currentData(), "ue5")
-        self.assertFalse(dialog.reset_fault.isChecked())
+        self.assertFalse(dialog.findChildren(QCheckBox))
         self.assertIsNone(self.session.connection)
         self.assertFalse(any(previous.credential in label.text() for label in dialog.findChildren(QLabel)))
         self.settings.setValue.assert_not_called()
@@ -139,7 +151,7 @@ class TestReturnFlow(unittest.TestCase):
         self.session._poll()
         self.assertEqual(self.driver.start.call_count, 2)
 
-    def test_multiple_rooms_keep_independent_renderer_and_require_a_fresh_reset_choice(self):
+    def test_multiple_rooms_keep_independent_renderer_without_a_reset_preference(self):
         self._enter_ue()
         self._leave()
         self.session.open()
@@ -157,9 +169,8 @@ class TestReturnFlow(unittest.TestCase):
         dialog = self.session.dialog
         self.assertEqual(dialog.return_room.count(), 2)
         self.assertEqual(dialog.renderer_input.currentData(), "pyside6")
-        dialog.reset_fault.setChecked(True)
         dialog.return_room.setCurrentIndex(1)
-        self.assertFalse(dialog.reset_fault.isChecked())
+        self.assertFalse(dialog.findChildren(QCheckBox))
         self.assertEqual(dialog.renderer_input.currentData(), "ue5")
         dialog.renderer_input.setCurrentIndex(dialog.renderer_input.findData("pyside6"))
         room.done.set()
@@ -167,7 +178,7 @@ class TestReturnFlow(unittest.TestCase):
         self.assertEqual(dialog.return_room.count(), 1)
         self.assertEqual(dialog.renderer_input.currentData(), "pyside6")
 
-    def test_guest_return_after_connection_failure_can_explicitly_choose_lightweight_and_reset(self):
+    def test_guest_return_uses_lightweight_and_waits_for_confirmed_fault_before_offering_reset(self):
         self._enter_ue()
         self.session.connection.done.set()
         self.session._connection_failed("测试断网")
@@ -178,12 +189,30 @@ class TestReturnFlow(unittest.TestCase):
         self.assertTrue(dialog.return_button.isVisible())
         self.assertEqual(dialog.renderer_input.currentData(), "ue5")
         dialog.renderer_input.setCurrentIndex(dialog.renderer_input.findData("pyside6"))
-        dialog.reset_fault.setChecked(True)
         dialog.return_button.click()
-        self.assertTrue(self.session.connection.config.reset_fault)
+        first = self.session.connection
+        self.assertFalse(first.config.reset_fault)
         self.assertIsNone(self.session._ue_game)
+        first.consume_snapshot.side_effect = None
+        first.consume_snapshot.return_value = {
+            "state": encode_delivery_snapshot(self.sim),
+            "controls": {"A": {"connected": True}, "B": {
+                "connected": True, "receiving": False, "fault_latched": True,
+            }},
+        }
         self.session._poll()
         self.assertEqual(self.driver.start.call_count, 1)
+        first.done.set()
+        self.session._poll()
+        window = self.session.window
+        self.assertTrue(window.isVisible())
+        self.assertEqual(window.reconnect_button.text(), "复位并重连")
+        self.assertEqual(self.connect.call_count, 2)
+        first.leave.assert_not_called()
+        window.reconnect_button.click()
+        self.assertTrue(self.session.connection.config.reset_fault)
+        self.assertIs(self.session.window, window)
+        self.assertEqual(self.connect.call_count, 3)
 
     def test_return_is_scoped_to_original_account_and_service_and_dropped_at_shutdown(self):
         self._enter_ue()

@@ -23,7 +23,6 @@ import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -106,16 +105,21 @@ public final class GuestActivity extends Activity {
     private Button register;
     private Button login;
     private Button join;
+    private Button resetGuest;
     private Button createRoom;
     private Button returnToHost;
+    private Button resetHost;
     private Button closeHost;
     private Button exportInvite;
     private Button speedLimit;
     private Button park;
     private Button cargo;
     private Button leave;
-    private CheckBox resetFault;
-    private CheckBox resetHostFault;
+    private LinearLayout driveControls;
+    private LinearLayout recoveryBar;
+    private TextView recoveryStatus;
+    private Button reconnect;
+    private Button resetAndReconnect;
     private boolean profileReady;
     private boolean invitationReady;
     private boolean signedIn;
@@ -130,6 +134,10 @@ public final class GuestActivity extends Activity {
     private boolean guestReconnect;
     private boolean guestReconnectReady;
     private boolean resetRequired;
+    private boolean recovering;
+    private boolean recoveryReady;
+    private boolean recoveryPending;
+    private String retryError = "";
     private volatile boolean lanAvailable = true;
     private String hostedAddress = "";
     private Set<String> roomLocalAddresses = new HashSet<>();
@@ -208,14 +216,12 @@ public final class GuestActivity extends Activity {
         createRoom = button("创建房间", true);
         createRoom.setOnClickListener(view -> showCreateRoom());
         add(hostRoom, createRoom, 6);
-        resetHostFault = new CheckBox(this);
-        resetHostFault.setText("本车已保护停车，确认重连时显式复位本车");
-        resetHostFault.setTextColor(FAIL);
-        resetHostFault.setOnCheckedChangeListener((button, checked) -> updateButtons());
-        add(hostRoom, resetHostFault, 4);
         returnToHost = button("返回我的房间", true);
         returnToHost.setOnClickListener(view -> returnToHostRoom());
         add(hostRoom, returnToHost, 4);
+        resetHost = button("复位并重连", true);
+        resetHost.setOnClickListener(view -> resetFromLobby(true));
+        add(hostRoom, resetHost, 4);
         closeHost = button("关闭自建房间", false);
         closeHost.setOnClickListener(view -> confirmCloseHost());
         add(hostRoom, closeHost, 4);
@@ -228,14 +234,12 @@ public final class GuestActivity extends Activity {
         add(room, importInvite, 8);
         inviteInfo = label("选择房主发来的 .rover-room。", 14, MUTED, false);
         add(room, inviteInfo, 6);
-        resetFault = new CheckBox(this);
-        resetFault.setText("本车已保护停车，确认重连时显式复位本车");
-        resetFault.setTextColor(FAIL);
-        resetFault.setOnCheckedChangeListener((button, checked) -> updateButtons());
-        add(room, resetFault, 4);
         join = button("加入房间", true);
         join.setOnClickListener(view -> joinRoom());
         add(room, join, 4);
+        resetGuest = button("复位并重连", true);
+        resetGuest.setOnClickListener(view -> resetFromLobby(false));
+        add(room, resetGuest, 4);
         lobbyNotice = label("", 14, MUTED, false);
         lobbyNotice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(content, lobbyNotice, 8);
@@ -262,11 +266,11 @@ public final class GuestActivity extends Activity {
         driveNotice = label("", 14, MUTED, false);
         add(panel, driveNotice, 6);
 
-        LinearLayout touch = row();
+        driveControls = row();
         LinearLayout steering = row();
         addTouch(steering, LEFT, "左转", 0, false);
         addTouch(steering, RIGHT, "右转", 6, false);
-        fillRow(touch, steering, 0);
+        fillRow(driveControls, steering, 0);
         LinearLayout operations = row();
         park = button("解除驻车", false);
         cargo = button("装卸货", false);
@@ -274,13 +278,30 @@ public final class GuestActivity extends Activity {
         cargo.setOnClickListener(view -> vehicleAction("cargo"));
         fillRow(operations, park, 0);
         fillRow(operations, cargo, 6);
-        fillRow(touch, operations, 15);
+        fillRow(driveControls, operations, 15);
         LinearLayout pedals = row();
         addTouch(pedals, REVERSE, "倒车", 0, false);
         addTouch(pedals, BRAKE, "制动", 6, false);
         addTouch(pedals, FORWARD, "油门", 6, true);
-        fillRow(touch, pedals, 15);
-        add(panel, touch, 6);
+        fillRow(driveControls, pedals, 15);
+        add(panel, driveControls, 6);
+
+        // Replace just the pedals and steering. Keep the last road view and camera in place.
+        recoveryBar = row();
+        recoveryBar.setBackground(rounded(SURFACE));
+        recoveryBar.setPadding(dp(14), dp(6), dp(6), dp(6));
+        recoveryStatus = label("", 17, FAIL, true);
+        recoveryStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
+        fillRow(recoveryBar, recoveryStatus, 0);
+        reconnect = button("重连本局", true);
+        reconnect.setOnClickListener(view -> retryDrive(false));
+        recoveryBar.addView(reconnect, new LinearLayout.LayoutParams(dp(146), dp(48)));
+        // Separate buttons prevent an in-flight tap on retry from also consenting to reset.
+        resetAndReconnect = button("复位并重连", true);
+        resetAndReconnect.setOnClickListener(view -> retryDrive(true));
+        recoveryBar.addView(resetAndReconnect, new LinearLayout.LayoutParams(dp(146), dp(48)));
+        recoveryBar.setVisibility(View.GONE);
+        add(panel, recoveryBar, 6);
         return panel;
     }
 
@@ -434,11 +455,14 @@ public final class GuestActivity extends Activity {
     }
 
     private void returnToHostRoom() {
-        if (!hostReturnable || !lanAvailable || !signedIn || working) return;
-        if (resetRequired && !resetHostFault.isChecked()) return;
-        boolean reset = resetRequired && resetHostFault.isChecked();
-        resetHostFault.setChecked(false);
-        requestDrive(true, "return_to_host", reset);
+        if (!hostReturnable || !lanAvailable || !signedIn || working || resetRequired) return;
+        requestDrive(true, "return_to_host");
+    }
+
+    private void resetFromLobby(boolean owner) {
+        if (working || !signedIn || roomTracked || !lanAvailable || !resetRequired) return;
+        if (owner ? !hostReconnect || !hostReturnable : !guestReconnect || !guestReconnectReady) return;
+        requestDrive(owner, "reconnect", true);
     }
 
     private void confirmCloseHost() {
@@ -530,8 +554,6 @@ public final class GuestActivity extends Activity {
             return;
         }
         if (!hostActive) resetRequired = false;
-        resetFault.setChecked(false);
-        resetHostFault.setChecked(false);
         if (code == PICK_ACCOUNT) {
             profileReady = true;
             signedIn = false;
@@ -580,10 +602,27 @@ public final class GuestActivity extends Activity {
     private void joinRoom() {
         if (!signedIn || !invitationReady || roomTracked || working || hostActive || !lanAvailable
                 || guestReconnect && !guestReconnectReady) return;
-        if (resetRequired && !resetFault.isChecked()) return;
-        boolean reset = resetRequired && resetFault.isChecked();
-        resetFault.setChecked(false);
-        requestDrive(false, "join", reset);
+        if (!resetRequired) requestDrive(false, "join");
+    }
+
+    private void retryDrive(boolean reset) {
+        if (working || !roomTracked || !recovering || !recoveryReady || reset != resetRequired) return;
+        refreshLanAvailability();
+        if (!lanAvailable || !signedIn) return;
+        clearTouches();
+        retryError = "";
+        roomViewGeneration++;
+        setWorking(true);
+        worker.execute(() -> {
+            JSONObject result = request("reconnect", reset);
+            JSONObject state = request("state");
+            post(() -> {
+                if (!passed(result)) retryError = message(result);
+                renderState(state);
+                setWorking(false);
+                queuePoll();
+            });
+        });
     }
 
     private void requestDrive(boolean ownsRoom, String action, Object... arguments) {
@@ -621,6 +660,8 @@ public final class GuestActivity extends Activity {
         roomViewGeneration++;
         roomTracked = true;
         hosting = ownsRoom;
+        recovering = recoveryPending = recoveryReady = false;
+        retryError = "";
         hostInviteReady = false;
         joined = false;
         leaving = false;
@@ -633,7 +674,7 @@ public final class GuestActivity extends Activity {
         map.setRoad(null);
         map.setSnapshot(new JSONObject());
         show(dashboard, creating ? "正在创建房间…" : "正在进入房间…", TEXT);
-        show(driveNotice, creating ? "正在准备房间和邀请。" : "正在验证座位和驾驶连接。", MUTED);
+        show(driveNotice, creating ? "正在准备房间和邀请。" : "正在核对本局和驾驶连接，请稍候。", MUTED);
         lobby.setVisibility(View.GONE);
         driving.setVisibility(View.VISIBLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -643,7 +684,7 @@ public final class GuestActivity extends Activity {
     private void poll() {
         if ((!roomTracked && !hostActive && !guestReconnect) || !resumed || destroyed || reading) return;
         boolean tracking = roomTracked;
-        if (!tracking && working) {
+        if ((!tracking || recovering) && working) {
             queuePoll();
             return;
         }
@@ -690,10 +731,42 @@ public final class GuestActivity extends Activity {
     }
 
     private void renderState(JSONObject state) {
+        if (!state.has("status")) {
+            clearTouches();
+            canDrive = false;
+            show(driveNotice, "暂时无法读取房间状态，已停止操作。", FAIL);
+            updateButtons();
+            return;
+        }
         updateHostState(state);
+        boolean wasRecovering = recovering;
+        recovering = state.optBoolean("recovery_active");
+        if (recovering) {
+            clearTouches();
+            joined = canDrive = leaving = false;
+            notice = "";
+            recoveryReady = state.optBoolean("recovery_ready");
+            recoveryPending = state.optBoolean("recovery_pending");
+            if (!state.has("username")) {
+                signedIn = false;
+                show(accountInfo, "登录已过期，请重新登录原账号。", MUTED);
+            }
+            String detail = state.optString("message", "请检查局域网和房间状态，再重连本局。");
+            if (!retryError.isEmpty()) detail = retryError;
+            if (!lanAvailable) detail = hosting ? "房间已暂停，请恢复建房时的局域网地址。"
+                    : "本机局域网已断开，请恢复网络。";
+            if (!signedIn) detail = "登录已过期，请返回大厅重新登录原账号。";
+            show(driveNotice, detail, FAIL);
+            updateButtons();
+            return;
+        }
+        if (wasRecovering) {
+            retryError = "";
+            roomLocalAddresses = localAddresses();
+            clearTouches();
+        }
         String status = state.optString("status", "failed");
         if ("failed".equals(status) || "closed".equals(status) || "idle".equals(status)) {
-            if (!state.has("status")) worker.execute(() -> request("close"));
             String detail = state.optString("message", "failed".equals(status) ? "连接已中断，请重新加入。" : "已退出房间。");
             if (!state.has("username")) {
                 signedIn = false;
@@ -774,7 +847,7 @@ public final class GuestActivity extends Activity {
         } else if (takingSeat) {
             guidance = "本车正在由 AI 停稳，等待交还驾驶权。";
         } else if (!receiving) {
-            guidance = "正在等待房主确认驾驶通道。";
+            guidance = "正在核对本车驾驶权限。";
         } else if (!started) {
             guidance = hosting ? "等待队友加入。可以导出邀请发给队友。" : "等待另一台设备就绪。";
         } else if (car.optBoolean("cargo_serviced")) {
@@ -812,6 +885,27 @@ public final class GuestActivity extends Activity {
 
     private void exitRoom() {
         if (!roomTracked || leaving || working) return;
+        if (recovering || !lanAvailable) {
+            // Offline is not consent to hand the seat to AI or close a hosted room.
+            clearTouches();
+            roomViewGeneration++;
+            setWorking(true);
+            worker.execute(() -> {
+                JSONObject result = request("dismiss_recovery");
+                JSONObject state = request("state");
+                post(() -> {
+                    if (passed(result)) {
+                        updateHostState(state);
+                        showLobby(signedIn ? "房间信息已保留，可手动重连本局。" : "请重新登录原账号。", false);
+                    } else {
+                        renderState(state);
+                    }
+                    setWorking(false);
+                    queuePoll();
+                });
+            });
+            return;
+        }
         leaving = true;
         clearTouches();
         show(driveNotice, "正在退出房间…", MUTED);
@@ -833,6 +927,8 @@ public final class GuestActivity extends Activity {
     private void showLobby(String detail, boolean failure) {
         roomViewGeneration++;
         roomTracked = false;
+        recovering = recoveryPending = recoveryReady = false;
+        retryError = "";
         hosting = false;
         hostInviteReady = false;
         leaving = false;
@@ -874,14 +970,16 @@ public final class GuestActivity extends Activity {
         Set<String> current = localAddresses();
         boolean ownsRoom = hosting || hostActive;
         boolean available = ownsRoom ? current.contains(hostedAddress)
-                : roomTracked ? roomLocalAddresses.stream().anyMatch(current::contains) : !current.isEmpty();
+                : roomTracked && !recovering ? roomLocalAddresses.stream().anyMatch(current::contains) : !current.isEmpty();
         if (roomTracked || hostActive || guestReconnect) {
             handler.postDelayed(lanCheck, available ? LAN_CHECK_MS : HOST_LOBBY_POLL_MS);
         }
         if (available == lanAvailable) return;
         lanAvailable = available;
+        retryError = "";
         if (!available) {
             clearTouches();
+            canDrive = false;
             if (roomTracked) show(driveNotice, ownsRoom ? "房主网络中断，正在暂停房间。"
                     : "本机局域网中断，正在停车并断开驾驶。", FAIL);
         }
@@ -1060,10 +1158,6 @@ public final class GuestActivity extends Activity {
         guestReconnect = state.optBoolean("guest_reconnect");
         guestReconnectReady = state.optBoolean("guest_reconnect_ready");
         resetRequired = state.optBoolean("reset_required");
-        if (!resetRequired) {
-            resetFault.setChecked(false);
-            resetHostFault.setChecked(false);
-        }
     }
 
     private void updateButtons() {
@@ -1074,9 +1168,11 @@ public final class GuestActivity extends Activity {
         join.setText(guestReconnect ? "重连本局" : "加入房间");
         boolean canJoin = signedIn && invitationReady && !working && !hostActive && lanAvailable
                 && (!guestReconnect || guestReconnectReady);
-        join.setEnabled(canJoin && (!resetRequired || resetFault.isChecked()));
-        resetFault.setVisibility(resetRequired && !hostActive ? View.VISIBLE : View.GONE);
-        resetFault.setEnabled(canJoin);
+        boolean needsGuestReset = guestReconnect && resetRequired;
+        join.setVisibility(needsGuestReset ? View.GONE : View.VISIBLE);
+        join.setEnabled(canJoin && !needsGuestReset);
+        resetGuest.setVisibility(needsGuestReset ? View.VISIBLE : View.GONE);
+        resetGuest.setEnabled(canJoin && needsGuestReset);
         createRoom.setEnabled(signedIn && !working && !hostActive && lanAvailable);
         createRoom.setVisibility(hostActive ? View.GONE : View.VISIBLE);
         String status = hostClosing ? "正在关闭自建房间。"
@@ -1085,21 +1181,36 @@ public final class GuestActivity extends Activity {
                 : hostActive ? "这台设备的房间还在运行。"
                 : "登录后选择路线和座位，建房后可导出邀请。";
         show(hostInfo, status, hostActive && !hostClosing ? GOOD : MUTED);
-        returnToHost.setVisibility(hostReturnable || hostReconnect ? View.VISIBLE : View.GONE);
+        boolean needsHostReset = hostReconnect && resetRequired;
+        returnToHost.setVisibility(!needsHostReset && (hostReturnable || hostReconnect) ? View.VISIBLE : View.GONE);
         returnToHost.setText(hostReconnect ? "重连本局" : "返回我的房间");
         boolean canReturn = hostReturnable && lanAvailable && signedIn && !working;
-        returnToHost.setEnabled(canReturn && (!resetRequired || resetHostFault.isChecked()));
-        resetHostFault.setVisibility(resetRequired && hostActive ? View.VISIBLE : View.GONE);
-        resetHostFault.setEnabled(canReturn);
+        returnToHost.setEnabled(canReturn && !needsHostReset);
+        resetHost.setVisibility(needsHostReset ? View.VISIBLE : View.GONE);
+        resetHost.setEnabled(canReturn && needsHostReset);
         closeHost.setVisibility(hostActive && !roomTracked ? View.VISIBLE : View.GONE);
         closeHost.setEnabled(!working && !hostClosing);
         exportInvite.setVisibility(hosting ? View.VISIBLE : View.GONE);
-        exportInvite.setEnabled(hostInviteReady && !leaving && !working);
+        exportInvite.setEnabled(hostInviteReady && !leaving && !working && !recovering);
         speedLimit.setEnabled(joined && !leaving && !working);
         boolean enabled = mayDrive();
         for (Button button : touchButtons) button.setEnabled(enabled);
         park.setEnabled(enabled);
         cargo.setEnabled(enabled);
+        driveControls.setVisibility(recovering ? View.GONE : View.VISIBLE);
+        recoveryBar.setVisibility(recovering ? View.VISIBLE : View.GONE);
+        if (recovering) {
+            String hint = !signedIn ? "登录已过期" : !lanAvailable ? "网络已断开" : recoveryPending ? "正在重连…"
+                    : resetRequired ? "本车已保护停车" : "驾驶连接已中断";
+            if (!hint.contentEquals(recoveryStatus.getText())) show(recoveryStatus, hint, FAIL);
+            boolean ready = recoveryReady && lanAvailable && signedIn && !working;
+            reconnect.setVisibility(resetRequired ? View.GONE : View.VISIBLE);
+            resetAndReconnect.setVisibility(resetRequired ? View.VISIBLE : View.GONE);
+            reconnect.setEnabled(ready && !resetRequired);
+            resetAndReconnect.setEnabled(ready && resetRequired);
+            (resetRequired ? resetAndReconnect : reconnect).setAlpha(ready ? 1f : 0.5f);
+        }
+        leave.setText(recovering ? "返回大厅" : "退出房间");
         leave.setEnabled(!leaving && !working);
     }
 

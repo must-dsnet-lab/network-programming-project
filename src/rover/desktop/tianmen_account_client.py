@@ -1,10 +1,12 @@
 """Use the operator's verified account endpoint for registration and room identity."""
 
 import ssl
+from time import monotonic
 
 from rover.desktop.secure_connection import _verified_tls_socket
 from rover.protocol.expert_management_codec import decode_expert_management, encode_expert_management
 from rover.protocol.tianmen_accounts import (
+    LOGIN_LIFETIME_S,
     TianmenAccountError,
     TianmenAccountProfile,
     TianmenLogin,
@@ -33,6 +35,10 @@ _ERRORS = {
 }
 
 
+class AccountUnreachable(TianmenAccountError):
+    """Transport outage only. Authentication and TLS failures never qualify."""
+
+
 def _exchange(profile: TianmenAccountProfile, operation: str, **fields: object) -> dict[str, object]:
     try:
         request = encode_expert_management(operation, 1, **fields)
@@ -55,7 +61,7 @@ def _exchange(profile: TianmenAccountProfile, operation: str, **fields: object) 
     except ssl.SSLError as exc:
         raise TianmenAccountError("账号服务的 TLS 证书校验或握手失败，请核对部署人员给出的配置。") from exc
     except OSError as exc:
-        raise TianmenAccountError("无法连接账号服务。请检查服务器是否启动以及局域网是否连通。") from exc
+        raise AccountUnreachable("无法连接账号服务。请检查服务器是否启动以及局域网是否连通。") from exc
     except ValueError as exc:
         raise TianmenAccountError("账号请求或服务响应无法读取，请核对两端软件版本。") from exc
 
@@ -76,11 +82,12 @@ def register_tianmen_account(profile: TianmenAccountProfile, username: str, pass
 
 
 def login_tianmen_account(profile: TianmenAccountProfile, username: str, password: str) -> TianmenLogin:
+    deadline = monotonic() + LOGIN_LIFETIME_S
     reply = _exchange(profile, "login_tianmen_account", username=username, password=password)
     token = reply.get("token")
     if reply.get("ok") is not True or reply.get("username") != username or not is_seat_ticket_value(token):
         raise _refusal(reply)
-    return TianmenLogin(username, token)
+    return TianmenLogin(username, token, deadline)
 
 
 def issue_seat_ticket(profile: TianmenAccountProfile, username: str, password: str, scope: str) -> str:

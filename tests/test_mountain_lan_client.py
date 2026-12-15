@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 from PySide6.QtCore import Qt
 from PySide6.QtNetwork import QHostAddress, QNetworkInterface
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
 
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -368,17 +368,16 @@ class TestMountainLanWindow(unittest.TestCase):
                    if button.isVisible() and button.text() == "返回我的房间"]
         self.assertEqual(len(buttons), 1)
         self.assertTrue(session.dialog.create_choice.isChecked())
-        self.assertTrue(session.dialog.reset_fault.isVisible())
-        session.dialog.reset_fault.setChecked(True)
+        self.assertFalse(session.dialog.findChildren(QCheckBox))
         self.assertFalse(any(peer.config.credential in label.text() for label in session.dialog.findChildren(QLabel)))
 
         rejoined = Mock(room=None, host=None, done=Event(), left_voluntarily=Event(), feedback=Queue())
-        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=True,
+        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=False,
                                   accounts=session._profile, username=session._login.username, login=session._login)
         rejoined.consume_snapshot.return_value = peer.consume_snapshot.return_value
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection", return_value=rejoined) as connect:
             buttons[0].click()
-            connect.assert_called_once_with(rejoined.config)
+            connect.assert_called_once_with(rejoined.config, returning_room=peer.room)
             rejoined.start.assert_called_once_with()
         session._poll()
         self.assertIsNotNone(session.window)
@@ -442,7 +441,9 @@ class TestMountainLanWindow(unittest.TestCase):
         peer.error = "房间连接已中断。"
         peer.consume_snapshot.return_value = None
         session._poll()
-        self.assertIn("连接已中断", window._delivery_guidance(window.simulation, None, None, None)[0])
+        guidance = window._delivery_guidance(window.simulation, None, None, None)
+        self.assertIn("连接已中断", guidance[0])
+        self.assertNotIn("连接已中断", guidance[1])
         self.assertTrue(window.close())
         self.app.processEvents()
         peer.leave.assert_not_called()

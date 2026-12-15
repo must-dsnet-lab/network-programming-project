@@ -159,7 +159,7 @@ class MixedRoom(unittest.TestCase):
             self.wait("host interface pause", lambda: host.window.room_prompt == "host_offline"
                       and host.connection.done.is_set())
             self.assertFalse(host.window.reconnect_button.isEnabled())
-            self.assertFalse(host.window.reconnect_reset.isVisible())
+            self.assertNotEqual(host.window.reconnect_button.text(), "复位并重连")
             if host is self.ue:
                 self.wait("cab waits without a key", lambda: "host_offline" in self.script.transitions)
                 self.wait("guest received host pause", lambda: guest.window.room_prompt == "host_retry")
@@ -168,7 +168,7 @@ class MixedRoom(unittest.TestCase):
         host._check_host_lan()
         desktop = guest if host is self.ue else host
         self.wait("desktop retry enabled", lambda: desktop.window.reconnect_button.isEnabled())
-        self.assertFalse(desktop.window.reconnect_reset.isVisible())
+        self.assertEqual(desktop.window.reconnect_button.text(), "重连本局")
         desktop.window.reconnect_button.click()
         self.wait("host and guest recovered", lambda: not self.script.status and all(
             s.connection is not old and s.window.seat_confirmed and not s.window.connection_error
