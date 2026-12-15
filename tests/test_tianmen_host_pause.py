@@ -104,7 +104,7 @@ class HostPauseTests(unittest.TestCase):
                     self.assertIsNone(channel.guard.last_accepted)
                     self.assertIsNone(channel.management.authority.grant)
 
-    def test_guest_timeout_before_host_pause_requires_only_the_guest_to_reset(self):
+    def test_prior_guest_timeout_and_host_loss_require_independent_explicit_resets(self):
         for owner, peer in (("A", "B"), ("B", "A")):
             with self.subTest(owner=owner):
                 self._check_guest_timeout_then_host_return(owner, peer, leave=False)
@@ -124,7 +124,7 @@ class HostPauseTests(unittest.TestCase):
             certs = ensure_vehicle_certificate(Path(directory), host)
             endpoints = stack.enter_context(mountain_remote_server(
                 certs, {seat: {seat: b"example"} for seat in ("A", "B")},
-                simulation=simulation, host_network_available=online.is_set,
+                simulation=simulation, host_network_available=online.is_set, host_seat=owner,
             ))
 
             udp = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -149,6 +149,13 @@ class HostPauseTests(unittest.TestCase):
             old = stack.enter_context(ExitStack())
             peer_stack = stack.enter_context(ExitStack())
             local, guest = connect(owner, old), connect(peer, peer_stack)
+            # The lobby has no driving task yet. Losing the host interface
+            # while waiting for the first controls must not lock either seat.
+            online.clear()
+            wait_for(local, lambda v: v["pause_reason"] == "host_network_unavailable")
+            online.set()
+            lobby = wait_for(local, lambda v: v["pause_reason"] is None)
+            self.assertFalse(any(c["fault_latched"] for c in lobby["controls"].values()))
             for player in (local, guest):
                 player.acquire()
                 player.enable()
@@ -169,6 +176,10 @@ class HostPauseTests(unittest.TestCase):
                 parked = wait_for(local, lambda v: v["pause_reason"] == "drivers_disconnected")
                 self.assertTrue(parked["controls"][owner]["ai"])
                 self.assertIsNone(parked["state"]["result"])
+                online.clear()
+                wait_for(local, lambda v: v["pause_reason"] == "host_network_unavailable")
+                online.set()
+                wait_for(local, lambda v: v["pause_reason"] == "drivers_disconnected")
                 old.close()
                 returned = connect(owner, stack)
                 client, session = returned.client, returned.session
@@ -204,13 +215,18 @@ class HostPauseTests(unittest.TestCase):
             online.set()
             waiting = wait_for(local, lambda v: v["pause_reason"] == "drivers_disconnected")
             self.assertEqual(waiting["state"], paused["state"])
-            self.assertFalse(waiting["controls"][owner]["fault_latched"])
+            self.assertTrue(waiting["controls"][owner]["fault_latched"])
             self.assertTrue(waiting["controls"][peer]["fault_latched"])
             self.assertFalse(local.client.issue_control_window(local.session, local.generation)["accepted"])
+            self.assertFalse(local.client.reset_control(local.session)["accepted"])
             # A delayed close from the old connection must not stop its successor.
             returned = connect(owner, stack)
+            self.assertEqual(returned.client.acquire_authority(returned.session)["reason"], "fault_latched")
+            self.assertTrue(returned.client.reset_control(returned.session)["accepted"])
             returned.acquire()
             returned.enable()
+            self.assertFalse(local.client.reset_control(local.session)["accepted"])
+            self.assertTrue(returned.client.query_authority(returned.session)["owns_authority"])
             old.close()
             resumed = wait_for(returned, lambda v: v["pause_reason"] is None, returned)
             self.assertTrue(resumed["controls"][owner]["receiving"])

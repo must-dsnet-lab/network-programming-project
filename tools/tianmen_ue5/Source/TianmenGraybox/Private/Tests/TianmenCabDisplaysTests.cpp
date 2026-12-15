@@ -7,6 +7,54 @@
 
 using namespace TianmenCabDisplays;
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenLossToneTest, "Tianmen.CabScreens.LossTone",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenLossToneTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame F;
+    F.bShared = true;
+    FTianmenDeliveryFeedback Events;
+    F.Status = TEXT("host_offline");
+    TestFalse(TEXT("Windows Wi-Fi panel has focus"), Events.Update(F, 0.0, false));
+    TestTrue(TEXT("Visual warning remains immediate"), Events.SignalStep > 0);
+    F.Status = TEXT("reset_required");
+    TestFalse(TEXT("Mixer still muted"), Events.Update(F, 3.0, false));
+    TestTrue(TEXT("Alert on return even after animation"), Events.Update(F, 3.1, true));
+    F.Status = TEXT("retrying");
+    Events.Update(F, 3.2, false);
+    TestFalse(TEXT("Retry and focus changes do not repeat it"), Events.Update(F, 3.6, true));
+    F.Status.Reset();
+    Events.Update(F, 4.0);
+    F.Status = TEXT("retrying");
+    TestFalse(TEXT("A single late packet is silent"), Events.Update(F, 5.0));
+    TestTrue(TEXT("Sustained guest loss sounds once"), Events.Update(F, 5.3));
+    TestFalse(TEXT("No repeated chime"), Events.Update(F, 5.4));
+    F.Status.Reset();
+    Events.Update(F, 6.0);
+    F.Status = TEXT("offline");
+    TestFalse(TEXT("Defer guest alert while unfocused"), Events.Update(F, 7.0, false));
+    F.Status.Reset();
+    TestFalse(TEXT("Recovered before return"), Events.Update(F, 8.0));
+    F.Status = TEXT("host_retry");
+    TestFalse(TEXT("Another muted episode"), Events.Update(F, 9.0, false));
+    F.bDone = true;
+    TestFalse(TEXT("No stale sound on result"), Events.Update(F, 10.0));
+    F.bDone = false;
+    F.Status = TEXT("host_offline");
+    TestTrue(TEXT("First loss before both drivers are ready"), Events.Update(F, 12.0));
+    F.Status = TEXT("waiting");
+    TestFalse(TEXT("Resumed lobby is silent"), Events.Update(F, 14.0));
+    F.Status = TEXT("host_offline");
+    TestTrue(TEXT("New loss while awaiting the guest"), Events.Update(F, 16.0));
+    TestTrue(TEXT("Second loss restarts the visual warning"), Events.SignalStep > 0);
+    F.Status = TEXT("paused");
+    TestFalse(TEXT("Authority handoff stays quiet"), Events.Update(F, 16.1));
+    F.Status = TEXT("reset_required");
+    TestFalse(TEXT("Pending recovery is still the same episode"), Events.Update(F, 16.2));
+    return true;
+}
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenFeedbackTest, "Tianmen.CabScreens.Feedback",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
 

@@ -232,6 +232,7 @@ class DeliveryLanRoom:
         self._terminal = Event()
         self._detached = Event()
         self._lan_offline = Event()
+        self._host_fault = Event()
         self._lifecycle_lock = Lock()
         self._owner_name = config.login.username if config.login is not None else None
         self._owner_session: tuple[str, bytes, float] | None = None
@@ -315,6 +316,17 @@ class DeliveryLanRoom:
         return not self._lan_offline.is_set()
 
     @property
+    def host_reset_required(self) -> bool:
+        """The simulation owns this flag even while the local driver socket is closed."""
+        return self.can_resume and self._host_fault.is_set()
+
+    def _observe_host_fault(self, required: bool) -> None:
+        if required:
+            self._host_fault.set()
+        else:
+            self._host_fault.clear()
+
+    @property
     def can_resume(self) -> bool:
         return (self.ca_file is not None and not self._stop.is_set()
                 and not self.done.is_set() and not self._terminal.is_set())
@@ -364,7 +376,8 @@ class DeliveryLanRoom:
                 control_ports=(config.base_port + 2, config.base_port + 3), on_status=self._observe,
                 verify_account_ticket=verify_ticket if accounts is not None else None,
                 on_event=archive.enqueue if archive is not None else None,
-                host_network_available=lambda: self.lan_available,
+                host_network_available=lambda: self.lan_available, host_seat=config.seat,
+                on_host_fault=self._observe_host_fault,
             ):
                 if archive is not None:
                     assert login is not None

@@ -1176,6 +1176,12 @@ class DeliveryLanSession(QObject):
             elif window.connection_error:
                 self._connection_failed("本机网络已恢复。请手动重连本局。")
 
+    @staticmethod
+    def _seat_requires_reset(connection: DeliveryLanConnection, room: DeliveryLanRoom | None) -> bool:
+        # A disconnected host can no longer receive snapshots, but its local
+        # room still reports the seat latch. Recheck it when accepting input.
+        return connection.reset_required is True or (room is not None and room.host_reset_required is True)
+
     def _refresh_reconnect_controls(self) -> None:
         connection, window = self.connection, self.window
         if connection is None or window is None:
@@ -1193,7 +1199,7 @@ class DeliveryLanSession(QObject):
                 prompt = "offline"
             elif self.login_dialog is not None:
                 prompt = "login_required"
-            elif connection.reset_required is True:
+            elif self._seat_requires_reset(connection, room):
                 prompt = "reset_required"
             elif window.host_retry or connection.host_network_unavailable is True:
                 prompt = "host_retry"
@@ -1237,7 +1243,7 @@ class DeliveryLanSession(QObject):
             return
         reset = intent == "recover"
         if (intent not in ROOM_KEYS.values() or intent != ROOM_KEYS.get(window.room_prompt)
-                or reset != (connection.reset_required is True)):
+                or reset != self._seat_requires_reset(connection, room)):
             self._refresh_reconnect_controls()
             return
         original = connection.config

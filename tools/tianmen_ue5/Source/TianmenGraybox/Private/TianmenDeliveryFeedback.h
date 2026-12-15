@@ -15,11 +15,12 @@ struct FTianmenDeliveryFeedback
     EDriveNotice Notice = EDriveNotice::None;
     int32 SignalStep = 0;
 
-    // Returns true once per loss episode. Changing recovery actions does not retrigger it.
-    bool Update(const FTianmenDeliveryFrame& Frame, double Now);
+    // Defer the one-shot tone while Windows' network panel has muted the game.
+    bool Update(const FTianmenDeliveryFrame& Frame, double Now, bool bAudioReady = true);
 
 private:
     double LossAt = -1.0;
+    bool bTonePending = false;
     double Until = 0.0;
     int32 LastCollisions = 0;
     bool bWasLive = false;

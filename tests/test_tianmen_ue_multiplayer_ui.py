@@ -127,36 +127,80 @@ class TestUEMultiplayerUI(unittest.TestCase):
         )
         return session
 
-    def test_host_loses_bind_address_then_must_retry_without_reset(self):
+    def _disconnect_local_host(self, *, started=True):
         session = self._lan()
         self.driver.ready = True
+        if not started:
+            self.authority.elapsed_s = 0.0
+            self.view["state"] = encode_delivery_snapshot(self.authority)
+            self.view["controls"]["A"] = {"connected": False}
         config = replace(self.config, host="192.168.1.77")
         session._start_connection(config)
         link = session.connection
         binding = Mock(address=config.host)
-        room = Mock(can_resume=True, ca_file=Path("test.pem"), done=Event(), lan_available=True)
+        room = Mock(can_resume=True, ca_file=Path("test.pem"), done=Event(), lan_available=True,
+                    host_reset_required=False)
         room.set_lan_available.side_effect = lambda value: setattr(room, "lan_available", value)
         session._active_room = room
-        with patch("rover.desktop.mountain_lan_session.local_ipv4_addresses", return_value=[binding]) as addresses:
-            session._poll()
-            addresses.return_value = []
-            session._check_host_lan()
-            self.driver.set_room_prompt.assert_called_with("host_offline")
-            self.assertFalse(session.window.reconnect_button.isEnabled())
-            self.assertEqual(session.window.reconnect_button.text(), "重连本局")
-            link.done.set()
-            addresses.return_value = [binding]
-            session._check_host_lan()
-            self.driver.set_room_prompt.assert_called_with("host_retry")
-            self.driver.take_room_action.return_value = "recover"
-            session._poll()
-            self.assertIs(session.connection, link)
-            self.driver.take_room_action.return_value = "reconnect"
-            session._poll()
-            self.assertIsNot(session.connection, link)
-            self.assertFalse(session.connection.config.reset_fault)
-            self.assertIs(session._active_room, room)
-            self.assertIs(self.connect.call_args.kwargs["returning_room"], room)
+        addresses = self.enterContext(patch("rover.desktop.mountain_lan_session.local_ipv4_addresses",
+                                            return_value=[binding]))
+        self.enterContext(patch.object(session, "_poll_host_lan"))
+        session._poll()
+        addresses.return_value = []
+        session._check_host_lan()
+        self.driver.set_room_prompt.assert_called_with("host_offline")
+        self.assertFalse(session.window.reconnect_button.isEnabled())
+        self.assertEqual(session.window.reconnect_button.text(), "重连本局")
+        link.done.set()
+        addresses.return_value = [binding]
+        return session, room, link
+
+    def test_host_losing_address_before_start_retries_without_reset(self):
+        session, room, link = self._disconnect_local_host(started=False)
+        session._check_host_lan()
+        self.driver.set_room_prompt.assert_called_with("host_retry")
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        self.assertIs(session.connection, link)
+        self.driver.take_room_action.return_value = "reconnect"
+        session._poll()
+        self.assertIsNot(session.connection, link)
+        self.assertFalse(session.connection.config.reset_fault)
+        self.assertIs(session._active_room, room)
+        self.assertIs(self.connect.call_args.kwargs["returning_room"], room)
+
+    def test_protected_host_gets_recovery_on_restoring_lan_without_first_retry(self):
+        session, room, link = self._disconnect_local_host()
+        room.host_reset_required = True
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        self.driver.set_room_prompt.assert_called_with("host_offline")
+        self.assertFalse(session.window.reconnect_button.isEnabled())
+        self.assertIs(session.connection, link)
+        session._check_host_lan()
+        self.driver.set_room_prompt.assert_called_with("reset_required")
+        self.assertEqual(session.window.reconnect_button.text(), "复位并重连")
+        self.driver.take_room_action.return_value = "reconnect"
+        session._poll()
+        self.assertIs(session.connection, link)
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        self.assertTrue(session.connection.config.reset_fault)
+        self.assertIs(self.connect.call_args.kwargs["returning_room"], room)
+        self.assertEqual(self.connect.call_count, 2)
+
+    def test_host_rechecks_the_latch_at_confirmation_even_between_ui_polls(self):
+        session, room, link = self._disconnect_local_host()
+        session._check_host_lan()
+        self.assertEqual(session.window.room_prompt, "host_retry")
+        room.host_reset_required = True
+        session._reconnect_current("reconnect")
+        self.assertIs(session.connection, link)
+        self.assertEqual(session.window.room_prompt, "reset_required")
+        room.host_reset_required = False
+        session._reconnect_current("recover")
+        self.assertIs(session.connection, link)
+        self.assertEqual(session.window.room_prompt, "host_retry")
 
     def test_host_pause_then_both_offline_arms_brakes_and_reuses_live_guest_window(self):
         session = self._lan()

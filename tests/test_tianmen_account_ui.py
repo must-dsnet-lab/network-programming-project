@@ -374,7 +374,8 @@ class TestTianmenAccountUi(unittest.TestCase):
         session = self._session()
         session._profile = profile = Mock()
         session._login = login = TianmenLogin(username="driver_a", token="test-token")
-        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event(), lan_available=True)
+        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event(), lan_available=True,
+                    host_reset_required=False)
         room.set_lan_available.side_effect = lambda available: setattr(room, "lan_available", available)
         config = DeliveryLanConfig("192.168.1.50", 19477, "A", None, "room credential",
                                    accounts=profile, username=login.username)
@@ -401,8 +402,17 @@ class TestTianmenAccountUi(unittest.TestCase):
             self.assertTrue(window.reconnect_button.isEnabled())
             self.assertIs(session.connection, connection)
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
+            self.assertEqual(window.reconnect_button.text(), "重连本局")
+            window._begin_retry()
+            # The local authority can report the latch after the network probe.
+            room.host_reset_required = True
+            session._poll()
+            window._submit_retry()
+            connect.assert_not_called()
+            self.assertEqual(window.reconnect_button.text(), "复位并重连")
             window.reconnect_button.click()
         self.assertIs(session.window, window)
+        self.assertTrue(connect.call_args.args[0].reset_fault)
         self.assertEqual(connect.call_args.args[0].ca_file, room.ca_file)
         self.assertIs(connect.call_args.kwargs["returning_room"], room)
         self.assertEqual(len(connect.call_args.args), 1)  # Reuse the room and its listener.

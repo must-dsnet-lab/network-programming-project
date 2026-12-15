@@ -289,6 +289,15 @@ class GuestSession:
         return (self._profile == hosted.config.accounts and self._login is not None
                 and self._login.username == hosted.config.username)
 
+    def _sync_host_protection(self, hosted: _HostedRoom) -> None:
+        # Wi-Fi loss closes the local driver's socket before a final snapshot can
+        # arrive. The still-running room reports its own seat's actual lock.
+        if (self._reconnect_target == "host" and self._status in ("closed", "failed")
+                and self._is_room_owner(hosted) and hosted.room.host_reset_required is True):
+            self._reset_required = True
+            if self._lan_available and self._status == "closed":
+                self._message = _RESET_NEEDED
+
     def return_to_host(self, reset_fault: bool = False) -> str:
         if not self._lan_available:
             return _error("请先恢复建房时的局域网地址，再返回房间。")
@@ -301,6 +310,7 @@ class GuestSession:
             return _error("请先恢复建房时的局域网地址，再返回房间。")
         if not self._is_room_owner(hosted):
             return _error("请用创建房间时的账号和账号配置返回房间。")
+        self._sync_host_protection(hosted)
         if error := self._check_retry("host", reset_fault):
             return error
         config = replace(hosted.config, ca_file=hosted.room.ca_file, reset_fault=reset_fault, login=self._login)
@@ -465,6 +475,8 @@ class GuestSession:
         host_ready = hosted is not None and hosted.room.can_resume and hosted.room.lan_available
         guest_reconnect = self._reconnect_target == "guest" and self._invite is not None
         host_reconnect = self._reconnect_target == "host" and hosted is not None
+        if host_reconnect:
+            self._sync_host_protection(hosted)
         recovery_active = guest_reconnect or host_reconnect
         recovery_ready = ((guest_reconnect or (host_reconnect and host_ready and self._is_room_owner(hosted)))
                           and self._lan_available and self._login is not None and self._connection is None)

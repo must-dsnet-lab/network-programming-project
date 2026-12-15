@@ -9,6 +9,7 @@
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Sound/SoundWaveProcedural.h"
 #include "TianmenDeliveryFeedback.h"
@@ -41,7 +42,7 @@ void PlayLinkAlert(UObject* Context)
     if (auto* Audio = UGameplayStatics::SpawnSound2D(Context, Wave))
     {
         Audio->StopDelayed(0.23f);
-        UE_LOG(LogTemp, Display, TEXT("TIANMEN_LINK_TONE samples=%d"), Count);
+        UE_LOG(LogTemp, Display, TEXT("TIANMEN_LINK_TONE samples=%d volume=%.2f"), Count, FApp::GetVolumeMultiplier());
     }
 }
 }
@@ -287,7 +288,11 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         }
     }
 
-    if (Frame.Seq && !Driver.LeaveAt && Driver.Feedback.Update(Frame, Now)) { PlayLinkAlert(this); }
+    const auto* Local = Player.GetLocalPlayer();
+    FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
+    bool bFocused = !Driver.LeaveAt && (Driver.bCheck || (Viewport && Viewport->IsForegroundWindow()));
+    const bool bAudioReady = bFocused && FApp::GetVolumeMultiplier() > 0.f;
+    if (Frame.Seq && !Driver.LeaveAt && Driver.Feedback.Update(Frame, Now, bAudioReady)) { PlayLinkAlert(this); }
     // Diagnostics only. Measure rendered UE frames, independently of the host simulation clock.
     if (Frame.bShared && Driver.bCheck && Frame.Seq && !Frame.InputBlocked() && !Driver.FinishedAt)
     {
@@ -309,9 +314,6 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         if (Now - Driver.FinishedAt > (Driver.bAccelerated ? 0.2 : 1.2)) { LeaveDelivery(); return; }
     }
 
-    const auto* Local = Player.GetLocalPlayer();
-    FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
-    bool bFocused = !Driver.LeaveAt && (Driver.bCheck || (Viewport && Viewport->IsForegroundWindow()));
     const bool bLive = bFocused && Frame.Seq && !Frame.InputBlocked() && !Frame.bDone;
     if (!bLive) { CancelKeyboardControls(); }
     const bool bForward = Player.IsInputKeyDown(EKeys::W);

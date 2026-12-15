@@ -1,11 +1,19 @@
 #include "TianmenDeliveryFeedback.h"
 #include "TianmenDeliveryLink.h"
 
-bool FTianmenDeliveryFeedback::Update(const FTianmenDeliveryFrame& Frame, double Now)
+bool FTianmenDeliveryFeedback::Update(const FTianmenDeliveryFrame& Frame, double Now, bool bAudioReady)
 {
     const bool bLoss = Frame.LinkLost();
     const bool bFirstLoss = bLoss && LossAt < 0.0;
-    if (bFirstLoss) { LossAt = Now; }
+    if (bFirstLoss)
+    {
+        LossAt = Now;
+        bTonePending = true;
+    }
+    // A single late packet can briefly enter retrying without a confirmed disconnect.
+    const bool bConfirmed = Frame.Status != TEXT("retrying") || Now - LossAt >= 0.15;
+    const bool bPlayTone = bLoss && bTonePending && bAudioReady && bConfirmed;
+    if (bPlayTone) { bTonePending = false; }
     SignalStep = bLoss && Now - LossAt < 1.2 ? 1 + int32((Now - LossAt) * 15.0) : 0;
     const auto& Car = Frame.Player();
     if (Frame.bDone)
@@ -44,10 +52,16 @@ bool FTianmenDeliveryFeedback::Update(const FTianmenDeliveryFrame& Frame, double
             Notice = EDriveNotice::None;
         }
     }
-    if (!Frame.InputBlocked() || Frame.bDone) { LossAt = -1.0; }
+    // A lobby wait is a successful return. A brief authority handoff ("paused")
+    // can still be part of the same retry and must not re-arm the alert.
+    if (!Frame.InputBlocked() || Frame.bDone || Frame.Status == TEXT("waiting"))
+    {
+        LossAt = -1.0;
+        bTonePending = false;
+    }
     LastCollisions = Car.Collisions;
     bServiced = Car.bServiced;
     bWasLive = !Frame.InputBlocked();
     Peer = Frame.Peer;
-    return bFirstLoss;
+    return bPlayTone;
 }

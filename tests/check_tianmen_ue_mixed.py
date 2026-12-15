@@ -88,6 +88,12 @@ class _ScriptedDriver:
             kwargs.update(log_dir=self.output, check="render" if self.render else "route")
             probe = UEPeer(seat, **kwargs)
             probe._args.append("-TianmenRecoveryCheck")
+            if options.audio:
+                probe._args.remove("-NoSound")
+                # An offscreen test window never acquires focus. Only this isolated
+                # process needs a mixer gain, never change the driver's settings.
+                probe._args.append("-ini:Engine:[Audio]:UnfocusedVolumeMultiplier=0.25")
+                self.audio_log = probe.log
             with probe as peer:
                 yield self._script(peer)
 
@@ -168,17 +174,22 @@ class MixedRoom(unittest.TestCase):
         host._check_host_lan()
         desktop = guest if host is self.ue else host
         self.wait("desktop retry enabled", lambda: desktop.window.reconnect_button.isEnabled())
-        self.assertEqual(desktop.window.reconnect_button.text(), "重连本局")
+        self.assertEqual(desktop.window.reconnect_button.text(), "复位并重连" if desktop is host else "重连本局")
         desktop.window.reconnect_button.click()
         self.wait("host and guest recovered", lambda: not self.script.status and all(
             s.connection is not old and s.window.seat_confirmed and not s.window.connection_error
             for s, old in zip((host, guest), original)
         ))
-        self.assertEqual(set(self.script.recovery), {"reconnect"})
-        self.assertIn("host_retry", self.script.transitions)
-        self.assertNotIn("reset_required", self.script.transitions)
+        if host is self.ue:
+            self.assertEqual(set(self.script.recovery), {"recover"})
+            self.assertIn("reset_required", self.script.transitions)
+            self.assertNotIn("host_retry", self.script.transitions)
+        else:
+            self.assertEqual(set(self.script.recovery), {"reconnect"})
+            self.assertIn("host_retry", self.script.transitions)
+            self.assertNotIn("reset_required", self.script.transitions)
         for participant in (host, guest):
-            self.assertFalse(participant.connection.config.reset_fault)
+            self.assertEqual(participant.connection.config.reset_fault, participant is host)
             self.assertTrue(all(participant.window.simulation.vehicle(seat).parking_brake for seat in "AB"))
         print("host outage transitions", self.script.transitions, flush=True)
 
@@ -252,6 +263,14 @@ class MixedRoom(unittest.TestCase):
         self.assertEqual(rows[0]["result"]["reason"], "both_left")
         self.assertTrue(old_driver.done.wait(7))
         self.assertIsNone(old_driver.error)
+        if options.audio:
+            log = self.script.audio_log.read_text(encoding="utf-8", errors="replace")
+            # Three independent episodes, separated by successful returns to driving.
+            episodes = log.split(f"TIANMEN_SHARED seat={seat} status=live")[1:4]
+            self.assertEqual(len(episodes), 3)
+            for episode in episodes:
+                self.assertEqual(episode.count("TIANMEN_LINK_TONE samples=4800 volume=0.25"), 1)
+            print("one mixer alert per disconnect, host outage and watchdog PASS", flush=True)
 
 
 if __name__ == "__main__":
@@ -259,7 +278,10 @@ if __name__ == "__main__":
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Where to keep UE logs and screenshots")
     parser.add_argument("--render", action="store_true", help="Render instead of NullRHI with --game")
+    parser.add_argument("--audio", action="store_true", help="Enable the UE mixer for verification during --render")
     options, remaining = parser.parse_known_args()
+    if options.audio and not (options.game and options.render):
+        parser.error("--audio requires --game and --render")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     print("Win64 package" if options.game else "Simulated UE peer", flush=True)
     unittest.main(argv=[__file__, *remaining], verbosity=2)

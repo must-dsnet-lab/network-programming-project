@@ -260,9 +260,10 @@ class SharedPackage(unittest.TestCase):
         # UE process and private account service. The guest can return first.
         original = self.room.connection
         self.ok(self.android.set_lan_available(False))
-        self.wait(lambda: self.mobile.get("host_reconnect") and self.room.window.room_prompt == "host_retry")
+        self.wait(lambda: self.mobile.get("host_reconnect") and self.mobile.get("reset_required")
+                  and self.room.window.room_prompt == "host_retry")
         self.assertEqual(self.room.window.reconnect_button.text(), "重连本局")
-        self.assertFalse(self.mobile["reset_required"])
+        self.assertFalse(self.mobile["recovery_ready"])
         frozen = sim.elapsed_s
         until = monotonic() + .65  # Longer than the control timeout.
         self.wait(lambda: monotonic() >= until)
@@ -270,17 +271,20 @@ class SharedPackage(unittest.TestCase):
         self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))
         self.assertIsNone(sim.ai_truck)
         self.ok(self.android.set_lan_available(True))
-        self.wait(lambda: self.mobile.get("host_returnable"))
+        self.wait(lambda: self.mobile.get("host_returnable") and self.mobile.get("recovery_ready"))
+        self.assertTrue(self.mobile["reset_required"])
         self.room.window.reconnect_button.click()
         self.wait(lambda: self.room.connection is not original and self.room.window.seat_confirmed
                   and not self.room.window.connection_error and sim.elapsed_s > frozen)
         self.assertTrue(sim.vehicle("A").parking_brake)
         self.assertFalse(self.room.connection.config.reset_fault)
-        self.ok(self.android.reconnect())
+        self.assertFalse(json.loads(self.android.reconnect())["ok"])
+        self.ok(self.android.reconnect(True))
         self.wait(self._ready)
+        self.assertFalse(self.mobile["reset_required"])
         self.assertIs(self.room.window.driver, driver)
         self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))
-        print("Android host network pause, Windows guest first, no reset PASS", flush=True)
+        print("Windows guest first without reset, Android host explicit reset PASS", flush=True)
         self.ok(self.android.action("cargo"))
         self.wait(lambda: self.room.window.simulation.vehicle("A").cargo_serviced)
         # Inject one E edge after a real UE packet, without emulating the adapter or the account server.

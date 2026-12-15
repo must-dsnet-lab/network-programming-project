@@ -4,6 +4,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
+from dataclasses import replace
 from math import isfinite
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -66,6 +67,7 @@ class ExpertManagementRuntime:
         self._stopped = False
         self._closed_connections: list[str] = []
         self._sessions: dict[str, ControlSession] = {}
+        self._revoked_connections: set[str] = set()
         self._last_authority_results: dict[str, dict[str, object]] = {}
         self._control = ExpertVehicleControl()
         self._previous_tick_s: float | None = None
@@ -110,6 +112,8 @@ class ExpertManagementRuntime:
         return blocked if isinstance(blocked, str) else "seat_left"
 
     def _can_control(self, session: ControlSession) -> bool:
+        if session.connection_id in self._revoked_connections:
+            return False
         return session.role == "operator" and (
             not self.dynamic_telemetry or (
                 self._telemetry is not None and self._telemetry.destination(session.session_id) is not None
@@ -188,10 +192,17 @@ class ExpertManagementRuntime:
         holder = grant.session if grant is not None else self.authority.pending_holder
         return self._control.disconnect(guard, holder) if holder is not None else guard
 
+    def latch_control_loss(self, guard: ControlGuardState) -> ControlGuardState:
+        """Require a fresh authenticated connection after a confirmed local outage."""
+        self._revoked_connections.update(self._sessions)
+        return self._control.sync_fault(replace(guard, fault_latched=True))
+
     def apply_seat_control(
         self, guard: ControlGuardState, session: ControlSession, action: str, now_s: float,
     ) -> tuple[ControlGuardState, dict[str, object]]:
         """Apply an already-authorized application seat transition on the simulation thread."""
+        if session.connection_id in self._revoked_connections:
+            return guard, {"accepted": False, "reason": "session_disabled", "phase": self.authority.phase.value}
         return self._control.dispatch(
             guard, session, {"type": action, "session_id": session.session_id}, recipient=None, now_s=now_s,
         )
@@ -201,6 +212,7 @@ class ExpertManagementRuntime:
             closed, self._closed_connections = self._closed_connections, []
         for connection_id in closed:
             session = self._sessions.pop(connection_id, None)
+            self._revoked_connections.discard(connection_id)
             self._last_authority_results.pop(connection_id, None)
             if session is not None:
                 if connection_id in self._session_events:
@@ -289,6 +301,9 @@ class ExpertManagementRuntime:
         blocked_reason = self._blocked_reason()
         if blocked_reason is not None:
             guard = self.revoke_active_control(guard)
+        elif connection_id in self._revoked_connections:
+            # Old requests must never revoke the new driver's grant.
+            blocked_reason = "fault_latched" if guard.fault_latched else "session_disabled"
         if handler is not None:
             return handler(guard, session, message, now_s)
 

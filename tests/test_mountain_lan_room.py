@@ -84,6 +84,12 @@ class TestMountainLanRoom(unittest.TestCase):
             self.assertEqual(host.config.host, advertised)
 
     def test_host_lan_loss_pauses_authoritative_clock_even_if_local_sockets_survive(self):
+        self._check_host_lan_loss(close_local_first=False)
+
+    def test_host_lan_loss_still_latches_if_local_driver_socket_already_closed(self):
+        self._check_host_lan_loss(close_local_first=True)
+
+    def _check_host_lan_loss(self, *, close_local_first):
         with TemporaryDirectory(prefix="rover-room-lan-pause-") as directory, ExitStack() as resources:
             port = _available_base_port()
             host = DeliveryLanConnection(DeliveryLanConfig(_HOST, port, "A", None, "owner"),
@@ -103,6 +109,11 @@ class TestMountainLanRoom(unittest.TestCase):
             self._wait_for(host, lambda view: all(
                 not vehicle["parking_brake"] for vehicle in view["state"]["vehicles"].values()))
 
+            if close_local_first:
+                host.close(wait=True, keep_room=True)
+                lost = self._wait_for(peer, lambda view: not view["controls"]["A"]["connected"])
+                self.assertFalse(lost["controls"]["A"]["ai"])
+                self.assertFalse(host.room.host_reset_required)
             host.room.set_lan_available(False)
             self.assertTrue(host.done.wait(4.0))
             self.assertTrue(peer.done.wait(4.0))
@@ -114,13 +125,34 @@ class TestMountainLanRoom(unittest.TestCase):
             still_frozen = self._wait_for(reconnect, lambda view: view.get("pause_reason") == "host_network_unavailable")
             self.assertEqual(still_frozen["state"]["elapsed_s"], frozen["state"]["elapsed_s"])
             self.assertTrue(all(vehicle["parking_brake"] for vehicle in frozen["state"]["vehicles"].values()))
+            self.assertTrue(still_frozen["controls"]["A"]["fault_latched"])
+            self.assertFalse(still_frozen["controls"]["B"]["fault_latched"])
+            self.assertTrue(host.room.host_reset_required)
 
             host.room.set_lan_available(True)
             waiting = self._wait_for(reconnect, lambda view: view.get("pause_reason") == "drivers_disconnected")
             self.assertEqual(waiting["state"]["elapsed_s"], frozen["state"]["elapsed_s"])
             reconnect.activate_input()
-            resumed = self._wait_for(reconnect, lambda view: view["state"]["elapsed_s"] > frozen["state"]["elapsed_s"])
+            self.assertTrue(reconnect.done.wait(4))
+            self.assertTrue(reconnect.reset_required)
+            self.assertTrue(host.room.host_reset_required)
+            # The unaffected peer can return first. Neither rejoining the room
+            # nor receiving fresh peer input clears the owner's latch.
+            guest = DeliveryLanConnection(peer.config)
+            resources.callback(guest.close, wait=True)
+            guest.start()
+            guest.activate_input()
+            resumed = self._wait_for(guest, lambda view: view["state"]["elapsed_s"] > frozen["state"]["elapsed_s"])
             self.assertTrue(all(vehicle["parking_brake"] for vehicle in resumed["state"]["vehicles"].values()))
+            self.assertTrue(resumed["controls"]["A"]["fault_latched"])
+            confirmed = DeliveryLanConnection(replace(reconnect.config, reset_fault=True), returning_room=host.room)
+            resources.callback(confirmed.close, wait=True)
+            confirmed.start()
+            confirmed.activate_input()
+            back = self._wait_for(confirmed, lambda view: view["controls"]["A"]["receiving"])
+            self.assertFalse(back["controls"]["A"]["fault_latched"])
+            self.assertTrue(back["state"]["vehicles"]["A"]["parking_brake"])
+            self.assertFalse(host.room.host_reset_required)
 
     def test_cancelled_room_finishes_even_before_its_listener_starts(self):
         provision = Mock(side_effect=AssertionError("cancelled room must not load certificates"))

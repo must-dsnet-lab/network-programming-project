@@ -753,8 +753,11 @@ public final class GuestActivity extends Activity {
             }
             String detail = state.optString("message", "请检查局域网和房间状态，再重连本局。");
             if (!retryError.isEmpty()) detail = retryError;
-            if (!lanAvailable) detail = hosting ? "房间已暂停，请恢复建房时的局域网地址。"
-                    : "本机局域网已断开，请恢复网络。";
+            if (!lanAvailable) {
+                if (!hosting) detail = "本机局域网已断开，请恢复网络。";
+                else if (resetRequired) detail = "房间已暂停。恢复建房时的局域网地址后，请点「复位并重连」。";
+                else detail = "房间已暂停，请恢复建房时的局域网地址。";
+            }
             if (!signedIn) detail = "登录已过期，请返回大厅重新登录原账号。";
             show(driveNotice, detail, FAIL);
             updateButtons();

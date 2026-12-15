@@ -16,7 +16,7 @@ Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Wind
 | Android ARM64 | 安装 `RoverTianmenDelivery-Android-ARM64-0.3.3.apk`。导入账号服务配置、登录，随后创建房间或导入队友的邀请。 |
 | Windows 开发端 | 启动统一账号服务并把它生成的 `tianmen-accounts.json` 交给玩家。结算由房主上报至中央 SQLite，玩家可在 Windows 的「我的联机记录」查询本人参与的房间。 [部署及查询](docs/final-mountain-transport-scenario.md#tianmen-central-accounts) |
 
-联机流程是 **连接同一个账号服务 → 两人用各自账号登录 → 房主创建房间 → 队友导入 `.rover-room` → 开车会车、分别装卸 → 两端结算**。两台设备需要能访问账号服务，也需要能与房主交换房间 TCP 和 UDP。Windows 和安卓均可担任房主。断网恢复使用「重连本局」，取得控制权后再手动解除驻车。 [房间与重连规则](docs/development-roadmap.md#mountain-lan-reconnect)
+联机流程是 **连接同一个账号服务 → 两人用各自账号登录 → 房主创建房间 → 队友导入 `.rover-room` → 开车会车、分别装卸 → 两端结算**。两台设备需要能访问账号服务，也需要能与房主交换房间 TCP 和 UDP。Windows 和安卓均可担任房主。开局后房主本机失去局域网，恢复原地址后用「复位并重连」。队友仅受连带暂停时用「重连本局」。重新取得控制后手动解除驻车。 [房间与重连规则](docs/development-roadmap.md#mountain-lan-reconnect)
 
 已完成 Windows 与 Android 两个房主方向的短途联机，中央库中有两车完成装卸的结算。项目负责人已实测三种本地断网场景。当前代码基线全量回归 996 项通过，1 项桌面 OpenGL 用例在离屏环境跳过。两台 Windows 的完整运输、校园网、受控跨网段与安卓完整应用的同端口重建分别验收。 [分版本证据](docs/verification.md#tianmen-previsual-verification)
 
@@ -164,7 +164,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 | 1.5 同机双窗 | [两个 UE5 驾驶位](docs/mountain-engine-migration.md#ue5-shared)共用一局。短途两端装卸后只记一场本机运输。 |
 | 1.6 局域网 | 登录后在「驾驶画面」选择 UE5 或 PySide6，电脑和 Android 平板或手机可互换房主。Android 0.3.4 跟进车辆和道路数据。 |
 | 1.7 恢复与兼容 | UE5 断线按 `R` 重试，保护停车时按提示用 `Enter` 复位。同一大厅中可返回原画面和驾驶位。双方主动退席与中止分开记录，见[联合验收](docs/tianmen-ue5-acceptance.md#drive-17)。 |
-| 2.1 驾驶提示 | [重连与车内反馈](docs/mountain-engine-migration.md#ue5-21)已接入。房主断网或两席同时离线时，双方驻车，运输停表。断线保留驾驶画面，三端都取消自动复位和预选框。平板用 Android 0.3.7 复验本车按需复位与独自返场。 |
+| 2.1 驾驶提示 | [重连与车内反馈](docs/mountain-engine-migration.md#ue5-21)已接入。房主断网或两席同时离线时，双方驻车，运输停表。断线保留驾驶画面，三端都取消自动复位和预选框。Android 0.3.8 和 Windows 已接入房主本车断网保护。待实机复验复位、UE 切回提示音与独自返场。 |
 
 配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在大厅先选驾驶位、路线与难度，再点随路线变化的「UE5 …试驾」。A 车满载上山卸货，B 车空载下山装货。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。早期 2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
 
