@@ -189,7 +189,8 @@ class SharedPackage(unittest.TestCase):
         self.wait(lambda: abs(sim.vehicle("B").truck.speed_mps) < .01)
         self.ok(self.android.set_lan_available(True))
         self.wait(lambda: self.mobile.get("guest_reconnect_ready"))
-        self.ok(self.android.join(True))
+        self.assertFalse(self.mobile["reset_required"])
+        self.ok(self.android.join(False))
         self.wait(self._ready)
         self.ok(self.android.leave())
         self.wait(lambda: sim.ai_truck == "B")
@@ -217,6 +218,31 @@ class SharedPackage(unittest.TestCase):
         self._open(DeliveryRoomInvite.load(path).connection_config())
         self.wait(self._ready)
         driver = self.room.window.driver
+        # Simulate Android's network callback, keeping the same Android room,
+        # UE process and private account service. The guest can return first.
+        original = self.room.connection
+        self.ok(self.android.set_lan_available(False))
+        self.wait(lambda: self.mobile.get("host_reconnect") and self.room.window.room_prompt == "host_retry")
+        self.assertFalse(self.room.window.reconnect_reset.isVisible())
+        self.assertFalse(self.mobile["reset_required"])
+        frozen = sim.elapsed_s
+        until = monotonic() + .65  # Longer than the control timeout.
+        self.wait(lambda: monotonic() >= until)
+        self.assertEqual(sim.elapsed_s, frozen)
+        self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))
+        self.assertIsNone(sim.ai_truck)
+        self.ok(self.android.set_lan_available(True))
+        self.wait(lambda: self.mobile.get("host_returnable"))
+        self.room.window.reconnect_button.click()
+        self.wait(lambda: self.room.connection is not original and self.room.window.seat_confirmed
+                  and not self.room.window.connection_error and sim.elapsed_s > frozen)
+        self.assertTrue(sim.vehicle("A").parking_brake)
+        self.assertFalse(self.room.connection.config.reset_fault)
+        self.ok(self.android.return_to_host(False))
+        self.wait(self._ready)
+        self.assertIs(self.room.window.driver, driver)
+        self.assertTrue(all(sim.vehicle(s).parking_brake for s in "AB"))
+        print("Android host network pause, Windows guest first, no reset PASS", flush=True)
         self.ok(self.android.action("cargo"))
         self.wait(lambda: self.room.window.simulation.vehicle("A").cargo_serviced)
         # Inject one E edge after a real UE packet, without emulating the adapter or the account server.

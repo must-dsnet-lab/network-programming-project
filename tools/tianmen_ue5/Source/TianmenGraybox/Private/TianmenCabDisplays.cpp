@@ -28,6 +28,7 @@ const FLinearColor Accent(0.28f, 0.92f, 0.81f);
 const FLinearColor InstructionYellow(1.0f, 0.74f, 0.24f);
 const FLinearColor MandatoryRed(1.0f, 0.11f, 0.075f);
 const FLinearColor Warning(1.0f, 0.52f, 0.20f);
+const FLinearColor Confirmed(0.12f, 0.98f, 0.34f);
 
 class FDashboardTextItem final : public FCanvasTextItem
 {
@@ -300,6 +301,44 @@ FLinearColor FTaskAssignmentView::NextStepColor() const
     return bMustEnterBay ? MandatoryRed : InstructionYellow;
 }
 
+FString FTaskAssignmentView::Heading(bool bChinese) const
+{
+    if (Notice == EDriveNotice::Leaving) { return bChinese ? TEXT("正在退出") : TEXT("LEAVING"); }
+    if (bLinkLost) { return LinkTitle; }
+    switch (Notice)
+    {
+    case EDriveNotice::Online: return bChinese ? TEXT("本车已在线") : TEXT("BACK ONLINE");
+    case EDriveNotice::Impact: return bChinese ? TEXT("碰到障碍") : TEXT("IMPACT");
+    case EDriveNotice::Loaded: return bChinese ? TEXT("装货完成") : TEXT("LOADED");
+    case EDriveNotice::Unloaded: return bChinese ? TEXT("卸货完成") : TEXT("UNLOADED");
+    case EDriveNotice::PeerLost: return bChinese ? TEXT("队友断线") : TEXT("PEER OFFLINE");
+    case EDriveNotice::PeerProtected: return bChinese ? TEXT("队友保护停车") : TEXT("PEER STOPPED");
+    case EDriveNotice::PeerLeft: return bChinese ? TEXT("队友已退出") : TEXT("PEER LEFT");
+    case EDriveNotice::AI: return bChinese ? TEXT("AI 驾驶中") : TEXT("AI DRIVING");
+    case EDriveNotice::Finished: return bChinese ? TEXT("运输完成") : TEXT("COMPLETE");
+    case EDriveNotice::Failed: return bChinese ? TEXT("运输中断") : TEXT("ENDED");
+    default: break;
+    }
+    if (bLowHealth) { return bChinese ? TEXT("耐久过低") : TEXT("LOW DURABILITY"); }
+    if (bMayMerge) { return bChinese ? TEXT("可并线") : TEXT("MERGE CLEAR"); }
+    return bChinese ? TEXT("运输任务") : TEXT("TRANSPORT TASK");
+}
+
+FLinearColor FTaskAssignmentView::HeadingColor() const
+{
+    if (bLinkLost || Notice == EDriveNotice::Failed || Notice == EDriveNotice::Impact ||
+        Notice == EDriveNotice::PeerLost || Notice == EDriveNotice::PeerProtected || Notice == EDriveNotice::PeerLeft)
+    {
+        return Warning;
+    }
+    if (Notice == EDriveNotice::None)
+    {
+        if (bLowHealth) { return Warning; }
+        return bMayMerge ? Confirmed : TextColor;
+    }
+    return Notice == EDriveNotice::Leaving || Notice == EDriveNotice::AI ? Accent : Confirmed;
+}
+
 FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese)
 {
     const auto Label = [bChinese](const TCHAR* Chinese, const TCHAR* English)
@@ -362,10 +401,30 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     }
     else if (Frame.InputBlocked())
     {
-        Task.bLinkLost = Frame.Status != TEXT("paused") && Frame.Status != TEXT("waiting");
-        if (Task.bLinkLost) { Task.Teammate = Label(TEXT("暂无数据"), TEXT("NO DATA")); }
+        Task.bLinkLost = Frame.LinkLost();
+        if (Task.bLinkLost)
+        {
+            Task.Teammate = Label(TEXT("暂无数据"), TEXT("NO DATA"));
+            Task.LinkTitle = Label(TEXT("本车控制"), TEXT("DRIVER LINK"));
+        }
         if (Frame.Status == TEXT("reconnecting")) { Task.NextStep = Label(TEXT("已中断 · R 重试"), TEXT("LINK LOST / R RETRY")); }
-        else if (Frame.Status == TEXT("reset_required")) { Task.NextStep = Label(TEXT("Enter 复位并重试"), TEXT("ENTER RESET + RETRY")); }
+        else if (Frame.Status == TEXT("host_offline") || Frame.Status == TEXT("host_retry"))
+        {
+            Task.LinkTitle = Frame.CanRetry() ? Label(TEXT("运输暂停"), TEXT("TRIP PAUSED"))
+                : Label(TEXT("主控断线"), TEXT("HOST OFFLINE"));
+            Task.NextStep = Frame.CanRetry() ? Label(TEXT("R 重试"), TEXT("R RETRY"))
+                : Label(TEXT("等待上线"), TEXT("WAIT FOR NETWORK"));
+        }
+        else if (Frame.Status == TEXT("both_offline"))
+        {
+            Task.LinkTitle = Label(TEXT("全车断线"), TEXT("BOTH OFFLINE"));
+            Task.NextStep = Label(TEXT("运输暂停"), TEXT("TRIP PAUSED"));
+        }
+        else if (Frame.Status == TEXT("reset_required"))
+        {
+            Task.LinkTitle = Label(TEXT("保护停车"), TEXT("SAFETY STOP"));
+            Task.NextStep = Label(TEXT("Enter 复位并重试"), TEXT("ENTER RESET + RETRY"));
+        }
         else if (Frame.Status == TEXT("offline")) { Task.NextStep = Label(TEXT("已断线 · 等待"), TEXT("WAIT FOR NETWORK")); }
         else if (Frame.Status == TEXT("login_required")) { Task.NextStep = Label(TEXT("Alt+Tab 回大厅"), TEXT("ALT+TAB TO SIGN IN")); }
         else if (Frame.Status == TEXT("retrying")) { Task.NextStep = Label(TEXT("正在重试…"), TEXT("RECONNECTING")); }
@@ -407,6 +466,7 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
     }
     else if (bMerge && bYield)
     {
+        Task.bMayMerge = true;
         Task.NextStep = Player.bParked ? Label(TEXT("P 松闸后出湾"), TEXT("P RELEASE AND MERGE"))
             : Label(TEXT("低速并回主路"), TEXT("MERGE SLOWLY"));
     }
@@ -421,14 +481,19 @@ FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChine
         if (bWaiting) { Task.Teammate += Label(TEXT(" · 待会车"), TEXT(" / APPROACH")); }
         else if (bReady) { Task.Teammate += Label(TEXT(" · 准备会车"), TEXT(" / READY TO PASS")); }
         else if (bPassing) { Task.Teammate += Label(TEXT(" · 会车中"), TEXT(" / PASSING")); }
-        else if (bMerge) { Task.Teammate += Label(TEXT(" · 可并线"), TEXT(" / MERGE")); }
+        else if (bMerge && !Frame.YieldingTruck.IsEmpty())
+        {
+            Task.Teammate += bYield ? Label(TEXT(" · 已通过"), TEXT(" / PASSED"))
+                : Label(TEXT(" · 可并线"), TEXT(" / MERGE CLEAR"));
+        }
         else if (Frame.Phase == TEXT("complete")) { Task.Teammate += Label(TEXT(" · 会车完成"), TEXT(" / PASSED")); }
         else if (Frame.Phase == TEXT("aborted")) { Task.Teammate += Label(TEXT(" · 会车中断"), TEXT(" / ABORTED")); }
     }
     return Task;
 }
 
-FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehicleView& Vehicle)
+FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehicleView& Vehicle,
+    const FTianmenDeliveryFeedback* Feedback)
 {
     const auto& Player = Frame.Player();
     Vehicle.SpeedKmh = Player.SpeedMps * 3.6;
@@ -439,12 +504,68 @@ FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehi
     Vehicle.BayCenterM = Frame.BayCenterM;
     const bool bChinese = Vehicle.ChineseFont != nullptr;
     auto Assignment = DeliveryTask(Frame, bChinese);
+    if (Feedback)
+    {
+        Assignment.SignalStep = Feedback->SignalStep;
+        Assignment.Notice = Feedback->Notice;
+        if (Feedback->Notice == EDriveNotice::Leaving)
+        {
+            Assignment.bLinkLost = Assignment.bMustEnterBay = Assignment.bMayMerge = false;
+            Assignment.LinkTitle = bChinese ? TEXT("正在退出") : TEXT("LEAVING");
+            Assignment.NextStep = bChinese ? TEXT("返回大厅") : TEXT("RETURNING");
+            return Assignment;
+        }
+    }
     if (!Vehicle.bParked && !Vehicle.bReverse && !Vehicle.SpeedLimitKmh && !Player.bInZone && !Player.bServiced
         && !Frame.bDone && !Frame.InputBlocked() && Vehicle.SpeedKmh < 0.1 && Frame.YieldingTruck.IsEmpty())
     {
         Assignment.NextStep = bChinese ? TEXT("轻点 Shift 升档") : TEXT("TAP SHIFT TO SELECT SPEED");
     }
     return Assignment;
+}
+
+// Replace stale vehicle data on both instruments. Keep the two text baselines
+// completely clear of the moving scan bands, even on the small navigation screen.
+static void DrawSignalPanel(const FDisplayCanvas& Screen, const FTaskAssignmentView& Task, double Height)
+{
+    constexpr double Width = 640.0;
+    const double Mid = Height * 0.5;
+    if (Task.Notice == EDriveNotice::Leaving)
+    {
+        Screen.Box({0, 0}, {Width, Height}, Background);
+        Screen.Box({76, Mid - 70}, {8, 140}, Accent);
+        Screen.Text(Task.LinkTitle, {114, Mid - 76}, 4.9, TextColor, false, 462);
+        Screen.Text(Task.NextStep, {114, Mid + 15}, 3.0, Muted);
+        return;
+    }
+    const FLinearColor Dark(0.037f, 0.009f, 0.007f), Band(0.23f, 0.038f, 0.012f);
+    const FLinearColor Edge(0.95f, 0.18f, 0.033f);
+    Screen.Box({0, 0}, {Width, Height}, Dark);
+    Screen.Box({0, 0}, {Width, 34}, Band);
+    Screen.Box({0, Height - 34}, {Width, 34}, Band);
+    Screen.Box({0, 28}, {Width, 6}, Edge);
+    Screen.Box({0, Height - 34}, {Width, 6}, Edge);
+    // Crossed-out reception bars remain recognizable with navigation folded or at a glance.
+    for (int I = 0; I < 4; ++I)
+    {
+        const double H = 28.0 + I * 27;
+        Screen.Box({52.0 + I * 27, Mid + 52 - H}, {17, H}, Warning);
+    }
+    Screen.Line({43, Mid - 61}, {157, Mid + 57}, 23, Dark);
+    Screen.Line({43, Mid - 61}, {157, Mid + 57}, 10, Edge);
+    Screen.Text(Task.LinkTitle, {201, Mid - 90}, 4.6, Warning, false, 406);
+    Screen.Text(Task.NextStep, {201, Mid - 2}, 4.45, TextColor, false, 406);
+    if (!Task.SignalStep) { return; }
+    // Three broken streaks cross each margin in opposite directions at 15 Hz.
+    for (int I = 0; I < 3; ++I)
+    {
+        const double X = (Task.SignalStep * 41 + 197 * I) % 500;
+        Screen.Box({X, 5.0 + I * 9}, {128, 6}, I == 1 ? Warning : Edge);
+        Screen.Box({Width - X - 128, Height - 11.0 - I * 9}, {128, 6}, I == 1 ? Edge : Warning);
+    }
+    const double Scan = 41.0 + (Height - 92.0) * (Task.SignalStep - 1) / 17.0;
+    Screen.Box({0, Scan}, {168, 10}, Band);
+    Screen.Box({10, Scan + 2}, {76, 5}, Edge);
 }
 
 bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
@@ -463,10 +584,16 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
         return false;
     }
 
+    if (Assignment.ReplacesInstruments())
+    {
+        DrawSignalPanel(Screen, Assignment, Height);
+        return true;
+    }
     Screen.Box(FVector2D::ZeroVector, FVector2D(Width, Height), Background);
     Screen.Box(FVector2D(0, 0), FVector2D(Width, 56), Panel);
     Screen.Box(FVector2D(0, 55), FVector2D(Width, 2), Rule);
-    Screen.Text(Screen.Label(TEXT("运输任务"), TEXT("TRANSPORT TASK")), FVector2D(TaskLeft, 6), 3.0);
+    Screen.Text(Assignment.Heading(Vehicle.ChineseFont != nullptr), FVector2D(TaskLeft, 6), 3.0,
+        Assignment.HeadingColor(), false, 213.0);
     if (!Assignment.TripLabel.IsEmpty())
     {
         Screen.Text(Assignment.TripLabel, FVector2D(244, 12), 2.1, Muted, false, Divider - 259.0);
@@ -496,8 +623,7 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
         double Y = 69.0;
         if (!Assignment.NextStep.IsEmpty())
         {
-            DrawTaskLine(Assignment.bLinkLost ? Screen.Label(TEXT("本车控制"), TEXT("DRIVER LINK"))
-                : Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Assignment.bLinkLost ? Warning : Accent);
+            DrawTaskLine(Screen.Label(TEXT("下一步"), TEXT("NEXT STEP")), Y, 2.05, Accent);
             DrawTaskLine(Assignment.NextStep, Y + 31.0, 3.45, Assignment.NextStepColor());
             Y += 87.0;
         }
@@ -543,19 +669,11 @@ bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehi
     {
         DrawVehicleLine(Screen.Label(TEXT("待起步"), TEXT("READY")), 230.0, 2.25, Muted);
     }
-    // One brief broken trace along the divider. Never flash over the action or numbers.
-    if (Assignment.SignalStep > 0)
-    {
-        const double Y = 66.0 + 21.0 * Assignment.SignalStep;
-        Screen.Box({Divider - 16.0, Y}, {30.0, 3.0}, Accent);
-        Screen.Box({Divider - 8.0, Y + 6.0}, {15.0, 2.0}, Warning);
-        Screen.Box({Divider - 12.0, Y + 13.0}, {20.0, 2.0}, Muted);
-    }
     return true;
 }
 
 bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
-    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm)
+    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm, const FTaskAssignmentView& Task)
 {
     constexpr double Width = 640.0;
     constexpr double Height = 358.0;
@@ -565,6 +683,11 @@ bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const
         return false;
     }
 
+    if (Task.ReplacesInstruments())
+    {
+        DrawSignalPanel(Screen, Task, Height);
+        return true;
+    }
     const FLinearColor MapBackground(0.006f, 0.016f, 0.023f);
     Screen.Box(FVector2D::ZeroVector, FVector2D(Width, Height), MapBackground);
     if (Route.Samples.Num() < 2)

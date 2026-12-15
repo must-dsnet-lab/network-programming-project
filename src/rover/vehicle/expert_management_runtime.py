@@ -48,7 +48,7 @@ class ExpertManagementRuntime:
         self, trusted: dict[str, bytes], operation_timeout_s: float, *,
         accounts: AccountStore | None = None,
         session_handlers: Mapping[str, SessionMessageHandler] | None = None,
-        control_blocked: Callable[[], bool] | None = None,
+        control_blocked: Callable[[], bool | str] | None = None,
         authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
         claim_account_seat: Callable[[str], bool] | None = None,
     ):
@@ -103,9 +103,13 @@ class ExpertManagementRuntime:
     def telemetry_destinations(self) -> tuple[tuple[str, int], ...]:
         return self._telemetry.destinations() if self._telemetry is not None else ()
 
+    def _blocked_reason(self) -> str | None:
+        blocked = self._control_blocked and self._control_blocked()
+        if not blocked:
+            return None
+        return blocked if isinstance(blocked, str) else "seat_left"
+
     def _can_control(self, session: ControlSession) -> bool:
-        if self._control_blocked is not None and self._control_blocked():
-            return False
         return session.role == "operator" and (
             not self.dynamic_telemetry or (
                 self._telemetry is not None and self._telemetry.destination(session.session_id) is not None
@@ -172,12 +176,17 @@ class ExpertManagementRuntime:
         return self._control.last_lease_expiry
 
     def advance_time(self, guard: ControlGuardState, now_s: float) -> ControlGuardState:
+        # An application pause can arrive during a receive batch. Revoke its
+        # grant before running the watchdog. Existing latched faults survive.
+        if self._blocked_reason() is not None:
+            guard = self.revoke_active_control(guard)
         return self._control.advance_time(guard, now_s)
 
     def revoke_active_control(self, guard: ControlGuardState) -> ControlGuardState:
-        """Revoke the human grant when the application permanently closes its seat."""
+        """Cancel active or pending control, including a transfer still stopping."""
         grant = self.authority.grant
-        return self._control.disconnect(guard, grant.session) if grant is not None else guard
+        holder = grant.session if grant is not None else self.authority.pending_holder
+        return self._control.disconnect(guard, holder) if holder is not None else guard
 
     def apply_seat_control(
         self, guard: ControlGuardState, session: ControlSession, action: str, now_s: float,
@@ -275,11 +284,17 @@ class ExpertManagementRuntime:
             return guard, _error("invalid_session")
         if self.dynamic_telemetry:
             self._session_activity[connection_id] = now_s
+        # The link can drop between the watchdog check and this request. Use
+        # one decision for revocation, the reported holder and allowed actions.
+        blocked_reason = self._blocked_reason()
+        if blocked_reason is not None:
+            guard = self.revoke_active_control(guard)
         if handler is not None:
             return handler(guard, session, message, now_s)
 
         if message_type == "query_authority":
-            return guard, ("query_authority_result", self._status(guard, session, now_s, queue_wait_ms))
+            status = self._status(guard, session, now_s, queue_wait_ms, blocked=blocked_reason is not None)
+            return guard, ("query_authority_result", status)
 
         if message_type == "prepare_telemetry":
             if self._telemetry is None or peer_address is None:
@@ -287,9 +302,9 @@ class ExpertManagementRuntime:
             token = self._telemetry.issue(session_id, now_s=now_s, expected_ip=peer_address[0])
             return guard, ("prepare_telemetry_result", {"token": token, "port": self._registration_port})
 
-        if self._control_blocked is not None and self._control_blocked():
+        if blocked_reason is not None:
             return guard, (f"{message_type}_result", {
-                "accepted": False, "reason": "seat_left", "phase": self.authority.phase.value,
+                "accepted": False, "reason": blocked_reason, "phase": self.authority.phase.value,
             })
         if session.role != "operator":
             return guard, (f"{message_type}_result", {
@@ -327,7 +342,7 @@ class ExpertManagementRuntime:
         return guard, (f"{message_type}_result", fields)
 
     def _status(
-        self, guard: ControlGuardState, session: ControlSession, now_s: float, queue_wait_ms: float,
+        self, guard: ControlGuardState, session: ControlSession, now_s: float, queue_wait_ms: float, *, blocked: bool,
     ) -> dict[str, object]:
         authority = self.authority
         grant = authority.grant
@@ -356,7 +371,7 @@ class ExpertManagementRuntime:
             result["telemetry_registered"] = (
                 self._telemetry is not None and self._telemetry.destination(session.session_id) is not None
             )
-        if session.role != "operator":
+        if session.role != "operator" or blocked:
             return result
         if grant is not None and grant.session == session:
             result["generation"] = generation
@@ -494,7 +509,7 @@ def expert_management_listener(
     operation_timeout_s: float = 1.0,
     accounts: AccountStore | None = None,
     session_handlers: Mapping[str, SessionMessageHandler] | None = None,
-    control_blocked: Callable[[], bool] | None = None,
+    control_blocked: Callable[[], bool | str] | None = None,
     authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
     claim_account_seat: Callable[[str], bool] | None = None,
     reuse_address: bool = False,

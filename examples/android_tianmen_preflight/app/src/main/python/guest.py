@@ -22,6 +22,8 @@ from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountP
 _FILE_LIMIT = 16_384
 _BRAKE = MountainDriveInput(0.0, 1.0, 0.0)
 _UNREADABLE_STATE = "房间数据无法读取，请核对两端版本后重新加入。"
+_HOST_PAUSED = "房主网络中断，房间已暂停。请等房主网络恢复后手动重连本局。"
+_RESET_NEEDED = "本车已保护停车。请勾选显式复位后再重连本局。"
 _HISTORY_HINT = "可在电脑登录同一账号，打开「局域网联机 → 我的联机记录」查看。"
 _FEEDBACK = {
     "parked": "驻车制动已接合。",
@@ -110,6 +112,7 @@ class GuestSession:
         self._leaving = False
         self._lan_available = True
         self._reconnect_target = None
+        self._reset_required = False
         self._control_established = False
 
     def _load(self, text: str, loader):
@@ -136,6 +139,7 @@ class GuestSession:
             self._profile, self._login = profile, None
             if self._reconnect_target == "guest":
                 self._reconnect_target = None
+                self._reset_required = False
         return _ok()
 
     def register(self, username: str, password: str) -> str:
@@ -170,7 +174,9 @@ class GuestSession:
             return _error(str(exc))
         except OSError:
             return _error("无法在应用内读取房间邀请。")
-        self._reconnect_target = None
+        if self._reconnect_target == "guest":
+            self._reconnect_target = None
+            self._reset_required = False
         return _ok(seat=self._invite.seat, host=self._invite.host)
 
     def _busy(self) -> bool:
@@ -181,6 +187,9 @@ class GuestSession:
         if hosted is not None and hosted.room.done.is_set():
             hosted.certificate_store.cleanup()
             self._hosted = None
+            if self._reconnect_target == "host":
+                self._reconnect_target = None
+                self._reset_required = False
             self._archive_warning = hosted.room.archive_warning
             if hosted.closing and self._status == "closed":
                 self._message = self._archive_warning or "已关闭自建房间。"
@@ -193,6 +202,7 @@ class GuestSession:
         self._archive_warning = None
         self._view = self._simulation = None
         self._map = "null"
+        self._reset_required = False
         self._control_established = False
         connection.start()
         return _ok()
@@ -287,9 +297,12 @@ class GuestSession:
         if hosted is not None:
             hosted.room.set_lan_available(available)
         if not available and self._busy():
-            self._disconnect_for_reconnect("本机局域网中断，车辆已停车。恢复网络后可重连本局。")
+            self._disconnect_for_reconnect(
+                "房主网络中断，房间已暂停。请恢复建房时使用的局域网地址。" if hosted is not None
+                else "本机局域网中断，驾驶已停止。恢复网络后请手动重连本局。"
+            )
         elif available and self._reconnect_target is not None:
-            self._message = "本机网络已恢复，请手动重连本局。"
+            self._message = _RESET_NEEDED if self._reset_required else "本机网络已恢复，请手动重连本局。"
         return _ok()
 
     def _disconnect_for_reconnect(self, message: str) -> None:
@@ -312,7 +325,8 @@ class GuestSession:
         own_control = controls[connection.config.seat]
         # A newly connected driver can see the old latch before its requested reset is processed.
         if self._control_established and own_control["fault_latched"] and not self._leaving and state.get("result") is None:
-            self._disconnect_for_reconnect("本车已保护停车。勾选显式复位后再重连本局。")
+            self._reset_required = True
+            self._disconnect_for_reconnect(_RESET_NEEDED)
             return
         simulation = self._simulation
         if simulation is None:
@@ -352,15 +366,24 @@ class GuestSession:
             return "已退出驾驶位", f"AI 已接管 {seat} 车。房间开放时可以返回本局。"
         return unknown
 
+    def _last_frame_latched(self, connection: DeliveryLanConnection, view: dict | None) -> bool:
+        if not self._control_established or not isinstance(view, dict) or view.get("seat") != connection.config.seat:
+            return False
+        world, controls = view.get("state"), view.get("controls")
+        own = controls.get(connection.config.seat) if isinstance(controls, dict) else None
+        return (isinstance(world, dict) and world.get("result") is None
+                and isinstance(own, dict) and own.get("fault_latched") is True)
+
     def state(self) -> str:
         connection = self._connection
         feedback = None
         if connection is not None:
             view = connection.consume_snapshot()
+            host_paused = isinstance(view, dict) and view.get("pause_reason") == "host_network_unavailable"
             if view is not None and self._status in ("joining", "joined") and not connection.done.is_set():
                 try:
-                    if self._hosted is None and view.get("pause_reason") == "host_network_unavailable":
-                        self._disconnect_for_reconnect("房主局域网中断。请等房主恢复网络后重连本局。")
+                    if self._hosted is None and host_paused:
+                        self._disconnect_for_reconnect(_HOST_PAUSED)
                     else:
                         self._update_view(connection, view)
                 except (AttributeError, KeyError, TypeError, ValueError):
@@ -380,8 +403,19 @@ class GuestSession:
                         hosted.room.close()
                 if connection.login_expired:
                     self._login = None
-                if self._status == "joined" and not self._leaving and not connection.left_voluntarily.is_set():
-                    self._reconnect_target = "host" if hosted is not None else "guest"
+                # The last frame or the authority rejection may arrive between UI polls.
+                # An unclassified socket failure alone never authorizes a reset prompt.
+                if (self._status in ("joining", "joined") and not self._leaving
+                        and not connection.left_voluntarily.is_set()):
+                    if connection.reset_required is True or self._last_frame_latched(connection, view):
+                        self._reset_required = True
+                        self._status, self._message = "closed", _RESET_NEEDED
+                    elif host_paused or connection.host_network_unavailable is True:
+                        self._status, self._message = "closed", _HOST_PAUSED
+                    if self._status == "closed":
+                        self._view = None
+                    if self._status in ("joined", "closed"):
+                        self._reconnect_target = "host" if hosted is not None else "guest"
                 if connection.error is not None and self._status != "closed":
                     self._status, self._message = "failed", connection.error
                 elif self._status not in ("failed", "closed"):
@@ -407,6 +441,7 @@ class GuestSession:
             "seat": seat,
             "view": self._view, "feedback": feedback,
             "lan_available": self._lan_available,
+            "reset_required": self._reset_required,
             "guest_reconnect": guest_reconnect,
             "guest_reconnect_ready": guest_reconnect and self._lan_available and not self._busy(),
             "host_active": hosted is not None,
@@ -463,6 +498,7 @@ class GuestSession:
         self._status, self._message, self._leaving = "closed", "已与房间断开。", False
         self._departure_title = None
         self._reconnect_target = None
+        self._reset_required = False
         if self._busy():
             self._connection.submit_input(_BRAKE)
             self._connection.close()

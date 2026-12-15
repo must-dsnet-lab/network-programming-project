@@ -35,6 +35,8 @@ class TestTianmenUESession(unittest.TestCase):
                         self.assertEqual(sim.difficulty.value, difficulty)
                         self.assertEqual((sim.road.bay_start_m + sim.road.bay_end_m) / 2, bay)
                         state = session.snapshot()
+                        for role in ("A", "B"):
+                            self.assertEqual(state[role.lower()]["collisions"], sim.vehicle(role).impact.collision_count)
                         self.assertEqual((state["route"], state["difficulty"]), (route, difficulty))
                         self.assertEqual((state["start_m"], state["end_m"], state["bay_center_m"]),
                                          (start, 5950, bay))

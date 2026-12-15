@@ -35,7 +35,7 @@ _PERIODIC_SNAPSHOT_S = 0.10
 _INPUT_STALE_S = 0.2
 _AUTHORITY_ERRORS = {
     "authority_busy": "这个驾驶座位已有人使用，请核对邀请中的座位。",
-    "fault_latched": "本车已保护停车。重新加入时可以勾选「重连时显式复位本车」。",
+    "fault_latched": "本车已保护停车。请确认车辆停稳，显式复位本车后恢复驾驶。",
     "vehicle_stopping": "本车仍在停车，请等车停稳后重新加入。",
     "lease_expired": "座位授权已过期，请检查局域网后重新加入。",
     "session_disabled": "本车控制已停用，请检查局域网后重新加入。",
@@ -100,6 +100,10 @@ class _ResetRequired(_LanError):
     """An authority grant failed because the seat must be explicitly reset."""
 
 
+class _HostNetworkUnavailable(_LanError):
+    """The room explicitly reported an outage of its hosting interface."""
+
+
 def _room_error(error: Exception) -> str:
     if isinstance(error, TianmenAccountError):
         return str(error)
@@ -139,6 +143,8 @@ def _require(reply: dict[str, object], label: str) -> dict[str, object]:
         detail = _AUTHORITY_ERRORS.get(reason) if isinstance(reason, str) else None
         if reason == "fault_latched":
             raise _ResetRequired(detail)
+        if reason == "host_network_unavailable":
+            raise _HostNetworkUnavailable(detail)
         raise _LanError(detail or f"{label}。请确认房间仍在运行后重新加入。")
     return reply
 
@@ -363,6 +369,7 @@ class DeliveryLanConnection:
         self.ca_file = config.ca_file
         self.error: str | None = None
         self.reset_required = False
+        self.host_network_unavailable = False
         self.login_expired = False
         self.done = Event()
         self.left_voluntarily = Event()
@@ -577,7 +584,8 @@ class DeliveryLanConnection:
                     self._stop.wait(max(0.0, _FRAME_S - (monotonic() - now)))
         except (OSError, RuntimeError, ValueError) as exc:
             if not self._stop.is_set():
-                self.reset_required = isinstance(exc, _ResetRequired)
+                self.reset_required |= isinstance(exc, _ResetRequired)
+                self.host_network_unavailable = isinstance(exc, _HostNetworkUnavailable)
                 self.login_expired |= isinstance(exc, TianmenLoginExpired)
                 self.error = (
                     "统一账号未能绑定这个座位。请核对邀请、账号及房主的账号服务配置。"

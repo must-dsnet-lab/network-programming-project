@@ -20,7 +20,7 @@ from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanHost
 from rover.desktop.mountain_lan_session import DeliveryLanSession
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
-from rover.desktop.tianmen_ue_peer import UEPeer
+from rover.desktop.tianmen_ue_peer import ROOM_KEYS, UEPeer
 from rover.protocol.tianmen_accounts import TianmenAccountProfile
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from rover.vehicle.tianmen_accounts import tianmen_account_listener
@@ -41,6 +41,7 @@ class _ScriptedDriver:
         self.throttle = 0.
         self.focused = True
         self.recovery = []
+        self.transitions = []
         self._next = 0.
 
     def _tick(self):
@@ -54,9 +55,9 @@ class _ScriptedDriver:
 
         def scripted_poll():
             packet = poll()
-            if packet is not None and self.status in ("reconnecting", "reset_required"):
+            if packet is not None and self.status in ROOM_KEYS:
                 if self.game is None:
-                    packet["action"] = "reconnect" if self.status == "reconnecting" else "recover"
+                    packet["action"] = ROOM_KEYS[self.status]
                 if packet["action"]:
                     self.recovery.append(packet["action"])
             if packet is not None and not self.status and packet["focused"]:
@@ -70,6 +71,8 @@ class _ScriptedDriver:
 
         def observe(state, *, status):
             reply(state, status=status)
+            if status != self.status:
+                self.transitions.append(status)
             self.frame, self.status = state, status
 
         peer.poll, peer.reply = scripted_poll, observe
@@ -142,6 +145,43 @@ class MixedRoom(unittest.TestCase):
     def test_ue_guest(self):
         self._mixed(host_ue=False)
 
+    def _check_host_outage(self, host, guest):
+        # Simulate withdrawal of the advertised address on the room owner's Qt
+        # side only. The real loopback TLS and UDP listeners remain available.
+        original = (host.connection, guest.connection)
+        self.script.transitions.clear()
+        self.script.recovery.clear()
+        with (
+            patch("rover.desktop.mountain_lan_session.IPv4Address", return_value=SimpleNamespace(is_loopback=False)),
+            patch("rover.desktop.mountain_lan_session.local_ipv4_addresses", return_value=[]),
+        ):
+            host._check_host_lan()
+            self.wait("host interface pause", lambda: host.window.room_prompt == "host_offline"
+                      and host.connection.done.is_set())
+            self.assertFalse(host.window.reconnect_button.isEnabled())
+            self.assertFalse(host.window.reconnect_reset.isVisible())
+            if host is self.ue:
+                self.wait("cab waits without a key", lambda: "host_offline" in self.script.transitions)
+                self.wait("guest received host pause", lambda: guest.window.room_prompt == "host_retry")
+            else:
+                self.wait("guest cab received host pause", lambda: "host_retry" in self.script.transitions)
+        host._check_host_lan()
+        desktop = guest if host is self.ue else host
+        self.wait("desktop retry enabled", lambda: desktop.window.reconnect_button.isEnabled())
+        self.assertFalse(desktop.window.reconnect_reset.isVisible())
+        desktop.window.reconnect_button.click()
+        self.wait("host and guest recovered", lambda: not self.script.status and all(
+            s.connection is not old and s.window.seat_confirmed and not s.window.connection_error
+            for s, old in zip((host, guest), original)
+        ))
+        self.assertEqual(set(self.script.recovery), {"reconnect"})
+        self.assertIn("host_retry", self.script.transitions)
+        self.assertNotIn("reset_required", self.script.transitions)
+        for participant in (host, guest):
+            self.assertFalse(participant.connection.config.reset_fault)
+            self.assertTrue(all(participant.window.simulation.vehicle(seat).parking_brake for seat in "AB"))
+        print("host outage transitions", self.script.transitions, flush=True)
+
     def _mixed(self, *, host_ue):
         host, guest = self._open("alice", ue=host_ue), self._open("bob", ue=not host_ue)
         self.ue, seat = (host, "A") if host_ue else (guest, "B")
@@ -180,6 +220,8 @@ class MixedRoom(unittest.TestCase):
         self.assertEqual(self.ue.connection.config.reset_fault, "recover" in self.script.recovery)
         print("cab actions", sorted(set(self.script.recovery)), flush=True)
         self.assertEqual(self.ue.connection.config.seat, seat)
+        self._check_host_outage(host, guest)
+        self.assertIs(self.ue.window.driver, old_driver)
         # Drop only this seat's control stream. Keep TLS open for the actual
         # watchdog snapshot, and require the separate Enter binding to recover.
         self.script.recovery.clear()

@@ -1,21 +1,57 @@
 #include "TianmenGrayboxTruck.h"
 
 #include "Camera/PlayerCameraManager.h"
+#include "Components/AudioComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "InputKeyEventArgs.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
+#include "Kismet/GameplayStatics.h"
 #include "Misc/CommandLine.h"
+#include "Sound/SoundWaveProcedural.h"
+#include "TianmenDeliveryFeedback.h"
 #include "TianmenDeliveryLink.h"
 #include "TianmenDriveModel.h"
 #include "UnrealClient.h"
+
+namespace
+{
+void PlayLinkAlert(UObject* Context)
+{
+    if (!FApp::CanEverRenderAudio()) { return; }
+    // A short, tapered downward chirp. The mixer owns the sound until StopDelayed.
+    constexpr int32 Rate = 24000;
+    constexpr int32 Count = Rate / 5;
+    TArray<int16> Samples;
+    Samples.SetNumUninitialized(Count);
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const double T = double(I) / Rate;
+        const double Envelope = FMath::Min3(1.0, T / 0.008, (0.2 - T) / 0.055);
+        Samples[I] = int16(8500.0 * Envelope * FMath::Sin(UE_TWO_PI * T * (920.0 - 750.0 * T)));
+    }
+    auto* Wave = NewObject<USoundWaveProcedural>();
+    Wave->SetSampleRate(Rate);
+    Wave->NumChannels = 1;
+    Wave->Duration = 0.2f;
+    Wave->bLooping = false;
+    Wave->QueueAudio(reinterpret_cast<const uint8*>(Samples.GetData()), Count * sizeof(int16));
+    if (auto* Audio = UGameplayStatics::SpawnSound2D(Context, Wave))
+    {
+        Audio->StopDelayed(0.23f);
+        UE_LOG(LogTemp, Display, TEXT("TIANMEN_LINK_TONE samples=%d"), Count);
+    }
+}
+}
 
 struct FTianmenDeliveryDriver
 {
     FTianmenDeliveryLink Link;
     FTianmenDeliveryFrame State;
+    FTianmenDeliveryFeedback Feedback;
+    FTianmenPedalGuard Pedals;
     TWeakObjectPtr<ATianmenGrayboxTruck> Other;
     double LastReply = FPlatformTime::Seconds();
     double LastSend = -1.0;
@@ -41,6 +77,11 @@ struct FTianmenDeliveryDriver
 const FTianmenDeliveryFrame* ATianmenGrayboxTruck::GetDeliveryFrame() const
 {
     return Delivery && Delivery->State.Seq > 0 ? &Delivery->State : nullptr;
+}
+
+const FTianmenDeliveryFeedback* ATianmenGrayboxTruck::GetDeliveryFeedback() const
+{
+    return GetDeliveryFrame() ? &Delivery->Feedback : nullptr;
 }
 
 bool ATianmenGrayboxTruck::StartDelivery(ATianmenGrayboxTruck* Other, const FTianmenDeliveryOptions& Options)
@@ -85,7 +126,7 @@ void ATianmenGrayboxTruck::QueueDeliveryAction(const TCHAR* Action)
     if (!Frame || !Delivery->Action.IsEmpty() || Frame->bDone || Delivery->LeaveAt) { return; }
     if (FCString::Strcmp(Action, TEXT("reconnect")) == 0)
     {
-        if (!Frame->bShared || Frame->Status != TEXT("reconnecting")) { return; }
+        if (!Frame->CanRetry()) { return; }
     }
     else if (FCString::Strcmp(Action, TEXT("recover")) == 0)
     {
@@ -115,7 +156,9 @@ void ATianmenGrayboxTruck::BeginLeaveDelivery()
 {
     if (!Delivery || Delivery->State.bDone) { LeaveDelivery(); return; }
     if (Delivery->LeaveAt) { return; }
-    constexpr float Duration = 0.35f;
+    constexpr float Duration = 0.48f;
+    Delivery->Feedback.Notice = EDriveNotice::Leaving;
+    Delivery->Feedback.SignalStep = 0;
     Delivery->LeaveAt = FPlatformTime::Seconds() + Duration;
     CancelKeyboardControls();
     auto* PC = Cast<APlayerController>(GetController());
@@ -191,9 +234,9 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
                 Frame.Status.IsEmpty() ? TEXT("live") : *Frame.Status);
 #if WITH_DEV_AUTOMATION_TESTS
             // Exercise the real key bindings in unattended local room tests only.
-            if (Driver.bRecoveryCheck && (Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("reset_required")))
+            if (Driver.bRecoveryCheck && (Frame.CanRetry() || Frame.Status == TEXT("reset_required")))
             {
-                const FKey Key = Frame.Status == TEXT("reconnecting") ? EKeys::R : EKeys::Enter;
+                const FKey Key = Frame.CanRetry() ? EKeys::R : EKeys::Enter;
                 if (auto* PC = Cast<APlayerController>(GetController()))
                 {
                     PC->InputKey(FInputKeyEventArgs::CreateSimulated(Key, IE_Pressed, 1.f));
@@ -244,6 +287,7 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
         }
     }
 
+    if (Frame.Seq && !Driver.LeaveAt && Driver.Feedback.Update(Frame, Now)) { PlayLinkAlert(this); }
     // Diagnostics only. Measure rendered UE frames, independently of the host simulation clock.
     if (Frame.bShared && Driver.bCheck && Frame.Seq && !Frame.InputBlocked() && !Driver.FinishedAt)
     {
@@ -262,17 +306,21 @@ void ATianmenGrayboxTruck::TickDelivery(float DeltaSeconds, const APlayerControl
     if (Frame.bDone)
     {
         if (!Driver.FinishedAt) { Driver.FinishedAt = Now; }
-        if (Now - Driver.FinishedAt > 0.2) { LeaveDelivery(); return; }
+        if (Now - Driver.FinishedAt > (Driver.bAccelerated ? 0.2 : 1.2)) { LeaveDelivery(); return; }
     }
 
     const auto* Local = Player.GetLocalPlayer();
     FViewport* Viewport = Local && Local->ViewportClient ? Local->ViewportClient->Viewport : nullptr;
     bool bFocused = !Driver.LeaveAt && (Driver.bCheck || (Viewport && Viewport->IsForegroundWindow()));
-    if (!bFocused || Frame.InputBlocked()) { CancelKeyboardControls(); }
+    const bool bLive = bFocused && Frame.Seq && !Frame.InputBlocked() && !Frame.bDone;
+    if (!bLive) { CancelKeyboardControls(); }
+    const bool bForward = Player.IsInputKeyDown(EKeys::W);
+    const bool bReverse = Player.IsInputKeyDown(EKeys::S);
+    const bool bPedals = Driver.Pedals.Allow(bLive, bForward || bReverse);
     ControlKeys.StepSteering(FMath::Min(double(DeltaSeconds), 0.1));
-    auto Input = ControlKeys.MakeInput(Player.IsInputKeyDown(EKeys::W), Player.IsInputKeyDown(EKeys::S),
+    auto Input = ControlKeys.MakeInput(bPedals && bForward, bPedals && bReverse,
         Player.IsInputKeyDown(EKeys::SpaceBar), bParkingBrake);
-    if (Frame.InputBlocked() || Driver.LeaveAt)
+    if (!bLive)
     {
         Input.Throttle = Input.Steering = 0.0;
         Input.Braking = true;

@@ -79,7 +79,8 @@ class TestDeliveryLanUE(unittest.TestCase):
             guest.update(self.sim, self.link)
 
     def test_wait_pause_lost_focus_and_stale_input_drop_edges_and_brake(self):
-        for event in ("waiting", "paused", "reconnecting", "unfocused", "stale", "network"):
+        for event in ("waiting", "paused", "reconnecting", "both_offline", "host_offline",
+                      "host_retry", "unfocused", "stale", "network"):
             with self.subTest(event=event):
                 self.ue.update(self.sim, self.link)
                 self.ue._exchange(DRIVE | {"action": "park"})
@@ -92,7 +93,7 @@ class TestDeliveryLanUE(unittest.TestCase):
                     self.clock.return_value += .4
                     self.ue.update(self.sim, self.link, fresh=False)
                     _, status = self.ue._exchange(DRIVE | {"action": "service"})
-                    self.assertEqual(status, "reconnecting")
+                    self.assertEqual(status, "retrying")  # Wait for Qt to confirm the link is closed.
                 else:
                     self.ue.update(self.sim, self.link, status=event)
                     _, status = self.ue._exchange(DRIVE | {"action": "service"})
@@ -108,7 +109,7 @@ class TestDeliveryLanUE(unittest.TestCase):
         new = connection()
         self.ue.update(self.sim, new, fresh=False)
         _, status = self.ue._exchange(DRIVE | {"action": "service"})
-        self.assertEqual(status, "reconnecting")
+        self.assertEqual(status, "retrying")
         self.assertTrue(new._actions.empty())
         self.assertEqual(new._current_input(), HOLD)
         self.ue.update(self.sim, new)
@@ -118,11 +119,21 @@ class TestDeliveryLanUE(unittest.TestCase):
         self.assertFalse(new.config.reset_fault)
         new.done.set()
         _, status = self.ue._exchange(DRIVE | {"action": "park"})
-        self.assertEqual(status, "reconnecting")
+        self.assertEqual(status, "retrying")
         self.assertTrue(new._actions.empty())
         self.assertEqual(new._current_input(), HOLD)
         with self.assertRaises(ValueError):
             self.ue.update(build_delivery("long", ai_truck=None)[1], connection())
+
+    def test_recovery_edge_does_not_survive_focus_loss_or_resume(self):
+        self.ue.set_room_prompt("reset_required")
+        self.ue._exchange(DRIVE)
+        self.ue._exchange(DRIVE | {"action": "recover"})
+        self.ue._exchange(DRIVE | {"focused": False})
+        self.assertIsNone(self.ue.take_room_action())
+        self.ue._exchange(DRIVE | {"action": "recover"})
+        self.ue.update(self.sim, self.link)
+        self.assertIsNone(self.ue.take_room_action())
 
     def test_reconnect_between_two_ue_packets_discards_old_seat_input(self):
         self.ue._exchange(DRIVE)

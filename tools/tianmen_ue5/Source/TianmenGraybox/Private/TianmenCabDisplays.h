@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "TianmenDeliveryFeedback.h"
 
 class UFont;
 class UTextureRenderTarget2D;
@@ -38,13 +39,20 @@ struct FTaskAssignmentView
     bool bMustEnterBay = false;
     bool bLinkLost = false;
     int32 SignalStep = 0;
+    FString LinkTitle;
+    EDriveNotice Notice = EDriveNotice::None;
+    bool bMayMerge = false;
 
+    bool ReplacesInstruments() const { return bLinkLost || Notice == EDriveNotice::Leaving; }
     FLinearColor NextStepColor() const;
+    FString Heading(bool bChinese) const;
+    FLinearColor HeadingColor() const;
 };
 
 FString TaskGearLabel(const FVehicleView& Vehicle, bool bChinese);
 FTaskAssignmentView DeliveryTask(const FTianmenDeliveryFrame& Frame, bool bChinese);
-FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehicleView& Vehicle);
+FTaskAssignmentView ApplyDeliveryFrame(const FTianmenDeliveryFrame& Frame, FVehicleView& Vehicle,
+    const FTianmenDeliveryFeedback* Feedback = nullptr);
 
 struct FRoadSample
 {
@@ -80,5 +88,5 @@ double FindNearestRoadChainageM(const FRoute& Route, const FVector& LocationCm);
 bool DrawTask(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
     const FTaskAssignmentView& Assignment = {});
 bool DrawNavigation(UObject* WorldContext, UTextureRenderTarget2D* Target, const FVehicleView& Vehicle,
-    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm);
+    const FRoute& Route, TConstArrayView<FVector> OtherTruckLocationsCm, const FTaskAssignmentView& Task = {});
 }

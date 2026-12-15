@@ -21,6 +21,9 @@ class RoomInputTest(unittest.TestCase):
         driver.pause()
         driver._exchange(dict(key, action=""))
         driver._exchange(key)
+        self.assertIsNone(driver.take_room_action())  # Qt has not yet released the original link.
+        driver.set_room_prompt("reconnecting")
+        driver._exchange(key)
         self.assertEqual(driver.take_room_action(), "reconnect")
         self.assertIsNone(driver.take_room_action())
         driver.set_room_prompt("reset_required")

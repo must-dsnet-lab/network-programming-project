@@ -13,7 +13,7 @@ from rover.desktop.tianmen_ue_process import (
 )
 
 
-ROOM_KEYS = {"reconnecting": "reconnect", "reset_required": "recover"}
+ROOM_KEYS = {"reconnecting": "reconnect", "host_retry": "reconnect", "reset_required": "recover"}
 
 
 class UEPeer:
@@ -53,6 +53,9 @@ class UEPeer:
         self._seq = self._ack = 0
         self._blocked = False
         self._status = ""
+        self._last_event = None
+        self._focused = False
+        self._room_key = ""
         self._terminal_at: float | None = None
         self.acknowledged = False
 
@@ -146,14 +149,34 @@ class UEPeer:
             elif not self._blocked and action in ROOM_KEYS.values():
                 action = ""
             latest["action"] = action
+            self._focused = latest["focused"]
+            self._room_key = action if action in ROOM_KEYS.values() else ""
         return latest
+
+    def _record_transition(self, state: dict, status: str) -> None:
+        """Only allowlisted codes. Keep raw frames, identities and credentials out of diagnostics."""
+        peer = state.get("peer")
+        peer = peer if peer in ("waiting", "offline", "protected", "left", "ai") else "-"
+        event = ("finished" if state["done"] else status or "driving", peer, self._focused)
+        if event == self._last_event and not self._room_key:
+            return
+        self._last_event = event
+        key, self._room_key = self._room_key, ""
+        try:
+            with self.log.with_suffix(".room.log").open("a", encoding="utf-8") as timeline:
+                timeline.write(f"{monotonic()-self._spawned:.3f} status={event[0]} peer={peer} "
+                               f"focused={int(self._focused)} key={key or '-'}\n")
+        except OSError:
+            pass  # Driving remains available when optional diagnostics cannot be written.
 
     def reply(self, state: dict, *, status: str = "") -> None:
         if self._address is None:
             return
         if status not in ("", "ready", "waiting", "paused", "reconnecting", "reset_required",
-                          "retrying", "offline", "login_required"):
+                          "retrying", "offline", "login_required", "host_offline", "host_retry", "both_offline"):
             raise ValueError("Invalid seat status")
+        if "peer" in state:
+            self._record_transition(state, status)
         self._status = status
         self._blocked = status not in ("", "ready")
         payload = dict(state, v=2, kind="state", token=self._token, seq=self._seq,

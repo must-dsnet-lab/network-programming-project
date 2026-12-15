@@ -67,7 +67,32 @@ class AndroidTianmenGuestTest(TestCase):
         connection.leave.assert_not_called()
         state = loads(guest.state())
         self.assertEqual(state["status"], "closed")
+        self.assertIn("本机局域网中断", state["message"])
+        self.assertNotIn("房间已暂停", state["message"])
+        self.assertFalse(state["reset_required"])
         self.assertNotIn("departure_title", state)
+
+    def test_pause_and_failed_rejoin_only_offer_reset_for_confirmed_own_lock(self):
+        for reason in ("host_network_unavailable", "paused_error", "unknown", "fault_latched"):
+            with self.subTest(reason=reason):
+                guest = self.guest()
+                guest._invite = Mock(seat="A")
+                connection = Mock(done=Event(), feedback=Queue(), login_expired=False,
+                                  left_voluntarily=Event(), error="连接已中断。",
+                                  reset_required=reason == "fault_latched",
+                                  host_network_unavailable=reason == "paused_error")
+                guest._start(connection, "connecting")
+                connection.consume_snapshot.return_value = None
+                if reason == "host_network_unavailable":
+                    connection.consume_snapshot.return_value = {"pause_reason": reason}
+                connection.done.set()
+                state = loads(guest.state())
+                self.assertEqual(state["reset_required"], reason == "fault_latched")
+                if reason != "unknown":
+                    self.assertTrue(state["guest_reconnect_ready"])
+                    self.assertIn("显式复位" if reason == "fault_latched" else "房间已暂停", state["message"])
+                self.assertNotIn("departure_title", state)
+                connection.activate_input.assert_not_called()
 
     def test_leave_without_a_usable_final_frame_never_promises_ai_or_settlement(self):
         guest = self.guest()
@@ -97,6 +122,25 @@ class AndroidTianmenGuestTest(TestCase):
                 self.assertNotIn("AI", reply["message"])
                 self.assertNotIn("view", reply)
 
+    def test_final_received_frame_can_report_own_lock_after_socket_closes(self):
+        guest = self.guest()
+        guest._invite = Mock(seat="A")
+        config = DeliveryLanConfig(_HOST, 19477, "A", Path("test-ca.pem"), "driver")
+        connection = Mock(config=config, done=Event(), feedback=Queue(), login_expired=False,
+                          left_voluntarily=Event(), error="连接已中断。", reset_required=False,
+                          host_network_unavailable=False)
+        guest._start(connection, "connecting")
+        guest._status = "joined"
+        guest._control_established = True
+        connection.consume_snapshot.return_value = {
+            "seat": "A", "state": {"result": None}, "controls": {"A": {"fault_latched": True}},
+        }
+        connection.done.set()
+        state = loads(guest.state())
+        self.assertTrue(state["guest_reconnect_ready"])
+        self.assertTrue(state["reset_required"])
+        self.assertIn("显式复位", state["message"])
+
     def test_guest_requires_explicit_reconnect_for_a_latch_after_receiving_control(self):
         guest = self.guest()
         _, simulation = build_delivery("short", ai_truck=None)
@@ -123,24 +167,34 @@ class AndroidTianmenGuestTest(TestCase):
                                      snapshot(), snapshot(own_latched=True))
         guest._start(connection, "connecting")
         for _ in range(3):
-            self.assertEqual(loads(guest.state())["status"], "joined")
+            live = loads(guest.state())
+            self.assertEqual(live["status"], "joined")
+            self.assertFalse(live["reset_required"])
             connection.close.assert_not_called()
         connection.activate_input.assert_called_once_with()
 
         disconnected = loads(guest.state())
         self.assertEqual(disconnected["status"], "closed")
         self.assertTrue(disconnected["guest_reconnect"])
+        self.assertTrue(disconnected["reset_required"])
         self.assertIn("显式复位", disconnected["message"])
         connection.close.assert_called_once_with(keep_room=False)
         connection.leave.assert_not_called()
         connection.done.set()
         self.assertTrue(loads(guest.state())["guest_reconnect_ready"])
+        guest.set_lan_available(False)
+        guest.set_lan_available(True)
+        restored = loads(guest.state())
+        self.assertTrue(restored["reset_required"])
+        self.assertIn("显式复位", restored["message"])
 
         reconnect = connection_with(snapshot(own_latched=True), snapshot(own_receiving=True))
         guest._start(reconnect, "reconnecting")
         self.assertEqual(loads(guest.state())["status"], "joined")
         reconnect.activate_input.assert_called_once_with()
-        self.assertEqual(loads(guest.state())["status"], "joined")
+        resumed = loads(guest.state())
+        self.assertEqual(resumed["status"], "joined")
+        self.assertFalse(resumed["reset_required"])
         reconnect.close.assert_not_called()
 
     def test_android_input_moves_a_loaded_truck_uphill_using_the_shared_speed_band(self):
@@ -362,11 +416,15 @@ class AndroidTianmenGuestTest(TestCase):
             offline = self.wait_for(state, lambda value: value.get("host_reconnect", False))
             self.assertTrue(offline["host_active"])
             self.assertFalse(offline["host_returnable"])
+            self.assertFalse(offline["reset_required"])
+            self.assertIn("房间已暂停", offline["message"])
             self.assertFalse(loads(host.input(1.0, 0.0, 0.0, False))["ok"])
             self.assertTrue(loads(host.set_lan_available(True))["ok"])
-            self.wait_for(state, lambda value: value["host_returnable"])
+            ready = self.wait_for(state, lambda value: value["host_returnable"])
+            self.assertIn("手动重连", ready["message"])
+            self.assertFalse(ready["reset_required"])
             self.assertEqual(loads(host.host_invite())["invitation"], data["invitation"])
-            self.assertTrue(loads(host.return_to_host(True))["ok"])
+            self.assertTrue(loads(host.return_to_host(False))["ok"])
             restored = self.wait_for(state, lambda value: (
                 value.get("view", {}).get("controls", {}).get("B", {}).get("receiving")
             ))

@@ -292,24 +292,22 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
     TianmenCabDisplays::FTaskAssignmentView Assignment;
     if (const auto* TaskFrame = GetDeliveryFrame())
     {
-        Assignment = TianmenCabDisplays::ApplyDeliveryFrame(*TaskFrame, View);
-    }
-    RuntimeSignalSeconds = Assignment.bLinkLost ? FMath::Min(1.f, RuntimeSignalSeconds + DeltaSeconds) : 0.f;
-    if (Assignment.bLinkLost && RuntimeSignalSeconds < 0.6f)
-    {
-        Assignment.SignalStep = 1 + int32(RuntimeSignalSeconds * 15.f);
+        Assignment = TianmenCabDisplays::ApplyDeliveryFrame(*TaskFrame, View, GetDeliveryFeedback());
     }
     // A parking or service acknowledgement can change either truck while the driver is stopped.
-    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s/%s/%s/%d"), *View.ScenarioLabel,
+    const FString TaskState = FString::Printf(TEXT("%s/%.1f/%d/%d%d%d/%s/%s/%s/%s/%s/%s/%d/%s/%d/%d/%d"), *View.ScenarioLabel,
         View.SpeedKmh, View.SpeedLimitKmh, View.bParked, View.bReverse, View.bOffRoad,
         *Assignment.NextStep, *Assignment.Destination, *Assignment.Cargo, *Assignment.Teammate,
-        *Assignment.TripLabel, *Assignment.Durability, Assignment.SignalStep);
+        *Assignment.TripLabel, *Assignment.Durability, Assignment.SignalStep, *Assignment.LinkTitle,
+        int32(Assignment.Notice), int32(Assignment.bLowHealth), int32(Assignment.bMayMerge));
     if (RuntimeTaskState != TaskState && TianmenCabDisplays::DrawTask(this, RuntimeTaskTarget, View, Assignment))
     {
         RuntimeTaskState = TaskState;
     }
     RuntimeNavigationRefreshSeconds -= DeltaSeconds;
-    if (RuntimeNavigationRefreshSeconds <= 0.0 && RuntimeNavigationPitch > FoldedPitch + 1.0)
+    const FString Alert = Assignment.ReplacesInstruments() ? Assignment.LinkTitle + Assignment.NextStep : FString();
+    const bool bAlertChanged = Alert != RuntimeNavigationAlert || RuntimeNavigationSignal != Assignment.SignalStep;
+    if ((RuntimeNavigationRefreshSeconds <= 0.0 || bAlertChanged) && RuntimeNavigationPitch > FoldedPitch + 1.0)
     {
         RuntimeNavigationRefreshSeconds = MapRefreshSeconds;
         TArray<FVector, TInlineAllocator<4>> OtherTrucks;
@@ -324,9 +322,11 @@ void ATianmenGrayboxTruck::UpdateRuntimeDashboard(double DeltaSeconds)
             || FVector::DistSquared(RuntimeNavigationLocation, View.LocationCm) >= FMath::Square(MapMovementThresholdCm)
             || FMath::Abs(FMath::FindDeltaAngleDegrees(RuntimeNavigationHeading, View.HeadingDegrees))
                 >= MapHeadingThresholdDegrees;
-        if ((bMapMoved || OtherTrucks != RuntimeOtherTruckLocations)
-            && TianmenCabDisplays::DrawNavigation(this, RuntimeNavigationTarget, View, *RuntimeDashboardRoute, OtherTrucks))
+        if ((bAlertChanged || bMapMoved || OtherTrucks != RuntimeOtherTruckLocations)
+            && TianmenCabDisplays::DrawNavigation(this, RuntimeNavigationTarget, View, *RuntimeDashboardRoute, OtherTrucks, Assignment))
         {
+            RuntimeNavigationAlert = Alert;
+            RuntimeNavigationSignal = Assignment.SignalStep;
             RuntimeNavigationLocation = View.LocationCm;
             RuntimeNavigationHeading = View.HeadingDegrees;
             bRuntimeNavigationHasFrame = true;

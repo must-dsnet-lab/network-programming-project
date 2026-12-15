@@ -24,6 +24,7 @@ struct FTianmenDeliveryPose
     double SpeedMps = 0.0;
     double Steer = 0.0;
     double Health = 100.0;
+    int32 Collisions = 0;
     bool bReversing = false;
     bool bParked = true;
     bool bLoaded = false;
@@ -50,6 +51,11 @@ struct FTianmenDeliveryFrame : FTianmenDeliveryOptions
     FString Status;
     FString Peer;
     bool InputBlocked() const { return bShared && !Status.IsEmpty() && Status != TEXT("ready"); }
+    bool CanRetry() const { return bShared && (Status == TEXT("reconnecting") || Status == TEXT("host_retry")); }
+    bool LinkLost() const
+    {
+        return !bDone && InputBlocked() && Status != TEXT("waiting") && Status != TEXT("paused");
+    }
 
     const FTianmenDeliveryPose& Player() const { return bPlayerB ? B : A; }
     const FTianmenDeliveryPose& Teammate() const { return bPlayerB ? A : B; }

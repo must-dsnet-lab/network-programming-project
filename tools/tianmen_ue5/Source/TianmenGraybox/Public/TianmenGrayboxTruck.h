@@ -22,6 +22,7 @@ class UFont;
 struct FTianmenDeliveryDriver;
 struct FTianmenDeliveryOptions;
 struct FTianmenDeliveryFrame;
+struct FTianmenDeliveryFeedback;
 struct FTianmenDeliveryPose;
 
 namespace TianmenDrive { struct Geometry; }
@@ -51,6 +52,7 @@ public:
     bool IsInOverview() const { return bOverhead; }
     bool IsParked() const { return bParkingBrake; }
     const FTianmenDeliveryFrame* GetDeliveryFrame() const;
+    const FTianmenDeliveryFeedback* GetDeliveryFeedback() const;
     FString GetObstacle() const { return Obstacle; }
     bool HasRoadSupport() const { return bHasRoadSupport; }
     double GetImpactStrength() const { return ImpactStrength; }
@@ -269,7 +271,8 @@ private:
 
     TSharedPtr<TianmenCabDisplays::FRoute> RuntimeDashboardRoute;
     FString RuntimeTaskState;
-    float RuntimeSignalSeconds = 0.f;
+    FString RuntimeNavigationAlert;
+    int32 RuntimeNavigationSignal = 0;
     FVector RuntimeNavigationLocation = FVector::ZeroVector;
     double RuntimeNavigationHeading = 0.0;
     double RuntimeNavigationRefreshSeconds = 0.0;

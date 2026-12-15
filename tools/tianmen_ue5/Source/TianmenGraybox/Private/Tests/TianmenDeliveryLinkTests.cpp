@@ -158,6 +158,19 @@ bool FTianmenDeliveryLinkTest::RunTest(const FString& Parameters)
     Reply(*Server, Recovery);
     TestTrue(TEXT("Reset prompt keeps seat blocked"), Pair.Receive(Frame) && Frame.InputBlocked());
     TestEqual(TEXT("Peer status independent of parked pose"), Frame.Peer, FString(TEXT("offline")));
+    int32 Seq = 3;
+    for (const auto* Status : {TEXT("host_offline"), TEXT("host_retry"), TEXT("both_offline")})
+    {
+        Pair.Send(0, 0, true, 0, true, 1, TEXT(""), false);
+        const FString PausePacket = WithStatus(Status).Replace(TEXT("\"seq\":1"), *FString::Printf(TEXT("\"seq\":%d"), ++Seq))
+            .Replace(TEXT("\"health\""), TEXT("\"collisions\":7,\"health\""));
+        Reply(*Server, PausePacket.Replace(TEXT("\"collisions\":7"), TEXT("\"collisions\":-1")));
+        TestFalse(TEXT("Bad collision count cannot replace the last pose"), Pair.Receive(Frame));
+        Reply(*Server, PausePacket);
+        TestTrue(TEXT("Host pause cannot release either truck"), Pair.Receive(Frame) && Frame.InputBlocked());
+        TestEqual(TEXT("Pause identity preserved"), Frame.Status, FString(Status));
+        TestEqual(TEXT("Authoritative contact count"), Frame.Player().Collisions, 7);
+    }
     return true;
 }
 #endif

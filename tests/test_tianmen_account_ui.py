@@ -276,11 +276,15 @@ class TestTianmenAccountUi(unittest.TestCase):
         window = session.window
         connection.done.set()
         connection.consume_snapshot.return_value = None
-        connection.error = "房间连接已中断。"
+        connection.reset_required = True
+        connection.error = "本车已保护停车。"
         session._poll()
 
         self.assertTrue(window.reconnect_button.isVisible())
+        self.assertTrue(window.reconnect_reset.isVisible())
+        self.assertFalse(window.reconnect_button.isEnabled())
         window.reconnect_reset.setChecked(True)
+        self.assertTrue(window.reconnect_button.isEnabled())
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
             window.reconnect_button.click()
         self.assertIs(session.window, window)
@@ -332,7 +336,37 @@ class TestTianmenAccountUi(unittest.TestCase):
         self.assertFalse(session.window.reconnect_button.isEnabled())
         connection.done.set()
         session._poll()
+        self.assertIs(session.window.reconnect_reset.isVisible(), own_fault)
+        if own_fault:
+            self.assertFalse(session.window.reconnect_button.isEnabled())
+            session.window.reconnect_reset.click()
         self.assertTrue(session.window.reconnect_button.isEnabled())
+
+    def test_host_probe_is_single_flight_and_stale_outage_is_rechecked_on_recovery(self):
+        session = self._session()
+        config = DeliveryLanConfig("192.168.1.50", 19477, "A", None, "test")
+        room = Mock(done=Event(), lan_available=True)
+        session._retired_rooms[room] = config
+        with (
+            patch("rover.desktop.mountain_lan_session.QThreadPool") as pool,
+            patch("rover.desktop.mountain_lan_session.local_ipv4_addresses",
+                  side_effect=[[], [Mock(address=config.host)], []]) as read,
+        ):
+            submit = pool.globalInstance.return_value.start
+            session._poll_host_lan(1.)
+            session._poll_host_lan(2.)
+            submit.assert_called_once()
+            submit.call_args.args[0]()
+            session._poll_host_lan(3.)
+            self.assertEqual(read.call_count, 2)  # Confirm the transition against the current address list.
+            room.set_lan_available.assert_not_called()
+            self.assertEqual(submit.call_count, 2)
+            # The worker has only a result handle. Closing the UI before its
+            # completion cannot signal a stale loss to this or another room.
+            session.close(notify=False, wait=True)
+            submit.call_args.args[0]()
+            session._poll_host_lan(4.)
+            room.set_lan_available.assert_not_called()
 
     def test_disappearing_host_bind_address_pauses_room_and_requires_manual_reconnect(self):
         from ipaddress import IPv4Address

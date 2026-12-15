@@ -2,9 +2,77 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "../TianmenDeliveryLink.h"
+#include "../TianmenDeliveryFeedback.h"
 #include "Misc/AutomationTest.h"
 
 using namespace TianmenCabDisplays;
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenFeedbackTest, "Tianmen.CabScreens.Feedback",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
+
+bool FTianmenFeedbackTest::RunTest(const FString& Parameters)
+{
+    FTianmenDeliveryFrame F;
+    F.bShared = true;
+    F.Status = TEXT("waiting");
+    FTianmenDeliveryFeedback Events;
+    TestFalse(TEXT("Lobby wait is silent"), Events.Update(F, 0.0));
+    F.Status.Reset();
+    F.A.Collisions = 2;
+    Events.Update(F, 0.1);
+    TestTrue(TEXT("No old impact on entry"), Events.Notice == EDriveNotice::None);
+    F.A.Collisions++;
+    Events.Update(F, 0.2);
+    TestTrue(TEXT("New contact"), Events.Notice == EDriveNotice::Impact);
+    F.Status = TEXT("host_offline");
+    TestTrue(TEXT("One loss tone"), Events.Update(F, 0.3));
+    TestTrue(TEXT("Signal starts immediately"), Events.SignalStep > 0 && Events.Notice == EDriveNotice::None);
+    F.Status = TEXT("host_retry");
+    TestFalse(TEXT("No second tone"), Events.Update(F, 1.4));
+    TestTrue(TEXT("Still animating after one second"), Events.SignalStep > 0);
+    F.Status = TEXT("reset_required");
+    TestFalse(TEXT("No repeated alarm on reset"), Events.Update(F, 1.6));
+    TestTrue(TEXT("Static warning after 1.2 s"), !Events.SignalStep && F.LinkLost() && !F.CanRetry());
+    F.Status.Reset();
+    F.A.Collisions++;
+    Events.Update(F, 2.0);
+    TestTrue(TEXT("Rejoin without stale impact"), Events.Notice == EDriveNotice::Online);
+    FVehicleView View;
+    const auto Restored = ApplyDeliveryFrame(F, View, &Events).HeadingColor();
+    TestTrue(TEXT("Restoration is green"), Restored.G > 2.f * Restored.R && Restored.G > 1.5f * Restored.B);
+    F.Peer = TEXT("offline");
+    Events.Update(F, 4.0);
+    TestTrue(TEXT("Partner only loss"), Events.Notice == EDriveNotice::PeerLost && !F.InputBlocked());
+    F.Peer = TEXT("ai");
+    Events.Update(F, 4.1);
+    TestTrue(TEXT("AI is distinct from loss"), Events.Notice == EDriveNotice::AI);
+    F.A.bServiced = true;
+    Events.Update(F, 4.2);
+    TestTrue(TEXT("Job success"), Events.Notice == EDriveNotice::Unloaded);
+    Events.Update(F, 8.0);
+    TestTrue(TEXT("No repeated toast"), Events.Notice == EDriveNotice::None);
+    F.bDone = F.bSuccess = true;
+    Events.Update(F, 9.0);
+    TestTrue(TEXT("Settlement wins"), Events.Notice == EDriveNotice::Finished);
+    F.bDone = F.bSuccess = F.A.bServiced = false;
+    F.Peer.Reset();
+    F.YieldingTruck = TEXT("A");
+    F.Phase = TEXT("ready_to_merge");
+    TestEqual(TEXT("Only the merging truck has clearance"), DeliveryTask(F, true).Heading(true), FString(TEXT("可并线")));
+    TestFalse(TEXT("Clearance does not label the through truck"), DeliveryTask(F, true).Teammate.Contains(TEXT("可并线")));
+    F.Status = TEXT("host_offline");
+    TestFalse(TEXT("A stale merge cue is suppressed"), DeliveryTask(F, true).Heading(true).Contains(TEXT("并线")));
+    F.Status.Reset();
+    F.bPlayerB = true;
+    TestFalse(TEXT("No clearance for truck B"), DeliveryTask(F, true).Heading(true).Contains(TEXT("并线")));
+    TestTrue(TEXT("Through driver sees partner's clearance"), DeliveryTask(F, true).Teammate.Contains(TEXT("可并线")));
+    FTianmenPedalGuard Guard;
+    TestFalse(TEXT("Lost input"), Guard.Allow(false, true));
+    TestFalse(TEXT("Held throttle cannot resume"), Guard.Allow(true, true));
+    Guard.Allow(true, false);
+    TestTrue(TEXT("New press after release"), Guard.Allow(true, true));
+    return true;
+}
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTianmenCabTaskGearLabelTest, "Tianmen.CabScreens.TaskGearLabel",
     EAutomationTestFlags::EditorContext | EAutomationTestFlags::ClientContext | EAutomationTestFlags::EngineFilter)
@@ -344,6 +412,14 @@ bool FTianmenSharedTaskTest::RunTest(const FString& Parameters)
     State.A.bParked = true;
     State.Status = TEXT("reset_required");
     TestTrue(TEXT("Reset is explicit"), DeliveryTask(State, true).NextStep.Contains(TEXT("Enter")));
+    State.Status = TEXT("host_offline");
+    TestTrue(TEXT("Host outage waits instead of ordering a reset"), DeliveryTask(State, true).NextStep.Contains(TEXT("等待")));
+    State.Status = TEXT("both_offline");
+    TestTrue(TEXT("Two offline seats suspend the trip"), DeliveryTask(State, true).bLinkLost
+        && DeliveryTask(State, true).NextStep.Contains(TEXT("暂停")));
+    State.Status = TEXT("host_retry");
+    TestTrue(TEXT("Host is reachable again with R, never implicit reset"), DeliveryTask(State, true).NextStep.Contains(TEXT("R"))
+        && !DeliveryTask(State, true).NextStep.Contains(TEXT("Enter")));
     State.Status.Reset();
     State.Peer = TEXT("offline");
     TestTrue(TEXT("A lost peer cannot look parked"), DeliveryTask(State, true).Teammate.Contains(TEXT("断线")));

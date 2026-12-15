@@ -70,6 +70,7 @@ static bool ReadPose(const FJsonObject& State, FStringView Key, FTianmenDelivery
         && Number(Car, TEXT("speed_mps"), Pose.SpeedMps, 0, 1000)
         && Number(Car, TEXT("steer"), Pose.Steer, -1, 1)
         && Number(Car, TEXT("health"), Pose.Health, 0, 100)
+        && (!Car.HasField(TEXT("collisions")) || Integer(Car, TEXT("collisions"), Pose.Collisions, 0, MAX_int32))
         && Flag(Car, TEXT("reversing"), Pose.bReversing)
         && Flag(Car, TEXT("parked"), Pose.bParked)
         && Flag(Car, TEXT("loaded"), Pose.bLoaded)
@@ -113,8 +114,9 @@ static bool ReadStatus(const FJsonObject& State, FTianmenDeliveryFrame& Frame)
     return State.HasTypedField<EJson::String>(TEXT("status"))
         && State.TryGetStringField(TEXT("status"), Frame.Status)
         && (Frame.Status.IsEmpty() || Frame.Status == TEXT("waiting") || Frame.Status == TEXT("paused")
-            || Frame.Status == TEXT("reconnecting") || Frame.Status == TEXT("reset_required")
+            || Frame.CanRetry() || Frame.Status == TEXT("reset_required")
             || Frame.Status == TEXT("retrying") || Frame.Status == TEXT("offline")
+            || Frame.Status == TEXT("host_offline") || Frame.Status == TEXT("both_offline")
             || Frame.Status == TEXT("login_required") || Frame.Status == TEXT("ready"));
 }
 

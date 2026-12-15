@@ -1,6 +1,7 @@
 """Drive real lobby widgets with in-memory stand-ins for UE and room sockets."""
 
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from queue import Queue
 import sqlite3
@@ -126,6 +127,107 @@ class TestUEMultiplayerUI(unittest.TestCase):
         )
         return session
 
+    def test_host_loses_bind_address_then_must_retry_without_reset(self):
+        session = self._lan()
+        self.driver.ready = True
+        config = replace(self.config, host="192.168.1.77")
+        session._start_connection(config)
+        link = session.connection
+        binding = Mock(address=config.host)
+        room = Mock(can_resume=True, ca_file=Path("test.pem"), done=Event(), lan_available=True)
+        room.set_lan_available.side_effect = lambda value: setattr(room, "lan_available", value)
+        session._active_room = room
+        with patch("rover.desktop.mountain_lan_session.local_ipv4_addresses", return_value=[binding]) as addresses:
+            session._poll()
+            addresses.return_value = []
+            session._check_host_lan()
+            self.driver.set_room_prompt.assert_called_with("host_offline")
+            self.assertFalse(session.window.reconnect_button.isEnabled())
+            self.assertFalse(session.window.reconnect_reset.isVisible())
+            link.done.set()
+            addresses.return_value = [binding]
+            session._check_host_lan()
+            self.driver.set_room_prompt.assert_called_with("host_retry")
+            self.driver.take_room_action.return_value = "recover"
+            session._poll()
+            self.assertIs(session.connection, link)
+            self.driver.take_room_action.return_value = "reconnect"
+            session._poll()
+            self.assertIsNot(session.connection, link)
+            self.assertFalse(session.connection.config.reset_fault)
+            self.assertIs(session._active_room, room)
+
+    def test_host_pause_then_both_offline_arms_brakes_and_reuses_live_guest_window(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        self.view["pause_reason"] = "host_network_unavailable"
+        self.view["controls"]["B"].update(receiving=False)
+        self.view["controls"]["A"].update(receiving=False, fault_latched=True)
+        session._poll()
+        first.done.set()
+        session._poll()
+        self.driver.set_room_prompt.assert_called_with("host_retry")
+        self.assertFalse(session.window.reconnect_reset.isVisible())
+        self.driver.take_room_action.return_value = "reconnect"
+        session._poll()
+        second = session.connection
+        self.assertFalse(second.config.reset_fault)
+        self.view["pause_reason"] = "drivers_disconnected"
+        session._poll()
+        self.driver.update.assert_called_with(session.window.simulation, second, status="both_offline", fresh=True)
+        second.activate_input.assert_called_once()
+        self.view["pause_reason"] = None
+        self.view["controls"]["B"].update(receiving=True)
+        session._poll()
+        self.assertEqual(self.factory.call_count, 1)
+        self.assertFalse(session.window.connection_error)
+        self.driver.update.assert_called_with(session.window.simulation, second, status="", fresh=True)
+        self.driver.set_peer_state.assert_called_with("protected")
+
+    def test_host_rejection_without_a_snapshot_displays_retry_and_keeps_reset_hidden(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        first.consume_snapshot.return_value = None
+        first.host_network_unavailable = True
+        first.error = "房主网络已中断"
+        first.done.set()
+        session._poll()
+        self.driver.set_room_prompt.assert_called_with("host_retry")
+        self.assertFalse(session.window.reconnect_reset.isVisible())
+
+    def test_recovery_requires_actual_latch_and_fresh_consent_after_failed_attempt(self):
+        session = self._lan()
+        self.driver.ready = True
+        session._start_connection(self.config)
+        session._poll()
+        first = session.connection
+        self.view["controls"]["B"].update(receiving=False, fault_latched=True)
+        session._poll()
+        first.done.set()
+        session._poll()
+        self.driver.set_room_prompt.assert_called_with("reset_required")
+        self.assertTrue(session.window.reconnect_reset.isVisible())
+        self.assertFalse(session.window.reconnect_button.isEnabled())
+        self.driver.take_room_action.return_value = "recover"
+        session._poll()
+        second = session.connection
+        self.assertTrue(second.config.reset_fault)
+        self.assertFalse(session.window.reconnect_reset.isChecked())
+        second.consume_snapshot.return_value = None
+        second.done.set()
+        second.error = "通信超时"
+        session._poll()
+        self.driver.set_room_prompt.assert_called_with("reconnecting")
+        self.assertFalse(session.window.reconnect_reset.isVisible())
+        session.window.reconnect_button.click()
+        self.assertFalse(session.connection.config.reset_fault)
+
     def test_cab_reconnect_uses_the_same_game_and_only_resets_on_explicit_recovery(self):
         session = self._lan()
         self.driver.ready = True
@@ -209,11 +311,13 @@ class TestUEMultiplayerUI(unittest.TestCase):
         session._poll()
         self.driver.pause.assert_called()
         self.assertTrue(session.window.reconnect_button.isEnabled())
+        self.assertFalse(session.window.reconnect_reset.isVisible())
+        # A stale check mark cannot authorize a reset on an unconfirmed outage.
         session.window.reconnect_reset.setChecked(True)
         session.window.reconnect_button.click()
         second = session.connection
         self.assertIsNot(first, second)
-        self.assertTrue(second.config.reset_fault)
+        self.assertFalse(second.config.reset_fault)
         session._poll()
         self.driver.update.assert_called_with(session.window.simulation, second, status="", fresh=True)
         self.assertEqual(self.factory.call_count, 1)

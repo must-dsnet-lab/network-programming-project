@@ -111,7 +111,7 @@ class DeliveryLanUE:
         self._steer = 0.0
         self._pedals.reset()
 
-    def _suspend(self, status: str = "reconnecting") -> None:
+    def _suspend(self, status: str = "retrying") -> None:
         # A quick disconnect and resume can both fit between two UE polls.
         # Consume the pending packet even if UE never saw the paused status.
         self._drain_pending |= not self._status
@@ -174,6 +174,8 @@ class DeliveryLanUE:
                     other_steer = estimate_steer(self._teammate.truck, teammate.truck, dt)
 
             self._connection = connection
+            if terminal or not status:
+                self._room_action = None
             self._status = "" if terminal else status
             self._received_at = now
             self._vehicle = simulation.vehicle(self._player)
@@ -205,6 +207,7 @@ class DeliveryLanUE:
         if not terminal and link is not None and (link.done.is_set() or now - self._received_at > _PAUSE):
             self._suspend()
         if stale or self._drain_pending or (msg is not None and not msg["focused"]):
+            self._room_action = None
             self._brake()
         elif msg is not None and msg["action"] in ROOM_KEYS.values():
             if not terminal and msg["action"] == ROOM_KEYS.get(self._status):

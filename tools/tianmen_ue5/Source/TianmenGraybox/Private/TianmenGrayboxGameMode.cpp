@@ -126,25 +126,32 @@ void ATianmenGrayboxHUD::DrawHUD()
     };
     Box(0, 0, DesignWidth, DesignHeight, Base);
     Box(0, 0, 3, bMap ? DesignHeight : 44, Mint);
-    if (bMap && Frame && Frame->InputBlocked())
+    TianmenCabDisplays::FVehicleView Vehicle;
+    Vehicle.ChineseFont = Truck->RuntimeDashboardFont;
+    Vehicle.SpeedLimitKmh = Truck->GetThrottleLimitKmh();
+    const auto Job = Frame ? TianmenCabDisplays::ApplyDeliveryFrame(*Frame, Vehicle, Truck->GetDeliveryFeedback())
+                           : TianmenCabDisplays::FTaskAssignmentView();
+    const bool bEvent = Job.Notice != EDriveNotice::None || Job.bLowHealth || Job.bLinkLost || Job.bMayMerge;
+    if (bMap && Frame && (Frame->InputBlocked() || bEvent || Job.bMustEnterBay))
     {
-        Box(0, DesignHeight + 3, DesignWidth, 36, Base);
-        Text(TianmenCabDisplays::DeliveryTask(*Frame, bChinese).NextStep, 16, DesignHeight + 21, DesignWidth - 32, Amber);
+        Box(0, DesignHeight + 3, DesignWidth, 36, Job.bLinkLost ? FLinearColor(0.18f, 0.025f, 0.008f) : Base);
+        const FString Prefix = bEvent ? Job.Heading(bChinese) + TEXT("    ") : FString();
+        Text(Prefix + Job.NextStep, 16, DesignHeight + 21, DesignWidth - 32, Job.NextStepColor(), 14, true);
     }
     if (!bMap)
     {
-        TianmenCabDisplays::FVehicleView Vehicle;
-        Vehicle.SpeedKmh = Truck->GetSpeedKmh();
-        Vehicle.SpeedLimitKmh = Truck->GetThrottleLimitKmh();
-        Vehicle.bParked = Truck->IsParked();
-        Vehicle.bReverse = Truck->SpeedCmPerSecond < -5.0;
-        Vehicle.ChineseFont = Truck->RuntimeDashboardFont;
+        if (!Frame)
+        {
+            Vehicle.SpeedKmh = Truck->GetSpeedKmh();
+            Vehicle.bParked = Truck->IsParked();
+            Vehicle.bReverse = Truck->SpeedCmPerSecond < -5.0;
+        }
         FString Context, Notice = Alert;
         if (Frame)
         {
-            const auto Job = TianmenCabDisplays::ApplyDeliveryFrame(*Frame, Vehicle);
-            Context = FString::Printf(TEXT("%s  %s"), Frame->bPlayerB ? TEXT("B") : TEXT("A"), *Job.TripLabel);
-            Notice = Job.NextStep + TEXT("    ") + Job.Durability;
+            Context = bEvent ? Job.Heading(bChinese)
+                : FString::Printf(TEXT("%s  %s"), Frame->bPlayerB ? TEXT("B") : TEXT("A"), *Job.TripLabel);
+            Notice = Job.ReplacesInstruments() ? Job.NextStep : Job.NextStep + TEXT("    ") + Job.Durability;
             if (!Frame->Peer.IsEmpty() && !Frame->InputBlocked()) { Notice += TEXT("    ") + Job.Teammate; }
         }
         else if (Mode == EMode::Delivery)
@@ -162,12 +169,13 @@ void ATianmenGrayboxHUD::DrawHUD()
         Text(FString::Printf(TEXT("%.1f km/h"), Vehicle.SpeedKmh), 16, 22, 124, Ink, 17);
         Text(TianmenCabDisplays::TaskGearLabel(Vehicle, bChinese), 152, 22, 84, Mint);
         Text(Limit, 250, 22, 100, Vehicle.SpeedLimitKmh > 0 ? Ink : Amber);
-        Text(Context, 360, 22, DesignWidth - 376, Mint);
+        Text(Context, 360, 22, DesignWidth - 376, bEvent ? Job.HeadingColor() : Mint);
         Box(15, 44, DesignWidth - 30, 1, Rule);
         if (bFooter)
         {
             Box(15, DesignHeight - 35, DesignWidth - 30, 1, Rule);
-            Text(Notice, 16, DesignHeight - 18, DesignWidth - 32, Amber);
+            if (Job.bLinkLost) { Box(0, DesignHeight - 34, DesignWidth, 34, FLinearColor(0.18f, 0.025f, 0.008f)); }
+            Text(Notice, 16, DesignHeight - 18, DesignWidth - 32, Frame ? Job.NextStepColor() : Amber, Job.bLinkLost ? 15 : 12);
         }
     }
 

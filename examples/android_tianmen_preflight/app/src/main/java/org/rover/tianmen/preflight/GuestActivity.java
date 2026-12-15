@@ -15,7 +15,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.text.InputType;
 import android.util.Log;
 import android.view.MotionEvent;
@@ -67,7 +66,7 @@ public final class GuestActivity extends Activity {
     private static final int MAX_FILE_BYTES = 16_384;
     private static final int POLL_MS = 65;
     private static final int HOST_LOBBY_POLL_MS = 500;
-    private static final int LAN_CHECK_MS = 500;
+    private static final int LAN_CHECK_MS = 125;
     private static final int LEFT = 0;
     private static final int RIGHT = 1;
     private static final int FORWARD = 2;
@@ -87,6 +86,8 @@ public final class GuestActivity extends Activity {
     private final int[] fingers = {-1, -1, -1, -1, -1};
     private final Button[] touchButtons = new Button[fingers.length];
     private final Runnable pollTask = this::poll;
+    private final Runnable lanCheck = this::refreshLanAvailability;
+    private final LanAddresses lan = new LanAddresses();
     private int forwardSpeedIndex = 2;
     private PyObject guest;  // The worker owns the Python bridge.
     private ScrollView lobby;
@@ -128,10 +129,10 @@ public final class GuestActivity extends Activity {
     private boolean hostReconnect;
     private boolean guestReconnect;
     private boolean guestReconnectReady;
+    private boolean resetRequired;
     private volatile boolean lanAvailable = true;
     private String hostedAddress = "";
     private Set<String> roomLocalAddresses = new HashSet<>();
-    private long lastLanCheck;
     private Runnable stopLanObservation;
     private boolean joined;
     private boolean leaving;
@@ -161,7 +162,7 @@ public final class GuestActivity extends Activity {
         page.addView(driving);
         driving.setVisibility(View.GONE);
         setContentView(page);
-        stopLanObservation = LanAddresses.observe(this, () -> handler.post(this::refreshLanAvailability));
+        stopLanObservation = lan.observe(this, () -> handler.postAtFrontOfQueue(lanCheck));
         refreshLanAvailability();
         updateButtons();
         if (isDebuggable() && getIntent().getBooleanExtra("load_test_files", false)) {
@@ -208,8 +209,9 @@ public final class GuestActivity extends Activity {
         createRoom.setOnClickListener(view -> showCreateRoom());
         add(hostRoom, createRoom, 6);
         resetHostFault = new CheckBox(this);
-        resetHostFault.setText("返回房间时显式复位本车");
-        resetHostFault.setTextColor(MUTED);
+        resetHostFault.setText("本车已保护停车，确认重连时显式复位本车");
+        resetHostFault.setTextColor(FAIL);
+        resetHostFault.setOnCheckedChangeListener((button, checked) -> updateButtons());
         add(hostRoom, resetHostFault, 4);
         returnToHost = button("返回我的房间", true);
         returnToHost.setOnClickListener(view -> returnToHostRoom());
@@ -227,8 +229,9 @@ public final class GuestActivity extends Activity {
         inviteInfo = label("选择房主发来的 .rover-room。", 14, MUTED, false);
         add(room, inviteInfo, 6);
         resetFault = new CheckBox(this);
-        resetFault.setText("重连时显式复位本车");
-        resetFault.setTextColor(MUTED);
+        resetFault.setText("本车已保护停车，确认重连时显式复位本车");
+        resetFault.setTextColor(FAIL);
+        resetFault.setOnCheckedChangeListener((button, checked) -> updateButtons());
         add(room, resetFault, 4);
         join = button("加入房间", true);
         join.setOnClickListener(view -> joinRoom());
@@ -359,7 +362,7 @@ public final class GuestActivity extends Activity {
 
     private void showCreateRoom() {
         if (!signedIn || working || hostActive || roomTracked) return;
-        List<LanAddresses.Address> addresses = LanAddresses.available(this);
+        List<LanAddresses.Address> addresses = lan.available(this);
         if (addresses.isEmpty()) {
             show(lobbyNotice, "未发现可用的局域网 IPv4。连接 Wi-Fi 或有线网后重试。", FAIL);
             return;
@@ -405,7 +408,7 @@ public final class GuestActivity extends Activity {
                 return;
             }
             String ip = addresses.get(index).ip;
-            List<LanAddresses.Address> current = LanAddresses.available(this);
+            List<LanAddresses.Address> current = lan.available(this);
             boolean available = current.stream().anyMatch(address -> address.ip.equals(ip));
             dialog.dismiss();
             if (!available || (!chooseAddress && current.size() > 1)) {
@@ -432,7 +435,8 @@ public final class GuestActivity extends Activity {
 
     private void returnToHostRoom() {
         if (!hostReturnable || !lanAvailable || !signedIn || working) return;
-        boolean reset = resetHostFault.isChecked();
+        if (resetRequired && !resetHostFault.isChecked()) return;
+        boolean reset = resetRequired && resetHostFault.isChecked();
         resetHostFault.setChecked(false);
         requestDrive(true, "return_to_host", reset);
     }
@@ -525,6 +529,9 @@ public final class GuestActivity extends Activity {
             show(lobbyNotice, message(result), FAIL);
             return;
         }
+        if (!hostActive) resetRequired = false;
+        resetFault.setChecked(false);
+        resetHostFault.setChecked(false);
         if (code == PICK_ACCOUNT) {
             profileReady = true;
             signedIn = false;
@@ -573,7 +580,8 @@ public final class GuestActivity extends Activity {
     private void joinRoom() {
         if (!signedIn || !invitationReady || roomTracked || working || hostActive || !lanAvailable
                 || guestReconnect && !guestReconnectReady) return;
-        boolean reset = resetFault.isChecked();
+        if (resetRequired && !resetFault.isChecked()) return;
+        boolean reset = resetRequired && resetFault.isChecked();
         resetFault.setChecked(false);
         requestDrive(false, "join", reset);
     }
@@ -634,7 +642,6 @@ public final class GuestActivity extends Activity {
 
     private void poll() {
         if ((!roomTracked && !hostActive && !guestReconnect) || !resumed || destroyed || reading) return;
-        if (SystemClock.elapsedRealtime() - lastLanCheck >= LAN_CHECK_MS) refreshLanAvailability();
         boolean tracking = roomTracked;
         if (!tracking && working) {
             queuePoll();
@@ -671,7 +678,8 @@ public final class GuestActivity extends Activity {
                             show(lobbyNotice, warning.isEmpty() ? "自建房间已关闭。" : warning,
                                     warning.isEmpty() ? MUTED : FAIL);
                         } else if (!reconnectWasReady && (guestReconnectReady || hostReconnect && hostReturnable)) {
-                            show(lobbyNotice, "可以使用原房间信息手动重连本局。", GOOD);
+                            show(lobbyNotice, state.optString("message", "可以使用原房间信息手动重连本局。"),
+                                    resetRequired ? FAIL : ACCENT);
                         }
                         updateButtons();
                     }
@@ -692,7 +700,7 @@ public final class GuestActivity extends Activity {
                 show(accountInfo, "登录已过期，请重新登录。", MUTED);
             }
             debug("room=" + ("failed".equals(status) ? "FAIL" : "CLOSED"));
-            showLobby(detail, "failed".equals(status));
+            showLobby(detail, "failed".equals(status) || guestReconnect || hostReconnect);
             String title = state.optString("departure_title");
             if (!title.isEmpty() && resumed && !isFinishing()) {
                 String warning = state.optString("archive_warning");
@@ -760,9 +768,9 @@ public final class GuestActivity extends Activity {
             }
         } else if (paused) {
             guidance = "host_network_unavailable".equals(pauseReason) ? "房主网络中断，房间已暂停。"
-                    : "房间已停车，正在等待驾驶通道恢复。";
+                    : "双方驾驶通道中断，房间已暂停，等待驾驶员重连。";
         } else if (mine.optBoolean("fault_latched")) {
-            guidance = "本车已保护停车，可退出后勾选显式复位再加入。";
+            guidance = "本车已保护停车，正在确认驾驶权限。";
         } else if (takingSeat) {
             guidance = "本车正在由 AI 停稳，等待交还驾驶权。";
         } else if (!receiving) {
@@ -776,14 +784,15 @@ public final class GuestActivity extends Activity {
             guidance = parked ? "已驻车 · 可在装卸区操作，或解除驻车继续前往" + destination + "。"
                     : "前往" + destination + "，到站后停稳并驻车。";
         }
-        if (started && result == null && !leaving) {
+        if (started && result == null && !leaving && !paused) {
             if (peer.optBoolean("ai")) guidance += "  队友车辆由 AI 代驾。";
+            else if (peer.optBoolean("fault_latched")) guidance += "  队友已保护停车，等待队友复位。";
             else if (!peer.optBoolean("connected")) guidance += "  队友连接已中断。";
         }
         String archiveWarning = state.optString("archive_warning");
         if (!archiveWarning.isEmpty() && !leaving) guidance += "  " + archiveWarning;
         show(driveNotice, notice.isEmpty() || result != null || leaving ? guidance : guidance + "  " + notice,
-                result != null && result.optBoolean("succeeded") ? GOOD : MUTED);
+                paused ? FAIL : result != null && result.optBoolean("succeeded") ? GOOD : MUTED);
         updateButtons();
     }
 
@@ -853,22 +862,28 @@ public final class GuestActivity extends Activity {
 
     private Set<String> localAddresses() {
         Set<String> addresses = new HashSet<>();
-        for (LanAddresses.Address address : LanAddresses.available(this)) addresses.add(address.ip);
+        for (LanAddresses.Address address : lan.available(this)) addresses.add(address.ip);
         return addresses;
     }
 
     private void refreshLanAvailability() {
         if (destroyed) return;
-        lastLanCheck = SystemClock.elapsedRealtime();
+        // The room can run while a picker is open or its owner is in the lobby.
+        // Keep the fallback independent of driving snapshots and onPause().
+        handler.removeCallbacks(lanCheck);
         Set<String> current = localAddresses();
         boolean ownsRoom = hosting || hostActive;
         boolean available = ownsRoom ? current.contains(hostedAddress)
                 : roomTracked ? roomLocalAddresses.stream().anyMatch(current::contains) : !current.isEmpty();
+        if (roomTracked || hostActive || guestReconnect) {
+            handler.postDelayed(lanCheck, available ? LAN_CHECK_MS : HOST_LOBBY_POLL_MS);
+        }
         if (available == lanAvailable) return;
         lanAvailable = available;
         if (!available) {
             clearTouches();
-            if (roomTracked) show(driveNotice, "本机局域网中断，正在停车并断开驾驶。", FAIL);
+            if (roomTracked) show(driveNotice, ownsRoom ? "房主网络中断，正在暂停房间。"
+                    : "本机局域网中断，正在停车并断开驾驶。", FAIL);
         }
         if (roomTracked || hostActive || guestReconnect) {
             worker.execute(() -> request("set_lan_available", available));
@@ -930,6 +945,7 @@ public final class GuestActivity extends Activity {
     protected void onDestroy() {
         destroyed = true;
         if (stopLanObservation != null) stopLanObservation.run();
+        handler.removeCallbacks(lanCheck);
         handler.removeCallbacks(pollTask);
         worker.execute(() -> {
             if (guest != null) request("close");
@@ -1043,6 +1059,11 @@ public final class GuestActivity extends Activity {
         hostReconnect = state.optBoolean("host_reconnect");
         guestReconnect = state.optBoolean("guest_reconnect");
         guestReconnectReady = state.optBoolean("guest_reconnect_ready");
+        resetRequired = state.optBoolean("reset_required");
+        if (!resetRequired) {
+            resetFault.setChecked(false);
+            resetHostFault.setChecked(false);
+        }
     }
 
     private void updateButtons() {
@@ -1051,21 +1072,25 @@ public final class GuestActivity extends Activity {
         login.setEnabled(profileReady && !working);
         register.setEnabled(profileReady && !working);
         join.setText(guestReconnect ? "重连本局" : "加入房间");
-        join.setEnabled(signedIn && invitationReady && !working && !hostActive && lanAvailable
-                && (!guestReconnect || guestReconnectReady));
-        resetFault.setEnabled(invitationReady && !working);
+        boolean canJoin = signedIn && invitationReady && !working && !hostActive && lanAvailable
+                && (!guestReconnect || guestReconnectReady);
+        join.setEnabled(canJoin && (!resetRequired || resetFault.isChecked()));
+        resetFault.setVisibility(resetRequired && !hostActive ? View.VISIBLE : View.GONE);
+        resetFault.setEnabled(canJoin);
         createRoom.setEnabled(signedIn && !working && !hostActive && lanAvailable);
         createRoom.setVisibility(hostActive ? View.GONE : View.VISIBLE);
         String status = hostClosing ? "正在关闭自建房间。"
-                : hostReconnect && !lanAvailable ? "房间已暂停，请恢复建房时使用的局域网地址。"
+                : hostActive && !lanAvailable ? "房间已暂停，请恢复建房时使用的局域网地址。"
+                : hostReconnect && hostReturnable ? "房间已保留，请手动重连本局。"
                 : hostActive ? "这台设备的房间还在运行。"
                 : "登录后选择路线和座位，建房后可导出邀请。";
         show(hostInfo, status, hostActive && !hostClosing ? GOOD : MUTED);
         returnToHost.setVisibility(hostReturnable || hostReconnect ? View.VISIBLE : View.GONE);
         returnToHost.setText(hostReconnect ? "重连本局" : "返回我的房间");
-        returnToHost.setEnabled(hostReturnable && lanAvailable && signedIn && !working);
-        resetHostFault.setVisibility(hostReturnable || hostReconnect ? View.VISIBLE : View.GONE);
-        resetHostFault.setEnabled(hostReturnable && lanAvailable && signedIn && !working);
+        boolean canReturn = hostReturnable && lanAvailable && signedIn && !working;
+        returnToHost.setEnabled(canReturn && (!resetRequired || resetHostFault.isChecked()));
+        resetHostFault.setVisibility(resetRequired && hostActive ? View.VISIBLE : View.GONE);
+        resetHostFault.setEnabled(canReturn);
         closeHost.setVisibility(hostActive && !roomTracked ? View.VISIBLE : View.GONE);
         closeHost.setEnabled(!working && !hostClosing);
         exportInvite.setVisibility(hosting ? View.VISIBLE : View.GONE);

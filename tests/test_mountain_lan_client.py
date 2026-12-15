@@ -22,6 +22,31 @@ from tests.qt_fixture import dispose_widget
 
 
 class TestMountainLanClient(unittest.TestCase):
+    def test_authority_rejections_distinguish_host_pause_from_own_latch(self):
+        for reason, host_paused, needs_reset in (
+            ("host_network_unavailable", True, False),
+            ("fault_latched", False, True),
+            ("lease_expired", False, False),
+        ):
+            with self.subTest(reason=reason):
+                config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("ca.pem"), "secret")
+                connection = DeliveryLanConnection(config)
+                with patch("rover.desktop.mountain_lan_client.connect_expert_management") as connect:
+                    client = connect.return_value.__enter__.return_value
+                    client.request_delivery_snapshot.return_value = {
+                        "seat": "B", "controls": {"B": {"receiving": False}},
+                    }
+                    client.acquire_authority.return_value = {"accepted": False, "reason": reason}
+                    connection.activate_input()
+                    connection.start()
+                    try:
+                        self.assertTrue(connection.done.wait(2))
+                        self.assertIs(connection.host_network_unavailable, host_paused)
+                        self.assertIs(connection.reset_required, needs_reset)
+                        client.reset_control.assert_not_called()
+                    finally:
+                        connection.close(wait=True)
+
     def test_room_ports_group_the_same_seat_without_touching_the_other(self):
         config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("ca.pem"), "secret")
         self.assertEqual(config.management_address, ("127.0.0.1", 19478))

@@ -86,6 +86,23 @@ class TestUEPeer(TestCase):
         self.seat.reply({"done": False})
         self.assertFalse(self.send(6, action_id=4, action="reconnect")["action"])
 
+    def test_pauses_filter_actions_and_record_only_room_transitions(self):
+        self.send()
+        seat = self.seat
+        state = {"done": False, "peer": "untrusted text", "credential": "sensitive"}
+        for seq, status in enumerate(("host_offline", "both_offline", "host_retry"), 2):
+            seat.reply(state, status=status)
+            packet = self.send(seq, action_id=seq-1, action="reconnect")
+            self.assertEqual(packet["action"], "reconnect" if status == "host_retry" else "")
+            self.assertEqual((packet["brake"], packet["throttle"]), (True, 0.0))
+        seat.reply(state, status="retrying")
+        seat.reply(state, status="retrying")
+        log = seat.log.with_suffix(".room.log").read_text(encoding="utf-8")
+        for forbidden in ("sensitive", "untrusted", self.token):
+            self.assertNotIn(forbidden, log)
+        for event in ("host_offline", "both_offline", "host_retry", "reconnect", "retrying"):
+            self.assertEqual(log.count(event), 1)
+
     def test_blocked_actions_acknowledged_but_not_replayed_after_resume(self):
         self.send()
         self.seat.reply({"done": False}, status="paused")

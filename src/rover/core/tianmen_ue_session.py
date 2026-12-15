@@ -78,6 +78,7 @@ def _vehicle_state(sim: MountainTrafficSimulation, role: TruckId, steer: float) 
         "speed_mps": truck.speed_mps,
         "steer": steer,
         "health": vehicle.health,
+        "collisions": vehicle.impact.collision_count,
         "reversing": truck.reversing,
         "parked": vehicle.parking_brake,
         "loaded": vehicle.loaded,
