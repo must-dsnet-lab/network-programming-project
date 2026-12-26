@@ -5,13 +5,23 @@ param(
     [string] $Python = 'D:/Code/Python/python3.12/python.exe',
     [string] $Gradle,
     [switch] $Guest,
+    [switch] $Emulator,
+    [switch] $TouchCheck,
+    [switch] $UnsignedRelease,
     [switch] $ConfigureOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($TouchCheck -and (!$Guest -or !$Emulator -or $ConfigureOnly)) {
+    throw 'TouchCheck requires a dedicated -Guest -Emulator build.'
+}
 $BuildRoot = [IO.Path]::GetFullPath($BuildRoot)
-if ([IO.Path]::GetPathRoot($BuildRoot) -ne 'D:\') {
-    throw 'Choose a D: build directory for the APK, cache and temporary files.'
+$sourceRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path.TrimEnd('\')
+if ($BuildRoot.TrimEnd('\') -eq $sourceRoot -or $BuildRoot.StartsWith($sourceRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Use a separate output directory outside the source tree.'
+}
+if ($UnsignedRelease -and (!$Guest -or $Emulator -or $ConfigureOnly -or $TouchCheck)) {
+    throw 'UnsignedRelease only supports the ARM64 -Guest player.'
 }
 if (!$Gradle) {
     $Gradle = Join-Path $BuildRoot 'gradle-9.5.0/bin/gradle.bat'
@@ -26,6 +36,7 @@ foreach ($required in @($Gradle, $keytool, $platform, $Python)) {
 
 $cache = Join-Path $BuildRoot 'gradle-cache'
 $suffix = if ($Guest) { '-guest' } else { '' }
+if ($Emulator) { $suffix += '-emulator' }
 $projectCache = Join-Path $BuildRoot "project-cache$suffix"
 $appBuild = Join-Path $BuildRoot "app-build$suffix"
 $androidHome = Join-Path $BuildRoot 'android-home'
@@ -59,17 +70,29 @@ if (!(Test-Path -LiteralPath $keystore -PathType Leaf)) {
 }
 
 $task = if ($ConfigureOnly) { ':app:tasks' } else { ':app:assembleDebug' }
+if ($UnsignedRelease) { $task = ':app:assembleRelease' }
+if ($TouchCheck) { $task = @(':app:assembleDebug', ':app:assembleDebugAndroidTest') }
 & $Gradle --no-daemon --console=plain --project-dir $gradleProject --project-cache-dir $projectCache `
     "-ProverRootBuildDir=$(Join-Path $BuildRoot "root-build$suffix")" "-ProverAppBuildDir=$appBuild" `
     "-ProverAppSources=$appSources" "-ProverSharedPython=$sharedPython" `
-    "-ProverDebugKeystore=$keystore" "-ProverPython=$Python" "-ProverGuest=$($Guest.IsPresent)" $task
+    "-ProverDebugKeystore=$keystore" "-ProverPython=$Python" "-ProverGuest=$($Guest.IsPresent)" `
+    "-ProverEmulator=$($Emulator.IsPresent)" $task
 if ($LASTEXITCODE -ne 0) { throw "Android Gradle task $task exited with code $LASTEXITCODE." }
 
 if (!$ConfigureOnly) {
     $source = Join-Path $appBuild 'outputs/apk/debug/app-debug.apk'
     $apkName = if ($Guest) { 'RoverTianmenDelivery-Android.apk' } else { 'RoverTianmenPreflight.apk' }
+    if ($Emulator) { $apkName = $apkName.Replace('.apk', '-emulator-x86_64.apk') }
+    if ($UnsignedRelease) {
+        $source = Join-Path $appBuild 'outputs/apk/release/app-release-unsigned.apk'
+        $apkName = 'RoverTianmenDelivery-Android-unsigned.apk'
+    }
     $output = Join-Path $BuildRoot $apkName
     Copy-Item -LiteralPath $source -Destination $output -Force
+    if ($TouchCheck) {
+        $testApk = Join-Path $appBuild 'outputs/apk/androidTest/debug/app-debug-androidTest.apk'
+        Copy-Item -LiteralPath $testApk -Destination (Join-Path $BuildRoot 'RoverDualTouchCheck-emulator.apk') -Force
+    }
     Get-Item -LiteralPath $output | Select-Object FullName,Length
     Get-FileHash -LiteralPath $output -Algorithm SHA256
 }
