@@ -14,7 +14,7 @@ class TestTianmenDelivery(unittest.TestCase):
     @staticmethod
     def _place(sim, truck_id, station_m, *, parked=False, lateral_m=0.0, speed_mps=0.0):
         state = sim.vehicle(truck_id)
-        truck = _at_road_point(sim.road.at(station_m), lateral_m, LARGE_TRUCK, reverse=truck_id == "B")
+        truck = _at_road_point(sim.road.at(station_m), lateral_m, state.truck.dimensions, reverse=truck_id == "B")
         sim._vehicles[truck_id] = replace(state, truck=replace(truck, speed_mps=speed_mps), parking_brake=parked)
 
     def test_route_lengths_and_starting_roles(self):
@@ -117,7 +117,10 @@ class TestTianmenDelivery(unittest.TestCase):
         road = MountainRoad((RoadPoint(0, 0, 0, 0, 0, 10), RoadPoint(160, 160, 0, 0, 0, 10)), 60, 100)
         route = DeliveryRoute("test", "测试", "测试站", 20.0, 80.0, 140.0)
         sim = MountainTrafficSimulation(road, transport_demo=True, delivery=route)
-        self._place(sim, "A", 25.0, lateral_m=-2.37, speed_mps=9.0)
+        # Start with a 2 cm gap from the front corner to the guardrail.
+        body = sim.vehicle("A").truck.dimensions
+        lateral = -5.0 + (body.length_m * sin(0.3) + body.width_m * cos(0.3)) / 2 + 0.02
+        self._place(sim, "A", 25.0, lateral_m=lateral, speed_mps=9.0)
         self._place(sim, "B", route.start_m, parked=True)
         self.assertTrue(sim.in_destination("B"))
         vehicle = sim.vehicle("A")
@@ -208,6 +211,39 @@ class TestTianmenDelivery(unittest.TestCase):
         self.assertLess(sim.vehicle("B").truck.lateral_m, -3.0)
         self.assertTrue(sim.vehicle("B").parking_brake)
 
+    def test_permitted_pass_keeps_the_yielding_ai_at_rest_until_the_tail_clears(self):
+        from rover.core.tianmen_delivery import build_delivery
+
+        _, sim = build_delivery("medium", ai_truck="A")
+        # The hill can bring A to rest a fraction of a millimetre before its
+        # planned stop. Once B is allowed through, A must not creep forward.
+        station = sim.delivery.bay_center_m - 1.00022
+        self._place(sim, "A", station, lateral_m=-4.8)
+        sim.yielding_truck = "A"
+        sim.passing_phase = BayPassingPhase.READY_TO_PASS
+        hold = DriveInput(0.0, 1.0, 0.0)
+        for _ in range(3):
+            sim.step(hold, hold, 0.02)
+            self.assertEqual(sim.passing_phase, BayPassingPhase.READY_TO_PASS)
+            self.assertTrue(sim.vehicle("A").parking_brake)
+            self.assertEqual(sim.vehicle("A").truck.s_m, station)
+        self._place(sim, "B", sim.road.bay_start_m - 8, parked=True)
+        sim.step(hold, hold, 0.02)
+        self.assertIs(sim.passing_phase, BayPassingPhase.READY_TO_MERGE)
+        sim.step(hold, hold, 0.02)
+        self.assertFalse(sim.vehicle("A").parking_brake)
+
+    def test_station_requires_the_entire_twin_body_and_no_old_overhang(self):
+        road = MountainRoad((RoadPoint(0, 0, 0, 0, 0, 10), RoadPoint(160, 160, 0, 0, 0, 10)), 60, 100)
+        route = DeliveryRoute("test", "测试", "测试站", 20.0, 80.0, 140.0)
+        sim = MountainTrafficSimulation(road, transport_demo=True, delivery=route)
+        for seat in ("A", "B"):
+            start, end = sim.destination_zone(seat)
+            for back_edge, accepted in ((4.27, False), (4.29, True)):
+                station = start + back_edge if seat == "A" else end - back_edge
+                self._place(sim, seat, station, parked=True)
+                self.assertEqual(sim.in_destination(seat), accepted)
+
     def test_passed_trucks_stay_completed_after_clearing_each_other_outside_the_bay(self):
         from rover.core.tianmen_delivery import build_delivery
 
@@ -242,7 +278,7 @@ class TestTianmenDelivery(unittest.TestCase):
         _, sim = build_delivery("medium", "normal", None)
         for vehicle_id, station_m in (("A", 4395.57), ("B", 4560.02)):
             point = sim.road.at(station_m)
-            truck = _at_road_point(point, 0.0, LARGE_TRUCK, reverse=vehicle_id == "B")
+            truck = _at_road_point(point, 0.0, sim.vehicle(vehicle_id).truck.dimensions, reverse=vehicle_id == "B")
             sim._vehicles[vehicle_id] = replace(sim.vehicle(vehicle_id), truck=truck)
         before_a, before_b = sim.vehicle("A"), sim.vehicle("B")
         idle = DriveInput(0.0, 0.0, 0.0)

@@ -54,12 +54,15 @@ class TestMountainDeliveryResultView(unittest.TestCase):
         self.assertIn("卸货已完成", text)
         self.assertIn("装货待完成", text)
         self.assertIn("0.0%", text)
+        self.assertIn("失败原因", text)
+        self.assertIn("B 车耐久耗尽", text)
 
     def test_fall_failure_names_the_truck_in_the_result(self):
         dialog = self.make_dialog(succeeded=False, falling_truck="B")
         text = self.label_text(dialog)
         self.assertIn("运输失败", text)
         self.assertIn("B 车坠落", text)
+        self.assertNotIn("耐久耗尽", text)
 
     def test_result_buttons_finish_the_open_dialog_with_the_selected_action(self):
         for button_name, action in (("retry_button", "retry"), ("lobby_button", "lobby")):

@@ -4,9 +4,11 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import errno
+from hashlib import sha256
 from ipaddress import IPv4Address
 from pathlib import Path
 from queue import Empty, Full, Queue
+from secrets import compare_digest, token_hex
 from threading import Event, Lock, Thread
 from time import monotonic, sleep
 import socket
@@ -17,7 +19,9 @@ from rover.core.mountain_traffic import TruckId
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.expert_management_client import ExpertManagementClient
 from rover.desktop.secure_connection import AuthenticationRejected, connect_expert_management
-from rover.desktop.tianmen_account_client import issue_login_seat_ticket, issue_seat_ticket, redeem_seat_ticket
+from rover.desktop.tianmen_account_client import (
+    AccountUnreachable, issue_login_seat_ticket, issue_seat_ticket, redeem_seat_ticket,
+)
 from rover.desktop.tianmen_room_archive_client import RoomArchivePublisher
 from rover.protocol.control_codec import AuthorityGeneration, ControlCommand
 from rover.protocol.tianmen_accounts import (
@@ -35,7 +39,7 @@ _PERIODIC_SNAPSHOT_S = 0.10
 _INPUT_STALE_S = 0.2
 _AUTHORITY_ERRORS = {
     "authority_busy": "这个驾驶座位已有人使用，请核对邀请中的座位。",
-    "fault_latched": "本车已保护停车。重新加入时可以勾选「重连时显式复位本车」。",
+    "fault_latched": "本车已保护停车。请确认车辆停稳，显式复位本车后恢复驾驶。",
     "vehicle_stopping": "本车仍在停车，请等车停稳后重新加入。",
     "lease_expired": "座位授权已过期，请检查局域网后重新加入。",
     "session_disabled": "本车控制已停用，请检查局域网后重新加入。",
@@ -96,6 +100,14 @@ class _LanError(ConnectionError):
     """A room error already described in user-facing language."""
 
 
+class _ResetRequired(_LanError):
+    """An authority grant failed because the seat must be explicitly reset."""
+
+
+class _HostNetworkUnavailable(_LanError):
+    """The room explicitly reported an outage of its hosting interface."""
+
+
 def _room_error(error: Exception) -> str:
     if isinstance(error, TianmenAccountError):
         return str(error)
@@ -112,7 +124,7 @@ def _room_error(error: Exception) -> str:
     if isinstance(error, FileNotFoundError):
         return "证书文件找不到，请重新选择房主的公开 CA。"
     if isinstance(error, TimeoutError):
-        return "连接或通信超时。请确认两台电脑在同一局域网且能互访，并核对房主的入站端口。"
+        return "通信超时，请检查双方局域网和房间端口。"
     if isinstance(error, ConnectionRefusedError):
         return "房间未接受连接。请确认房主已经创建房间，再核对 IPv4 和基准端口。"
     if isinstance(error, ConnectionError):
@@ -133,6 +145,10 @@ def _require(reply: dict[str, object], label: str) -> dict[str, object]:
     if reply.get("accepted") is not True:
         reason = reply.get("reason")
         detail = _AUTHORITY_ERRORS.get(reason) if isinstance(reason, str) else None
+        if reason == "fault_latched":
+            raise _ResetRequired(detail)
+        if reason == "host_network_unavailable":
+            raise _HostNetworkUnavailable(detail)
         raise _LanError(detail or f"{label}。请确认房间仍在运行后重新加入。")
     return reply
 
@@ -216,7 +232,12 @@ class DeliveryLanRoom:
         self._terminal = Event()
         self._detached = Event()
         self._lan_offline = Event()
+        self._host_fault = Event()
         self._lifecycle_lock = Lock()
+        self._owner_name = config.login.username if config.login is not None else None
+        self._publisher: RoomArchivePublisher | None = None
+        self._owner_session: tuple[str, bytes, float] | None = None
+        self._return_ticket: tuple[str, float] | None = None
         self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
 
     def start(self) -> None:
@@ -238,6 +259,74 @@ class DeliveryLanRoom:
     def local_driver_left(self) -> None:
         self._detached.set()
 
+    def issue_invite_code(self) -> str:
+        publisher, ca = self._publisher, self.ca_file
+        if not self.can_resume or not self.lan_available or publisher is None or ca is None:
+            raise TianmenAccountError("请在联网且房间就绪后生成邀请口令。")
+        try:
+            pem = ca.read_text(encoding="ascii")
+        except (OSError, UnicodeError) as exc:
+            raise TianmenAccountError("无法读取房间公开 CA。") from exc
+        return publisher.issue_invite_code(self._config.host, self._config.base_port, pem)
+
+    def _redeem_invite(self, grant: str) -> str | None:
+        publisher = self._publisher
+        if not self.can_resume or not self.lan_available or publisher is None:
+            return None
+        try:
+            if publisher.redeem_invite(grant) and self.can_resume and self.lan_available:
+                return self._host.guest_credential
+        except TianmenAccountError:
+            pass
+        return None
+
+    def _matches_owner(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> bool:
+        return (self.can_resume and self.lan_available and login.username == self._owner_name
+                and address in ("127.0.0.1", self._config.host)
+                and config.management_address == self._config.management_address
+                and config.ca_file == self.ca_file and config.ca_pem is None
+                and config.accounts == self._config.accounts and config.seat == self._config.seat
+                and config.credential == self._config.credential)
+
+    def _remember_owner(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> None:
+        # Refresh only after centrally authenticated entry, never on a local retry.
+        with self._lifecycle_lock:
+            if self._matches_owner(config, login, address):
+                self._owner_session = (login.username, sha256(login.token.encode()).digest(), login.local_deadline)
+                self._return_ticket = None
+
+    def _expire_owner(self, login: TianmenLogin) -> None:
+        with self._lifecycle_lock:
+            if self._owner_session and compare_digest(self._owner_session[1], sha256(login.token.encode()).digest()):
+                self._owner_session = self._return_ticket = None
+
+    def _local_return_ticket(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> str | None:
+        """The Windows guest may also be running the account service. Keep an
+        already authenticated host's seat available on this device during that outage.
+        """
+        with self._lifecycle_lock:
+            if self._owner_session is None or not self._matches_owner(config, login, address):
+                return None
+            name, digest, expiry = self._owner_session
+            now = monotonic()
+            if (login.username != name or not compare_digest(sha256(login.token.encode()).digest(), digest)
+                    or now >= expiry):
+                return None
+            ticket = token_hex(32)
+            self._return_ticket = (ticket, min(expiry, now + 10.0))
+            return ticket
+
+    def _redeem_local_return(self, seat: TruckId, credential: str, ticket: str) -> str | None:
+        with self._lifecycle_lock:
+            if (self._return_ticket is None or self._owner_session is None or seat != self._config.seat
+                    or credential != self._config.credential or not compare_digest(self._return_ticket[0], ticket)):
+                return None
+            _, deadline = self._return_ticket
+            self._return_ticket = None
+            if self.can_resume and self.lan_available and monotonic() < deadline:
+                return self._owner_session[0]
+            return None
+
     def set_lan_available(self, available: bool) -> None:
         if available:
             self._lan_offline.clear()
@@ -247,6 +336,17 @@ class DeliveryLanRoom:
     @property
     def lan_available(self) -> bool:
         return not self._lan_offline.is_set()
+
+    @property
+    def host_reset_required(self) -> bool:
+        """The simulation owns this flag even while the local driver socket is closed."""
+        return self.can_resume and self._host_fault.is_set()
+
+    def _observe_host_fault(self, required: bool) -> None:
+        if required:
+            self._host_fault.set()
+        else:
+            self._host_fault.clear()
 
     @property
     def can_resume(self) -> bool:
@@ -282,6 +382,9 @@ class DeliveryLanRoom:
 
             def verify_ticket(seat: TruckId, credential: str, ticket: str) -> str | None:
                 assert accounts is not None
+                owner = self._redeem_local_return(seat, credential, ticket)
+                if owner is not None:
+                    return owner
                 try:
                     scope = seat_ticket_scope(seat, credential)
                     return (archive.redeem(seat, ticket, scope) if archive is not None
@@ -294,8 +397,10 @@ class DeliveryLanRoom:
                 management_ports=(config.base_port, config.base_port + 1),
                 control_ports=(config.base_port + 2, config.base_port + 3), on_status=self._observe,
                 verify_account_ticket=verify_ticket if accounts is not None else None,
+                redeem_guest_invite=self._redeem_invite if archive is not None else None,
                 on_event=archive.enqueue if archive is not None else None,
-                host_network_available=lambda: self.lan_available,
+                host_network_available=lambda: self.lan_available, host_seat=config.seat,
+                on_host_fault=self._observe_host_fault,
             ):
                 if archive is not None:
                     assert login is not None
@@ -304,6 +409,7 @@ class DeliveryLanRoom:
                         self._guest: seat_ticket_scope(self._guest, host.guest_credential),
                     })
                     opened = True
+                    self._publisher = archive
                 del login
                 self.ca_file = directory / "ca.pem"
                 self.ready.set()
@@ -321,6 +427,9 @@ class DeliveryLanRoom:
             self.login_expired = isinstance(error, TianmenLoginExpired)
             self.error = _room_error(error)
         finally:
+            self._publisher = None
+            with self._lifecycle_lock:
+                self._owner_session = self._return_ticket = None
             if opened and archive is not None:
                 archive.enqueue("closed", {})
                 deadline = monotonic() + 3.0
@@ -340,7 +449,8 @@ class DeliveryLanConnection:
     """Share fresh input and read-only snapshots with a desktop or mobile UI."""
 
     def __init__(self, config: DeliveryLanConfig, host: DeliveryLanHost | None = None,
-                 *, periodic_udp: bool = False, connection_host: str | None = None) -> None:
+                 *, periodic_udp: bool = False, connection_host: str | None = None,
+                 returning_room: DeliveryLanRoom | None = None) -> None:
         if host is None and config.ca_file is None and config.ca_pem is None:
             raise ValueError("请选择房主发来的 CA 证书。")
         if config.accounts is not None and config.login is None and (not config.username or not config.password):
@@ -351,14 +461,18 @@ class DeliveryLanConnection:
         self._login = config.login
         self.config = replace(config, password=None, login=None)
         self._connection_host = connection_host or config.host
+        self._returning_room = returning_room
         self.host = host
         self._periodic_udp = periodic_udp
         self.room = DeliveryLanRoom(config, host) if host is not None else None
         self.ca_file = config.ca_file
         self.error: str | None = None
+        self.reset_required = False
+        self.host_network_unavailable = False
         self.login_expired = False
         self.done = Event()
         self.left_voluntarily = Event()
+        self.leave_snapshot: dict[str, object] | None = None
         self._stop = Event()
         self._leave_requested = Event()
         self._keep_room = False
@@ -401,6 +515,15 @@ class DeliveryLanConnection:
     def submit_input(self, controls: MountainDriveInput) -> None:
         with self._lock:
             self._input, self._input_at = controls, monotonic()
+
+    def cancel_input(self) -> None:
+        """Brake and discard actions not yet picked up by the management thread."""
+        self.submit_input(_IDLE_INPUT)
+        while True:
+            try:
+                self._actions.get_nowait()
+            except Empty:
+                return
 
     def request_action(self, action: str) -> None:
         try:
@@ -479,14 +602,27 @@ class DeliveryLanConnection:
                     self.ca_file = self.room.ca_file
                     ca_pem = None
                 account_ticket = None
+                verified_room = self.room or self._returning_room
                 if config.accounts is not None:
                     scope = seat_ticket_scope(config.seat, config.credential)
                     if login is not None:
-                        account_ticket = issue_login_seat_ticket(config.accounts, login, scope)
+                        try:
+                            account_ticket = issue_login_seat_ticket(config.accounts, login, scope)
+                        except TianmenLoginExpired:
+                            if self._returning_room is not None:
+                                self._returning_room._expire_owner(login)
+                            raise
+                        except AccountUnreachable:
+                            if self._returning_room is None:
+                                raise
+                            verified_room = None
+                            account_ticket = self._returning_room._local_return_ticket(config, login, self._connection_host)
+                            if account_ticket is None:
+                                raise
                     else:
                         assert config.username is not None and password is not None
                         account_ticket = issue_seat_ticket(config.accounts, config.username, password, scope)
-                del password, login
+                del password
                 if self._stop.is_set():
                     return
                 client = resources.enter_context(connect_expert_management(
@@ -501,6 +637,9 @@ class DeliveryLanConnection:
                     udp.setblocking(False)
                 session = client.open_session()
                 opened_session = True
+                if verified_room is not None and login is not None:
+                    verified_room._remember_owner(replace(config, ca_file=self.ca_file), login, self._connection_host)
+                del login
                 driver = None
                 receiving = False
                 seat_controls = None
@@ -510,6 +649,14 @@ class DeliveryLanConnection:
                 while not self._stop.is_set():
                     if self._leave_requested.is_set():
                         _require(client.request_delivery_leave(session), "退出房间失败")
+                        # The ACK only confirms departure. Read the result on this same
+                        # authenticated seat before closing, never reuse a pre-leave frame.
+                        try:
+                            view = client.request_delivery_snapshot(session)
+                            if view.get("seat") == config.seat:
+                                self.leave_snapshot = view
+                        except (OSError, RuntimeError, ValueError):
+                            pass  # A lost final frame cannot undo a confirmed departure.
                         self.left_voluntarily.set()
                         return
                     now = monotonic()
@@ -552,6 +699,8 @@ class DeliveryLanConnection:
                     self._stop.wait(max(0.0, _FRAME_S - (monotonic() - now)))
         except (OSError, RuntimeError, ValueError) as exc:
             if not self._stop.is_set():
+                self.reset_required |= isinstance(exc, _ResetRequired)
+                self.host_network_unavailable = isinstance(exc, _HostNetworkUnavailable)
                 self.login_expired |= isinstance(exc, TianmenLoginExpired)
                 self.error = (
                     "统一账号未能绑定这个座位。请核对邀请、账号及房主的账号服务配置。"

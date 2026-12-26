@@ -1,6 +1,8 @@
 """Portable Tianmen room invitations with the guest seat credential and public CA."""
 
 import json
+import re
+import ssl
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -8,6 +10,13 @@ from ssl import PEM_cert_to_DER_cert
 
 from rover.core.mountain_traffic import TruckId
 from rover.desktop.mountain_lan_client import DeliveryLanConfig
+from rover.desktop.secure_connection import _verified_tls_socket
+from rover.desktop.tianmen_account_client import _exchange, _refusal
+from rover.protocol.expert_management_codec import decode_expert_management, encode_expert_management
+from rover.protocol.tianmen_accounts import (
+    TianmenAccountError, TianmenAccountProfile, TianmenLogin, is_seat_ticket_value,
+)
+from rover.transport.tcp_transport import iter_records, send_record
 
 
 _MAX_INVITE_BYTES = 16_384
@@ -36,7 +45,7 @@ class DeliveryRoomInvite:
         if not isinstance(self.credential, str) or not 1 <= len(self.credential) <= 256 or not self.credential.strip():
             raise ValueError("邀请中的座位凭据无效。")
         certificate = self.ca_pem.strip() if isinstance(self.ca_pem, str) else ""
-        if (not certificate.startswith("-----BEGIN CERTIFICATE-----")
+        if (not certificate.isascii() or not certificate.startswith("-----BEGIN CERTIFICATE-----")
                 or not certificate.endswith("-----END CERTIFICATE-----")
                 or certificate.count("-----") != 4 or len(certificate) > 8_192):
             raise ValueError("邀请中的公开 CA 证书无效。")
@@ -46,9 +55,9 @@ class DeliveryRoomInvite:
         except ValueError as exc:
             raise ValueError("邀请中的公开 CA 证书无效。") from exc
 
-    def connection_config(self, *, reset_fault: bool = False) -> DeliveryLanConfig:
+    def connection_config(self) -> DeliveryLanConfig:
         return DeliveryLanConfig(self.host, self.base_port, self.seat, None, self.credential,
-                                 reset_fault=reset_fault, ca_pem=self.ca_pem)
+                                 ca_pem=self.ca_pem)
 
     def save(self, path: Path) -> None:
         payload = {
@@ -74,3 +83,37 @@ class DeliveryRoomInvite:
             return cls(payload["host"], payload["base_port"], payload["seat"], payload["credential"], payload["ca_pem"])
         except KeyError as exc:
             raise ValueError("邀请文件缺少连接信息。请让房主重新导出。") from exc
+
+
+def resolve_invite_code(profile: TianmenAccountProfile, login: TianmenLogin, code: str) -> DeliveryRoomInvite:
+    """Exchange a short code for a one-use grant, then fetch the invite from the guest TLS port."""
+    match = re.fullmatch(
+        r"(?:(?:天门山运输\s*·\s*)?邀请口令\s*[：:]?\s*)?([0-9]{3})[ ]?([0-9]{3})",
+        code.strip() if isinstance(code, str) and len(code) <= 100 else "",
+    )
+    if not match:
+        raise TianmenAccountError("请输入六位数字邀请口令。")
+    reply = _exchange(profile, "resolve_tianmen_invite", login_token=login.token, code="".join(match.groups()))
+    if reply.get("ok") is not True:
+        raise _refusal(reply)
+    try:
+        endpoint = TianmenAccountProfile(reply["host"], reply["base_port"], reply["ca_pem"])
+        grant, seat = reply["grant"], reply["seat"]
+        if seat not in ("A", "B") or not 1024 <= endpoint.port <= 65532 or not is_seat_ticket_value(grant):
+            raise ValueError
+        address = (endpoint.host, endpoint.port + (seat == "B"))
+        with _verified_tls_socket(address, None, endpoint.host, 3.0, ca_pem=endpoint.ca_pem) as tls:
+            send_record(tls, encode_expert_management("redeem_tianmen_invite", 1, grant=grant))
+            result = decode_expert_management(next(iter_records(tls, record_timeout_s=3.0), b""))
+        if (result["type"] != "tianmen_invite_result" or result["request_id"] != 1
+                or result.get("ok") is not True):
+            raise ValueError
+        return DeliveryRoomInvite(endpoint.host, endpoint.port, seat, result["credential"], endpoint.ca_pem)
+    except TianmenAccountError:
+        raise
+    except ssl.SSLError as exc:
+        raise TianmenAccountError("房间证书校验失败，请核对邀请。") from exc
+    except OSError as exc:
+        raise TianmenAccountError("无法连接房主，请检查局域网和房间状态。") from exc
+    except (ValueError, KeyError) as exc:
+        raise TianmenAccountError("没有取得有效邀请，请让房主刷新口令。") from exc

@@ -1,51 +1,24 @@
 """Persistence and viewing for completed deliveries on this computer."""
 
 from contextlib import closing
-import csv
-from datetime import UTC, datetime
 from pathlib import Path
 import sqlite3
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 
-from PySide6.QtCore import QStandardPaths, Qt, QUrl
+from PySide6.QtCore import QStandardPaths, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QHeaderView, QLabel, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from rover.core.mountain_traffic import DeliveryResult
+from rover.core.mountain_traffic import DeliveryResult, DeliveryVehicleResult
 from rover.desktop.appearance import desktop_font
-from rover.desktop.mountain_delivery_launch import DeliveryChoice, _DIFFICULTIES, _STYLE
-
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS local_matches (
-    match_id TEXT PRIMARY KEY,
-    ended_at TEXT NOT NULL,
-    route_key TEXT NOT NULL,
-    route_label TEXT NOT NULL,
-    difficulty TEXT NOT NULL,
-    succeeded INTEGER NOT NULL,
-    elapsed_s REAL NOT NULL,
-    bay_wait_s REAL NOT NULL,
-    falling_truck TEXT,
-    reason TEXT
-);
-CREATE TABLE IF NOT EXISTS local_match_vehicles (
-    match_id TEXT NOT NULL REFERENCES local_matches(match_id),
-    seat TEXT NOT NULL,
-    driver_kind TEXT NOT NULL,
-    cargo_serviced INTEGER NOT NULL,
-    collision_count INTEGER NOT NULL,
-    health REAL NOT NULL,
-    PRIMARY KEY (match_id, seat)
-);
-"""
-_CSV_HEADERS = (
-    "对局编号", "结束时间", "路线", "难度", "结果", "用时（秒）", "会车停等（秒）", "失败原因",
-    "A 车驾驶方式", "A 车货运完成", "A 车碰撞次数", "A 车剩余耐久（%）",
-    "B 车驾驶方式", "B 车货运完成", "B 车碰撞次数", "B 车剩余耐久（%）",
+from rover.desktop.mountain_delivery_launch import DeliveryChoice, _STYLE
+from rover.desktop.mountain_delivery_result import DeliveryResultDialog
+from rover.desktop.tianmen_ue_style import TransportSheet
+from rover.desktop.tianmen_history_store import (
+    driver_name, match_failure, match_summary, query_matches, read_deliveries, save_delivery, write_csv,
 )
 
 
@@ -81,50 +54,13 @@ class LocalDeliveryHistory:
             return False
 
     def record(self, match_id: str, choice: DeliveryChoice, result: DeliveryResult) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.path, timeout=0.1)) as database, database:
-            database.execute("PRAGMA foreign_keys = ON")
-            database.executescript(_SCHEMA)
-            inserted = database.execute(
-                """
-                INSERT INTO local_matches
-                    (match_id, ended_at, route_key, route_label, difficulty, succeeded,
-                     elapsed_s, bay_wait_s, falling_truck, reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT (match_id) DO NOTHING
-                """,
-                (match_id, datetime.now(UTC).isoformat(), choice.route, result.route_label,
-                 choice.difficulty, result.succeeded, result.elapsed_s, result.bay_wait_s,
-                 result.falling_truck, result.reason),
-            )
-            if inserted.rowcount == 0:
-                return
-            database.executemany(
-                """
-                INSERT INTO local_match_vehicles
-                    (match_id, seat, driver_kind, cargo_serviced, collision_count, health)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    (match_id, vehicle.truck_id, "ai" if vehicle.truck_id == choice.ai_truck else "human",
-                     vehicle.cargo_serviced, vehicle.collision_count, vehicle.health)
-                    for vehicle in result.vehicles
-                ),
-            )
+        save_delivery(self.path, match_id, choice.route, choice.difficulty, choice.ai_truck, result)
 
-    def _records(self) -> list[sqlite3.Row]:
-        if not self.path.exists():
-            return []
-        with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as database:
-            return _query_matches(database)
+    def records(self) -> list[sqlite3.Row]:
+        return read_deliveries(self.path)
 
     def rows(self) -> list[tuple[str, ...]]:
-        return [
-            (*_match_summary(row), f"{row['elapsed_s']:.1f} 秒",
-             _driver_summary(row["a_driver"], row["a_collisions"]),
-             _driver_summary(row["b_driver"], row["b_collisions"]))
-            for row in self._records()
-        ]
+        return [_table_row(row) for row in self.records()]
 
     def csv_for_open(self) -> Path | None:
         target = self.csv_path
@@ -142,7 +78,7 @@ class LocalDeliveryHistory:
             with database:
                 # Serialize snapshot replacement across simultaneous game processes.
                 database.execute("BEGIN IMMEDIATE")
-                records = _query_matches(database)
+                records = query_matches(database)
                 if not records:
                     return None
                 self._write_csv(target, records)
@@ -156,107 +92,147 @@ class LocalDeliveryHistory:
         temporary = Path(stream.name)
         try:
             with stream:
-                writer = csv.writer(stream)
-                writer.writerow(_CSV_HEADERS)
-                for row in records:
-                    failure = f"{row['falling_truck']} 车坠落" if row["falling_truck"] else row["reason"] or ""
-                    writer.writerow((
-                        row["match_id"], *_match_summary(row), round(row["elapsed_s"], 3),
-                        round(row["bay_wait_s"], 3), failure,
-                        _driver_name(row["a_driver"]), "是" if row["a_cargo"] else "否",
-                        row["a_collisions"], row["a_health"],
-                        _driver_name(row["b_driver"]), "是" if row["b_cargo"] else "否",
-                        row["b_collisions"], row["b_health"],
-                    ))
+                write_csv(stream, records)
             # Windows can reject replacement while the previous file is open in Excel.
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
 
 
-def _query_matches(database: sqlite3.Connection) -> list[sqlite3.Row]:
-    database.row_factory = sqlite3.Row
-    return database.execute(
-        """
-        SELECT m.*, a.driver_kind AS a_driver, a.cargo_serviced AS a_cargo,
-            a.collision_count AS a_collisions, a.health AS a_health,
-            b.driver_kind AS b_driver, b.cargo_serviced AS b_cargo,
-            b.collision_count AS b_collisions, b.health AS b_health
-        FROM local_matches AS m
-        JOIN local_match_vehicles AS a ON a.match_id = m.match_id AND a.seat = 'A'
-        JOIN local_match_vehicles AS b ON b.match_id = m.match_id AND b.seat = 'B'
-        ORDER BY m.ended_at DESC, m.match_id DESC
-        """,
-    ).fetchall()
-
-
-def _match_summary(row: sqlite3.Row) -> tuple[str, ...]:
-    timestamp = datetime.fromisoformat(row["ended_at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    difficulty = row["difficulty"]
-    return timestamp, row["route_label"], _DIFFICULTIES.get(difficulty, difficulty), "完成" if row["succeeded"] else "失败"
-
-
-def _driver_name(kind: str) -> str:
-    return "AI" if kind == "ai" else "玩家"
-
-
 def _driver_summary(kind: str, collisions: int) -> str:
-    return f"{_driver_name(kind)} · 碰撞 {collisions} 次"
+    return f"{driver_name(kind)} · 碰撞 {collisions} 次"
 
 
-class LocalHistoryDialog(QDialog):
+def _table_row(row: sqlite3.Row) -> tuple[str, ...]:
+    return (*match_summary(row, include_failure=True), f"{row['elapsed_s']:.1f} 秒",
+            _driver_summary(row["a_driver"], row["a_collisions"]),
+            _driver_summary(row["b_driver"], row["b_collisions"]))
+
+
+HISTORY_STYLE = _STYLE + """
+    QTableWidget { background: #192e31; alternate-background-color: #1c3437;
+        color: #edf1e7; border: 1px solid #36504e; border-radius: 5px;
+        selection-background-color: #355b5a; selection-color: #fff3da; }
+    QTableWidget::item { padding: 4px; }
+    QTableWidget::item:selected { background: #355b5a; color: #fff3da; border: none; }
+    QHeaderView::section { background: #233f42; color: #c1d6d4; border: 0; padding: 8px; }
+    QPushButton { min-height: 24px; }
+    QPushButton#current { color: #ffca70; background: #34413b; border-color: #d6aa66; }
+"""
+
+
+class LocalHistoryDialog(TransportSheet):
+    online_requested = Signal()
+
     def __init__(self, history: LocalDeliveryHistory, parent: QWidget) -> None:
         super().__init__(parent)
         self._history = history
-        self.setWindowTitle("本机记录")
-        self.resize(850, 430)
-        self.setFont(desktop_font(13))
-        self.setStyleSheet(_STYLE + """
-            QTableWidget { background: #203235; color: #edf1e7; border: 1px solid #526660;
-                gridline-color: #36504e; selection-background-color: #45645b; }
-            QHeaderView::section { background: #30494a; color: #edf1e7; border: 0; padding: 5px; }
-        """)
+        self.setWindowTitle("运输记录")
+        self.resize(910, 490)
+        self.setFont(desktop_font(14))
+        self.setStyleSheet(HISTORY_STYLE)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(12)
+        tabs = QHBoxLayout()
+        title = QLabel("运输记录")
+        title.setFont(desktop_font(22, bold=True))
+        tabs.addWidget(title)
+        tabs.addStretch(1)
+        active = QPushButton("本机记录", objectName="current")
+        active.setEnabled(False)
+        tabs.addWidget(active)
+        self.online_button = QPushButton("我的联机记录")
+        self.online_button.clicked.connect(self._open_online)
+        tabs.addWidget(self.online_button)
+        layout.addLayout(tabs)
 
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(("结束时间", "路线", "难度", "结果", "用时", "A 车", "B 车"))
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().setDefaultSectionSize(42)
         self.table.verticalHeader().hide()
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(56)
         layout.addWidget(self.table)
 
+        self._records = []
         try:
-            records = history.rows()
-        except (OSError, sqlite3.Error, ValueError):
+            source = history.records()
+            records = [_table_row(record) for record in source]
+        except (OSError, sqlite3.Error, TypeError, ValueError):
             layout.addWidget(QLabel("无法读取本机记录。请检查数据库文件。"))
         else:
+            self._records = source
             self.table.setRowCount(len(records))
             for row, values in enumerate(records):
                 for column, value in enumerate(values):
                     self.table.setItem(row, column, QTableWidgetItem(value))
             if not records:
                 layout.addWidget(QLabel("完成一局本机驾驶后，结算会显示在这里。"))
+            else:
+                self.table.selectRow(0)
 
-        path = QLabel(str(history.path), wordWrap=True)
-        path.setTextFormat(Qt.TextFormat.PlainText)
-        path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        layout.addWidget(path)
+        note = QLabel("本机记录仅包含单人运输和同机双人。双击一行查看本局详情。", objectName="modeDescription")
+        note.setToolTip(str(history.path))
+        layout.addWidget(note)
         self.csv_status = QLabel(wordWrap=True)
         self.csv_status.setTextFormat(Qt.TextFormat.PlainText)
         self.csv_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.csv_status.hide()
         layout.addWidget(self.csv_status)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        self.csv_button = buttons.addButton("打开 CSV", QDialogButtonBox.ButtonRole.ActionRole)
-        self.csv_button.setAutoDefault(False)
+        buttons = QHBoxLayout()
+        back = QPushButton("←  返回主菜单")
+        back.clicked.connect(self.reject)
+        buttons.addWidget(back)
+        buttons.addStretch(1)
+        self.csv_button = QPushButton("打开 CSV")
         self.csv_button.clicked.connect(self._open_csv)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        buttons.addWidget(self.csv_button)
+        self.detail_button = QPushButton("查看详情", objectName="primary")
+        self.detail_button.setEnabled(bool(self._records))
+        self.detail_button.clicked.connect(self._open_detail)
+        self.detail_button.setDefault(True)
+        self.table.cellDoubleClicked.connect(self._open_detail)
+        buttons.addWidget(self.detail_button)
+        layout.addLayout(buttons)
+        self.finish_sheet(title, self.table)
+
+    def _open_online(self) -> None:
+        self.reject()
+        self.online_requested.emit()
+
+    def _open_detail(self) -> None:
+        index = self.table.currentRow()
+        if not 0 <= index < len(self._records):
+            return
+        # Use the displayed snapshot even if a simultaneous run writes a newer record.
+        row = self._records[index]
+        vehicles = tuple(
+            DeliveryVehicleResult(seat, bool(row[f"{key}_cargo"]), row[f"{key}_collisions"], row[f"{key}_health"])
+            for seat, key in (("A", "a"), ("B", "b"))
+        )
+        result = DeliveryResult(row["route_label"], bool(row["succeeded"]), row["elapsed_s"], row["bay_wait_s"],
+                                vehicles, row["falling_truck"], "both_left" if row["reason"] == "both_left" else None)
+        ai = "A" if row["a_driver"] == "ai" else "B" if row["b_driver"] == "ai" else None
+        choice = DeliveryChoice(row["route_key"], row["difficulty"], ai, "B" if ai == "A" else "A")
+        detail = DeliveryResultDialog(result, self)
+        detail.set_local_mode(choice)
+        detail.setWindowTitle("运输详情")
+        detail.title.setText(f"{detail.title.text()}　·　{self.table.item(index, 0).text()}")
+        if result.reason == "both_left":
+            detail.layout().insertWidget(2, QLabel(match_failure(row)))
+        detail.lobby_button.setText("返回记录")
+        detail.retry_button.hide()
+        detail.lobby_button.setDefault(True)
+        detail.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        detail.open()
 
     def _open_csv(self) -> None:
         try:

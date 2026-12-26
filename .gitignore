@@ -9,3 +9,20 @@ dist/
 /本地环境与忽略内容说明.md
 /local/
 *.rover-room
+
+# UE template only. Keep editable maps, Blueprints and packaging inputs visible.
+!/tools/tianmen_ue5/Build/
+/tools/tianmen_ue5/.vs/
+/tools/tianmen_ue5/*.sln
+/tools/tianmen_ue5/*.slnx
+/tools/tianmen_ue5/Binaries/
+/tools/tianmen_ue5/DerivedDataCache/
+/tools/tianmen_ue5/Intermediate/
+/tools/tianmen_ue5/Saved/
+
+# Local Twinmotion dependencies and extracted lens geometry (docs/ue5-assets.md).
+/tools/tianmen_ue5/Content/LibraryCloud/
+/tools/tianmen_ue5/Content/Twinmotion/
+/tools/tianmen_ue5/Content/Tianmen/VehicleComparison/TwinTruck/
+/tools/tianmen_ue5/Content/Tianmen/Cab/RuntimeDashboard/
+/tools/tianmen_ue5/Source/TianmenGraybox/Private/TianmenTwinMirrorLensData.inl

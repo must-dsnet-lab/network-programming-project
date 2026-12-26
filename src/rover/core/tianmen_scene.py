@@ -5,7 +5,7 @@ from functools import cache
 from math import atan2, ceil, cos, hypot, radians, remainder, sin, tau
 
 from rover.core.mountain_road import MountainRoad, RoadPoint
-from rover.core.mountain_simulation import LARGE_TRUCK, MountainSimulation, TruckDimensions
+from rover.core.mountain_simulation import MountainSimulation, TruckDimensions
 from rover.core.tianmen_alignment import ROAD_SURVEY, WATERCOURSE_SURVEY
 from rover.core.tianmen_curves import round_tianmen_curves, smooth_tianmen_hairpins
 from rover.core.tianmen_elevation import ELEVATIONS_M, ORIGIN_LAT, ORIGIN_LON, STEP_LAT, STEP_LON
@@ -17,11 +17,13 @@ type Vec3 = tuple[float, float, float]
 _START_LAT, _START_LON, _START_ELEVATION = ROAD_SURVEY[0]
 _METRES_PER_DEGREE = 111_195.0
 _METRES_PER_LON_DEGREE = _METRES_PER_DEGREE * cos(radians(_START_LAT))
-# Effective axle dimensions for the Scania-based simulation. The turning radius
-# is measured at the rear axle midpoint when the steering is at full lock.
+# TwinTruck in TianmenDriveModel.h, converted from cm. The effective rear
+# axle is the midpoint of the two fixed axles, measured from the body centre.
+TIANMEN_TRUCK = TruckDimensions(8.557013511657715, 2.53940486907959)
 TIANMEN_TRUCK_TURN_RADIUS_M = 7.4
-TIANMEN_TRUCK_WHEELBASE_M = 5.275
-TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M = 2.1
+TIANMEN_TRUCK_WHEELBASE_M = 4.83115
+TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M = (218.435 - 17.282915115356445) / 100
+TIANMEN_TRUCK_WHEEL_RADIUS_M = 0.55915
 _ROAD_WIDTH_M = 6.8
 
 # Golden Dragon XML6700 reference geometry and a 6.5 t loaded configuration.
@@ -34,7 +36,11 @@ _COACH_TURN_RADIUS_M = 5.6
 _COACH_EMPTY_MASS_KG = 4500.0
 _COACH_PAYLOAD_MASS_KG = 2000.0
 _COACH_ROAD_WIDTH_M = 6.0
-TIANMEN_TRUCK_ALIGNMENT_SCALE = TIANMEN_TRUCK_WHEELBASE_M / TIANMEN_COACH_WHEELBASE_M
+
+# The original survey fit defines the map, including every station and
+# crossing. Changing a vehicle must never rescale this coordinate system.
+TIANMEN_TRUCK_ALIGNMENT_SCALE = 5.275 / 3.935
+_TIANMEN_ROAD_WIDTH_SCALE = 2.60 / 2.05
 
 
 @dataclass(frozen=True)
@@ -69,7 +75,7 @@ class TianmenScene:
             self.road, small_truck=False, loaded=loaded, start_station_m=start_station_m,
             turn_radius_m=TIANMEN_TRUCK_TURN_RADIUS_M, wheelbase_m=TIANMEN_TRUCK_WHEELBASE_M,
             rear_axle_to_center_m=TIANMEN_TRUCK_REAR_AXLE_TO_CENTER_M, automatic_low_range=True,
-            recoverable_road_contacts=recoverable_road_contacts,
+            recoverable_road_contacts=recoverable_road_contacts, dimensions=TIANMEN_TRUCK,
         )
 
 
@@ -299,17 +305,15 @@ def _outer_terrain_height(x: float, y: float) -> float:
 
 def _scaled_truck_scene(reference: TianmenScene) -> TianmenScene:
     scale = TIANMEN_TRUCK_ALIGNMENT_SCALE
-    width_scale = LARGE_TRUCK.width_m / TIANMEN_COACH.width_m
 
     def scale_position(point: Vec3) -> Vec3:
         x, y, z = point
         return x * scale, y * scale, z * scale
 
     # Scaling all three axes keeps the grade and the road/terrain intersections.
-    # Roadway width follows vehicle width to retain the coach's lateral proportion.
     samples = tuple(
         replace(point, s_m=point.s_m * scale, x_m=point.x_m * scale, y_m=point.y_m * scale,
-                z_m=point.z_m * scale, width_m=point.width_m * width_scale)
+                z_m=point.z_m * scale, width_m=point.width_m * _TIANMEN_ROAD_WIDTH_SCALE)
         for point in reference.road.samples
     )
     terrain = reference.terrain

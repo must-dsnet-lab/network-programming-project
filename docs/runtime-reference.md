@@ -386,19 +386,57 @@ demo_udp_telemetry_receiver.main()
 
 ## 天门山三维联机协议与运行机制
 
+<a id="tianmen-desktop-menu"></a>
+
+### 两种桌面入口和行车菜单
+
+Windows 在启动时用 `--edition ue5` 或 `--edition pyside6` 选择画面。两种入口共用房间、登录与历史。主菜单的车辆展示单独运行，不占驾驶席、不向房间发驾驶输入。见[启动和验证](mountain-engine-migration.md#ue5-24)。
+
+- UE 驾驶进程打开菜单时，本机回环输入中增加可选的 `"menu": true`，关闭后省略。该字段只在 UE 与本机 Python 之间使用。打开时撤销油门、转向和未执行的操作，心跳继续。
+- 本机单人和同机双窗暂停共同的运输计时。双窗由打开菜单的驾驶席控制，另一席收到暂停状态。确认后可在本机菜单内发出 `restart`。局域网房间拒绝该操作。
+- 联机打开菜单时房间继续运行，本车制动。[驻车逻辑](../src/rover/desktop/tianmen_menu_brake.py)跳过在途快照，确认本车停稳且未驻车才请求一次驻车，避免连续切换。退出菜单保留真实驻车状态。暂时退席、主动结束和失联保护仍按各自的房间规则处理。
+
+<a id="tianmen-android-menu"></a>
+
+<a id="android-041-操作与数据"></a>
+### Android 0.4.2 操作与数据
+
+[0.4.2 共享物理](tianmen-physics-32.md#android-042)沿用 0.4.1 的界面。平板单人、同机双人和自建房间都使用 APK 内的模型，作为来宾时读取房主快照。修改公共物理后需一起重建并覆盖更新平板包，保持相同签名。
+
+[安卓主菜单](../examples/android_tianmen_preflight/app/src/main/java/org/rover/tianmen/preflight/TransportHome.java)沿用轻量桌面版的操作层级，原生触控和 OpenGL ES 负责显示。以 PySide6 的驾驶、会车、装卸、保护和结算规则为共同验收标准。 以华为 MatePad Air 横屏为主，手机和竖屏也可用。
+
+| 入口 | 操作与行为 |
+| --- | --- |
+| 单人运输 | 无需登录。选 A 上山卸货或 B 下山装货，AI 操作另一辆。选短、中、长途和难度后点「出发」。 |
+| 同机双人 | 无需登录。选择第一驾驶窗后点「开启双窗」。横屏左右分窗，竖屏上下分窗。两人可同时触控。任一菜单会暂停两车，继续、重开、结束作用于整局。 |
+| 局域网联机 | 登录后建房或用六位口令、手填、邀请文件加入。行车菜单只制动本车，停稳后仅请求一次驻车。重连遵循原保护锁定状态。 |
+| 运输记录与联机账号 | 本机记录保存在设备私有目录，可以导出 CSV。我的联机记录按当前登录身份从账号服务读取。切换账号时重新登录。 |
+| 游戏设置 | 切换流畅或省电模式，查看操作说明。刷新间隔目标分别为 30、50 毫秒，实际帧率取决于设备和场景。 |
+
+1. 点「解除驻车」，点一次右侧「挡位 · 限速」升至 6 km/h，按住油门。点按继续升限速，长按逐级降。P、D、R 显示实际状态。换向前先制动，倒车限速 4.5 km/h。
+2. 左手沿盘缘转动。手指转一圈对应方向盘一圈，两侧各最多两圈。手指停住保持当前角度，松手逐渐回正。右侧从上到下是倒车、制动、油门。整车入区停稳、驻车，再点 A 车的卸货或 B 车的装货。
+3. 「视角」切换跟车和驾驶室。拖动环视，「全图」支持平移和双指缩放，「镜正」恢复镜头。「换车」只切观察目标，驾驶权限仍在原席位。 三个视角使用同一套控件。顶部显示本车和队友状态，队友失联优先于旧驻车信息。临时提示覆盖画面，不改变方向盘中心和道路画面尺寸。
+
+[本机运输](../examples/android_tianmen_preflight/app/src/main/python/local_delivery.py)由一个后台任务推进，双窗每次共用一帧权威快照，分别处理输入和镜头。固定步长 16 毫秒，限制积压补步。切到后台暂停本机运输，恢复后由玩家继续。[记录模块](../src/rover/desktop/tianmen_history_store.py)在电脑和安卓使用同一套 SQLite 表和 CSV 格式。每台设备单独保存本机数据，完成一局只记一次，主动结束未完成的本机运输不计成绩。联机成绩由服务器归档。
+
 ### 连接与座位认证
 
 | 通道 | 默认端口 | 运行职责 |
 | --- | --- | --- |
-| 账号服务 TCP/TLS | 开发端 `19476` | 注册、登录、签发及兑换座位票据、接收房间事件、提供个人联机记录。 |
-| 房间管理 TCP/TLS | 房主 A 座 `P`（`19477`），B 座 `P+1`（`19478`） | 座位认证、建立会话、驾驶授权及续期、签发控制窗口、驻车及装卸、退出及复位、读取三维实时快照。 |
+| 账号服务 TCP/TLS | 开发端 `19476` | 检测、注册、登录、发布与解析口令、核销取邀请凭证、签发及兑换座位票据、接收房间事件、提供个人联机记录。 |
+| 房间管理 TCP/TLS | 房主 A 座 `P`（`19477`），B 座 `P+1`（`19478`） | 来宾可单独连接一次取得邀请。常规连接负责座位认证、建立会话、驾驶授权及续期、签发控制窗口、驻车及装卸、退出及复位、读取三维实时快照。 |
 | 驾驶意图 UDP | 房主 A 座 `P+2`（`19479`），B 座 `P+3`（`19480`） | 当前驾驶员发送带消息认证码的驾驶意图。房主按各座位的有效授权裁决。 |
 
 `P` 是房间基准端口，允许 `1024` 至 `65532`。Windows 或 Android 玩家可创建房间，房间内的仿真由房主进程运行。开发端账号服务与房间可以部署在不同设备。三维玩家从房间 TLS 快照读取实时状态，本文上方的 [UDP 遥测](#udp-telemetry) 对应已有的二维实验链路。 [房间入口](../src/rover/desktop/mountain_lan_client.py) · [账号协议](../src/rover/protocol/tianmen_accounts.py)
 
 账号配置 `tianmen-accounts.json` 保存 `version`、`host`、`port`、`ca_pem`。房间邀请 `.rover-room` 保存 `version`、房主 IPv4 `host`、`base_port`、`seat`、座位 `credential` 及房间公开 CA `ca_pem`。两条 TLS 连接各自校验证书链和服务地址。邀请携带座位凭据，应仅发给受邀玩家。账号口令用于向账号服务注册或登录，房间私钥留在房主设备。 [账号配置与票据作用域](../src/rover/protocol/tianmen_accounts.py) · [邀请格式](../src/rover/desktop/mountain_lan_invite.py) · [TLS 连接](../src/rover/desktop/secure_connection.py)
 
-1. 玩家通过 `register_tianmen_account` 注册，通过 `login_tianmen_account` 获得登录令牌。房主用令牌与两席作用域调用 `open_tianmen_room`，登记房间编号、路线和难度。
+开发版的[本机服务器列表](../src/rover/desktop/tianmen_profile_store.py)使用 `tianmen-servers.json`，只保存最近十项公开配置。探测所选服务器时客户端按已保存 CA 校验 TLS，再发 `probe_tianmen_account`，不传密码或令牌。不会扫描局域网或自行替换 CA。
+
+1. 玩家通过 `register_tianmen_account` 注册，通过 `login_tianmen_account` 获得登录令牌。房主用令牌与两席作用域调用 `open_tianmen_room`，登记房间编号、路线和难度。文件与手填可直接进入第 2 步。选择[六位口令](../src/rover/vehicle/tianmen_invite_codes.py)时，先取得同格式的邀请。
+   - 房主通过 `issue_tianmen_invite` 提交房间编号、发布凭据、地址、基准端口与房间公开 CA。服务核对房间及空席，随机分配六位数字，保存在内存中最多 600 秒。换码撤销旧码和未核销的取邀请凭证。
+   - 来宾用登录令牌和口令调用 `resolve_tianmen_invite`。同一账号每分钟至多查询 6 次，同一来源 IP 至多 24 次。房主不能领取本房间来宾席。返回值含地址、端口、座位、公开 CA 和一次性凭证，有效期最多 30 秒且不超过口令期限。
+   - 来宾向房主来宾席单独建立 TLS 连接，发送 `redeem_tianmen_invite`。房主用发布凭据调用账号服务的 `redeem_tianmen_invite_grant`，核对房间、空席并核销成功后，直接把座位凭据交给来宾并关闭这条连接。本次操作不授予驾驶权。
 2. 驾驶端根据座位及邀请凭据计算作用域，调用 `issue_seat_ticket`。账号服务签发 **30 秒内可成功兑换一次**的票据。相同作用域和未过期是兑换条件。
 3. 驾驶端向对应座位的房间 TLS 连接发送 `authenticate`，包含 `client_id`、`credential`、`account_ticket`。房主核对座位凭据，并调用 `redeem_tianmen_room_seat_ticket`，让账号服务核对房间发布凭据、座位及作用域，返回已验证的用户名。`open_session` 建立驾驶会话后，房主用该用户名绑定座位。同一账号在同一房间只能占一个座位，重连需要原账号和新票据。 [账号服务](../src/rover/vehicle/tianmen_accounts.py) · [双座位验证](../src/rover/vehicle/mountain_remote.py) · [房间归档客户端](../src/rover/desktop/tianmen_room_archive_client.py)
 
@@ -428,9 +466,13 @@ TCP/TLS 上每条应用记录由 **4 字节大端正文长度**和 UTF-8 JSON �
 
 ### 权威状态、掉线与重连
 
-正常开局需要两席收到有效驾驶输入。对局开始后，单席失去有效输入时，房主停车并驻车，另一名仍有效控制的驾驶员可以继续。两席都无有效真人控制时，房主暂停仿真和局内计时，状态标记为 `drivers_disconnected`。房主当前房间的局域网不可用时，状态标记为 `host_network_unavailable`，房主停住两车并撤销控制授权。恢复网络后需重新取得授权，旧授权下的驾驶指令被丢弃。驻车与装卸请求同样由房主核对座位和有效控制状态，暂停期间拒绝执行。 [房主仿真与守卫](../src/rover/vehicle/mountain_remote.py)
+正常开局需要两席收到有效驾驶输入。对局开始后，单席失去有效输入时，房间将失联车停稳并接合驻车，另一名仍有效控制的驾驶员可以继续。两席都无有效真人控制时，房主暂停仿真和局内计时，状态标记为 `drivers_disconnected`。房主当前房间的局域网不可用时，状态标记为 `host_network_unavailable`，房主停住两车并撤销控制授权。开局后，若房主驾驶员仍在席，房间额外锁定房主本车，通过本机状态通知界面。即使房主驾驶连接先关闭，原会话也不能清锁。房客仅因房主暂停不会新增锁定。恢复网络后需重新取得授权，旧授权下的驾驶指令被丢弃。驻车与装卸请求同样由房主核对座位和有效控制状态，暂停期间拒绝执行。 [房主仿真与守卫](../src/rover/vehicle/mountain_remote.py)
 
-主动退席由 `mountain_leave` 明确记录，一席退出后由 AI 代驾，两席均主动退出时房主按 `both_left` 结束并判负。仅失联的座位停在现场等待。回到房间后，普通失联座位重新申请授权，已由 AI 接替的座位先请求领回。若已触发故障锁存，驾驶员需明确请求复位且车辆处于允许复位的静止状态。重连并重新取得控制后保留驻车，驾驶员主动解除后起步。 [房间保护及接回流程](../src/rover/vehicle/mountain_remote.py) · [客户端恢复流程](../src/rover/desktop/mountain_lan_client.py)
+**驾驶状态。** 三端按快照中的 `controls` 判断队友状态。开局前从未接入的队友显示「未入场」。开局后，离席且有 AI 接手显示「AI 驾驶」，其余离席显示「已退出」。仍在席时，`connected=false` 优先显示「已断线」，连接存在但 `fault_latched=true` 显示「控制中断」。仅正常在席时才按装卸、驻车、车速显示队友状态。自己失联时，队友行显示「暂无数据」。PySide6 的常驻队友行位于右上进度栏下方，恢复后清除旧警告。 [桌面行车显示](../src/rover/desktop/mountain_view.py) · [联机状态与复位判断](../src/rover/desktop/mountain_lan_session.py)
+
+**退席与恢复。** 开局后，房间收到 `mountain_leave` 并确认一席退出后由 AI 代驾。客户端用原认证会话再取一次快照，确认是否已接管或结算。只有退席回执时，提示稍后查联机记录。未收到回执时保留重连途径。失联本身不会触发退席。返场时，普通失联座位重新申请授权，已由 AI 接替的座位先请求领回。若已触发故障锁存，驾驶员需明确请求复位且车辆处于允许复位的静止状态。重连并重新取得控制后保留驻车，驾驶员主动解除后起步。 [房间保护及接回流程](../src/rover/vehicle/mountain_remote.py) · [客户端恢复流程](../src/rover/desktop/mountain_lan_client.py)
+
+**两种结束方式。** 未完成运输时，房间确认两席均已主动退出就产生失败结算，记录为 `finished`，`result.reason=both_left`。两人同时操作也只结算一次。若一人退席、另一人仅失联，房间保持可返回。Windows 房主可在同一大厅对保留的自建房间[确认关房](final-mountain-transport-scenario.md#tianmen-room-departure)。客户端复核原账号、账号服务和选中的房间后，在房主本机停止服务。未结算时上报 `closed` 后记为 `aborted`，无结算详情。已有结算不会被关房覆盖。
 
 ```mermaid
 sequenceDiagram
@@ -447,7 +489,17 @@ sequenceDiagram
     D-->>R: UDP 发送带消息认证码的驾驶意图
     D->>R: TLS 请求实时快照
     R-->>D: 返回权威状态
-    R->>A: TLS 按序上报座位事件和结算
+    R->>A: TLS 按序上报座位事件
+    opt 驾驶员主动退席
+        D->>R: TLS 请求退席
+        R-->>D: 确认该席退出
+        D->>R: 原会话再取一次快照
+        R-->>D: 返回接管状态或结算
+    end
+    opt 本局已结算
+        R->>A: 上报 finished 及结算
+    end
+    R->>A: 关房时上报 closed
 ```
 
 ### 中央 SQLite 与事件证据

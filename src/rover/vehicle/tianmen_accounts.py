@@ -15,6 +15,7 @@ from time import monotonic, sleep
 from rover.protocol.expert_management_codec import decode_expert_management, encode_expert_management
 from rover.protocol.tianmen_accounts import (
     DEFAULT_ACCOUNT_PORT,
+    LOGIN_LIFETIME_S,
     TianmenAccountError,
     TianmenAccountProfile,
     is_seat_ticket_value,
@@ -23,12 +24,12 @@ from rover.transport.parallel_tls_server import parallel_tls_server
 from rover.transport.tcp_transport import iter_records, send_record
 from rover.vehicle.accounts import AccountStore
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
+from rover.vehicle.tianmen_invite_codes import INVITE_REQUESTS, InviteCodes
 from rover.vehicle.tianmen_room_archive import TianmenRoomArchive
 
 
 _TICKET_LIFETIME_S = 30.0
 _MAX_TICKETS = 512
-_LOGIN_LIFETIME_S = 4 * 60 * 60
 _MAX_LOGINS = 512
 _FIELDS = {"type", "version", "request_id"}
 _ARCHIVE_REQUESTS = {"open_tianmen_room", "record_tianmen_room_event", "list_tianmen_player_matches"}
@@ -80,7 +81,7 @@ class _LoginSessions:
             if len(self._active) >= _MAX_LOGINS:
                 return None
             token = token_hex(32)
-            self._active[token] = (username, now + _LOGIN_LIFETIME_S)
+            self._active[token] = (username, now + LOGIN_LIFETIME_S)
             return token
 
     def lookup(self, token: object) -> str | None:
@@ -162,6 +163,7 @@ def tianmen_account_listener(
     tickets = _SeatTickets()
     logins = _LoginSessions()
     archive = TianmenRoomArchive(database_path)
+    invites = InviteCodes(archive)
 
     def serve(tls: socket.socket) -> None:
         record = next(iter_records(tls, record_timeout_s=2.0), None)
@@ -169,7 +171,11 @@ def tianmen_account_listener(
             return
         request = decode_expert_management(record)
         try:
-            if request["type"] == "redeem_tianmen_room_seat_ticket":
+            if request["type"] == "probe_tianmen_account" and request.keys() == _FIELDS:
+                reply = {"ok": True}
+            elif request["type"] in INVITE_REQUESTS:
+                reply = invites.dispatch(request, logins.lookup, tls.getpeername()[0])
+            elif request["type"] == "redeem_tianmen_room_seat_ticket":
                 reply = archive.redeem_for_room(request, tickets.redeem)
             elif request["type"] in _ARCHIVE_REQUESTS:
                 reply = archive.dispatch(request, logins.lookup)

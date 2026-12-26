@@ -1,14 +1,15 @@
 """State carried from the authoritative delivery simulation to the display replica."""
 
 from dataclasses import asdict
-from math import isfinite
+from math import isfinite, radians
 from typing import cast
 
 from rover.core.mountain_impacts import FallState, ImpactState
-from rover.core.mountain_simulation import LARGE_TRUCK, TruckState
+from rover.core.mountain_simulation import LARGE_TRUCK, TruckDimensions, TruckState
 from rover.core.mountain_traffic import (
     BayPassingPhase, DeliveryResult, DeliveryVehicleResult, MountainTrafficSimulation, TrafficVehicle, TruckId,
 )
+from rover.core.tianmen_scene import TIANMEN_TRUCK
 
 
 _SEATS: tuple[TruckId, TruckId] = ("A", "B")
@@ -101,6 +102,11 @@ def _fall(value: object) -> FallState | None:
     return FallState(
         _number(fields.get("start_z_m")), _vector(fields.get("horizontal_velocity")),
         _number(fields.get("downward_speed_mps"), 0), _bool(fields.get("landed")),
+        # These optional v2 fields are absent on pre-3.2 hosts. Crossing the
+        # simulation boundary must not be presented as a terrain touchdown.
+        elapsed_s=_number(fields.get("elapsed_s", 0.0), 0),
+        grounded_s=_number(fields.get("grounded_s", 0.0), 0),
+        out_of_bounds=_bool(fields.get("out_of_bounds", False)),
     )
 
 
@@ -121,6 +127,18 @@ def _impact(value: object) -> ImpactState:
     )
 
 
+def _dimensions(truck: dict) -> TruckDimensions:
+    # Pre-UE hosts use the original body. Keep their footprint on a new
+    # replica instead of resizing the host's vehicle to match local assets.
+    if "dimensions" not in truck:
+        return LARGE_TRUCK
+    dimensions = _object(truck["dimensions"])
+    body = TruckDimensions(_number(dimensions.get("length_m")), _number(dimensions.get("width_m")))
+    if body not in (LARGE_TRUCK, TIANMEN_TRUCK):
+        raise ValueError("unknown delivery truck dimensions")
+    return body
+
+
 def _vehicle(value: object, road_length_m: float) -> TrafficVehicle:
     fields = _object(value)
     truck = _object(fields.get("truck"))
@@ -129,7 +147,8 @@ def _vehicle(value: object, road_length_m: float) -> TrafficVehicle:
             x_m=_number(truck.get("x_m")), y_m=_number(truck.get("y_m")), z_m=_number(truck.get("z_m")),
             heading_rad=_number(truck.get("heading_rad")), speed_mps=_number(truck.get("speed_mps"), 0),
             s_m=_number(truck.get("s_m"), 0, road_length_m), lateral_m=_number(truck.get("lateral_m")),
-            dimensions=LARGE_TRUCK, pitch_rad=_number(truck.get("pitch_rad")), reversing=_bool(truck.get("reversing")),
+            dimensions=_dimensions(truck), pitch_rad=_number(truck.get("pitch_rad")), reversing=_bool(truck.get("reversing")),
+            roll_rad=_number(truck.get("roll_rad", 0.0), -radians(70), radians(70)),
         ),
         loaded=_bool(fields.get("loaded")), collision=_contact(fields.get("collision")),
         finished=_bool(fields.get("finished")), parking_brake=_bool(fields.get("parking_brake")),

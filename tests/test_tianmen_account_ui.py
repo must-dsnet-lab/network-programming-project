@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QSettings
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QTableWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QLineEdit, QTableWidget
 
 from rover.core.mountain_simulation import MountainDriveInput
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -16,7 +16,8 @@ from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig
 from rover.desktop.mountain_lan_session import DeliveryLanSession
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
-from rover.protocol.tianmen_accounts import TianmenAccountError
+from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile
+from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from tests.qt_fixture import dispose_widget
 
 
@@ -24,6 +25,14 @@ class TestTianmenAccountUi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        cls.root = Path(cls.enterClassContext(TemporaryDirectory()))
+        cls.ca = (ensure_vehicle_certificate(cls.root / "tls", "127.0.0.1") / "ca.pem").read_text("ascii")
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("rover.desktop.mountain_lan_session.QStandardPaths.writableLocation",
+                                return_value=str(self.folder)))
+        self.enterContext(patch("rover.desktop.mountain_lan_session.probe_tianmen_account", create=True))
 
     def _session(self, settings=None):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
@@ -50,7 +59,7 @@ class TestTianmenAccountUi(unittest.TestCase):
     def test_logged_in_room_shows_username_and_uses_login_without_password_fields(self):
         from rover.protocol.tianmen_accounts import TianmenLogin
 
-        profile = Mock()
+        profile = TianmenAccountProfile("127.0.0.1", 19476, self.ca)
         session = self._session()
         gate = self._open_login(session, profile)
         self.assertEqual(gate.password.echoMode(), QLineEdit.EchoMode.Password)
@@ -82,7 +91,8 @@ class TestTianmenAccountUi(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         ini_file = folder / "settings.ini"
         profile_file = folder / "tianmen-accounts.json"
-        profile = Mock(host="127.0.0.1", port=19476)
+        profile = TianmenAccountProfile("127.0.0.1", 19476, self.ca)
+        profile_file.write_text(profile.to_json(), encoding="utf-8")
         session = self._session(QSettings(str(ini_file), QSettings.Format.IniFormat))
         gate = self._open_login(session, None)
         self.assertIsNone(session.dialog)
@@ -92,17 +102,14 @@ class TestTianmenAccountUi(unittest.TestCase):
         with (
             patch("rover.desktop.mountain_lan_session.QFileDialog.getOpenFileName",
                   return_value=(str(profile_file), "")),
-            patch("rover.desktop.mountain_lan_session.TianmenAccountProfile.load", return_value=profile) as load,
         ):
             gate.profile_button.click()
-            load.assert_called_once_with(profile_file)
-            self.assertIs(gate.profile, profile)
+            self.assertEqual(gate.profile, profile)
             self.assertTrue(gate.login_button.isEnabled())
-            load.reset_mock()
+            profile_file.unlink()
             relaunched = self._session(QSettings(str(ini_file), QSettings.Format.IniFormat))
             next_gate = self._open_login(relaunched, None)
-            load.assert_called_once_with(profile_file)
-        self.assertIs(next_gate.profile, profile)
+        self.assertEqual(next_gate.profile, profile)
         self.assertTrue(next_gate.login_button.isEnabled())
 
     def test_cancel_and_bad_import_keep_gate_disabled_and_do_not_replace_settings(self):
@@ -126,7 +133,7 @@ class TestTianmenAccountUi(unittest.TestCase):
 
     def test_explicit_import_replaces_environment_profile_for_current_process(self):
         initial = Mock(host="127.0.0.1", port=19476)
-        selected = Mock(host="192.168.1.3", port=19476)
+        selected = TianmenAccountProfile("192.168.1.3", 19476, self.ca)
         folder = Path(self.enterContext(TemporaryDirectory()))
         profile_file = folder / "tianmen-accounts.json"
         session = self._session()
@@ -144,7 +151,7 @@ class TestTianmenAccountUi(unittest.TestCase):
             self.assertIs(gate.profile, selected)
             session.close(notify=False)
             next_gate = self._open_login(session, initial)
-        self.assertIs(next_gate.profile, selected)
+        self.assertEqual(next_gate.profile, selected)
 
     def test_expired_login_returns_to_login_gate(self):
         from rover.protocol.tianmen_accounts import TianmenLogin
@@ -276,11 +283,14 @@ class TestTianmenAccountUi(unittest.TestCase):
         window = session.window
         connection.done.set()
         connection.consume_snapshot.return_value = None
-        connection.error = "房间连接已中断。"
+        connection.reset_required = True
+        connection.error = "本车已保护停车。"
         session._poll()
 
         self.assertTrue(window.reconnect_button.isVisible())
-        window.reconnect_reset.setChecked(True)
+        self.assertFalse(window.reconnect_panel.findChildren(QCheckBox))
+        self.assertEqual(window.reconnect_button.text(), "复位并重连")
+        self.assertTrue(window.reconnect_button.isEnabled())
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
             window.reconnect_button.click()
         self.assertIs(session.window, window)
@@ -332,7 +342,37 @@ class TestTianmenAccountUi(unittest.TestCase):
         self.assertFalse(session.window.reconnect_button.isEnabled())
         connection.done.set()
         session._poll()
+        self.assertEqual(session.window.reconnect_button.text(), "复位并重连" if own_fault else "重连本局")
+        self.assertNotIn("勾选", str(session.window._room_message()))
+        self.assertFalse(session.window.reconnect_panel.findChildren(QCheckBox))
+        connection.leave.assert_not_called()
         self.assertTrue(session.window.reconnect_button.isEnabled())
+
+    def test_host_probe_is_single_flight_and_stale_outage_is_rechecked_on_recovery(self):
+        session = self._session()
+        config = DeliveryLanConfig("192.168.1.50", 19477, "A", None, "test")
+        room = Mock(done=Event(), lan_available=True)
+        session._retired_rooms[room] = config
+        with (
+            patch("rover.desktop.mountain_lan_session.QThreadPool") as pool,
+            patch("rover.desktop.mountain_lan_session.local_ipv4_addresses",
+                  side_effect=[[], [Mock(address=config.host)], []]) as read,
+        ):
+            submit = pool.globalInstance.return_value.start
+            session._poll_host_lan(1.)
+            session._poll_host_lan(2.)
+            submit.assert_called_once()
+            submit.call_args.args[0]()
+            session._poll_host_lan(3.)
+            self.assertEqual(read.call_count, 2)  # Confirm the transition against the current address list.
+            room.set_lan_available.assert_not_called()
+            self.assertEqual(submit.call_count, 2)
+            # The worker has only a result handle. Closing the UI before its
+            # completion cannot signal a stale loss to this or another room.
+            session.close(notify=False, wait=True)
+            submit.call_args.args[0]()
+            session._poll_host_lan(4.)
+            room.set_lan_available.assert_not_called()
 
     def test_disappearing_host_bind_address_pauses_room_and_requires_manual_reconnect(self):
         from ipaddress import IPv4Address
@@ -341,7 +381,8 @@ class TestTianmenAccountUi(unittest.TestCase):
         session = self._session()
         session._profile = profile = Mock()
         session._login = login = TianmenLogin(username="driver_a", token="test-token")
-        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event(), lan_available=True)
+        room = Mock(can_resume=True, ca_file=Path("host-ca.pem"), done=Event(), lan_available=True,
+                    host_reset_required=False)
         room.set_lan_available.side_effect = lambda available: setattr(room, "lan_available", available)
         config = DeliveryLanConfig("192.168.1.50", 19477, "A", None, "room credential",
                                    accounts=profile, username=login.username)
@@ -368,9 +409,19 @@ class TestTianmenAccountUi(unittest.TestCase):
             self.assertTrue(window.reconnect_button.isEnabled())
             self.assertIs(session.connection, connection)
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection") as connect:
+            self.assertEqual(window.reconnect_button.text(), "重连本局")
+            window._begin_retry()
+            # The local authority can report the latch after the network probe.
+            room.host_reset_required = True
+            session._poll()
+            window._submit_retry()
+            connect.assert_not_called()
+            self.assertEqual(window.reconnect_button.text(), "复位并重连")
             window.reconnect_button.click()
         self.assertIs(session.window, window)
+        self.assertTrue(connect.call_args.args[0].reset_fault)
         self.assertEqual(connect.call_args.args[0].ca_file, room.ca_file)
+        self.assertIs(connect.call_args.kwargs["returning_room"], room)
         self.assertEqual(len(connect.call_args.args), 1)  # Reuse the room and its listener.
         connect.return_value.config = connect.call_args.args[0]
         connect.return_value.room = None

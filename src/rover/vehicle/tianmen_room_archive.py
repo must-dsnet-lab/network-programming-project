@@ -118,6 +118,24 @@ class TianmenRoomArchive:
         database.execute("PRAGMA foreign_keys = ON")
         return database
 
+    def invite_parties(self, room_id: str, publisher_key: str | None = None) -> tuple[str, str] | None:
+        """Return owner and free guest seat. Issuance and grant redemption also require the publisher."""
+        if not isinstance(room_id, str) or not _ROOM_ID.fullmatch(room_id):
+            return None
+        with closing(self._connect()) as db:
+            room = db.execute(
+                "SELECT publisher_hash, host_id, host_seat FROM tianmen_rooms AS r "
+                "WHERE room_id=? AND closed_at IS NULL AND status IN ('waiting','running') "
+                "AND NOT EXISTS (SELECT 1 FROM tianmen_room_members AS m "
+                "WHERE m.room_id=r.room_id AND m.seat<>r.host_seat)", (room_id,),
+            ).fetchone()
+        if room is None:
+            return None
+        if publisher_key is not None and (not is_seat_ticket_value(publisher_key) or not compare_digest(
+                room["publisher_hash"], sha256(publisher_key.encode("ascii")).digest())):
+            return None
+        return room["host_id"], "B" if room["host_seat"] == "A" else "A"
+
     def dispatch(
         self, request: dict[str, object], lookup_login: Callable[[str], str | None],
     ) -> dict[str, object]:

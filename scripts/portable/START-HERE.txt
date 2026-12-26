@@ -1,0 +1,58 @@
+ROVER   /   TIANMEN MOUNTAIN DELIVERY                                  0.4.2
+Windows x64 + Android ARM64
+https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2
+
+READ FIRST
+Extract the entire archive to a short, writable local folder. Keep the Game
+and RoverMountainDelivery folders together. Read the included TERMS.txt.
+The portable build includes the game runtime. It needs no UE editor, Python
+installation or Git checkout. Use a supported graphics driver on Windows x64.
+The controls are labelled in Chinese. The network steps below follow the video.
+
+ONE PC    Play-Windows.cmd
+Choose a local drive, seat A, short route and normal difficulty, then start.
+No sign-in is needed. The computer drives the other vehicle.
+Play-PySide6.cmd is the lighter desktop option. Check-Setup.cmd opens both
+menus off screen and checks the bundled OpenSSL. It does not start a trip.
+Do not launch the executable under Game directly for network play.
+
+PC AND TABLET    Start-Accounts.cmd, then Play-Windows.cmd
+1. Connect both devices to a private LAN that permits peer connections.
+   Install Rover-Android-arm64-0.4.2.apk from the same release on the tablet.
+   The APK has a separate release signature. A device with a debug build
+   may reject an in-place update. Keep existing data and use a test device.
+2. Run Start-Accounts.cmd and enter the IPv4 address of the PC's LAN adapter.
+   Leave it running. Wait until the account service confirms startup.
+   For one PC only, use 127.0.0.1. A tablet cannot reach that address.
+3. Transfer only tianmen-accounts.json. In Windows Explorer, enter
+   %LOCALAPPDATA%\Rover\Tianmen\Accounts
+   Keep all databases, certificates and private keys on the computer.
+   Import the JSON under the tablet's network account menu. Reimport it
+   if the service address changes. The Windows launchers use it automatically.
+4. Open Play-Windows.cmd. Register or sign in on each device with different
+   test accounts. In LAN mode, host as A on Windows with a short, normal trip.
+   On Android join as B with the six-digit invitation from A. Wait until
+   both players appear. Keep the account window open until the result is saved.
+5. A parks fully inside the indicated bay. B passes and parks inside the
+   lower station to load. A continues to the summit, parks and unloads.
+   Check both jobs and the room time in online history. Stop the account
+   service with Ctrl+C when finished.
+
+CONTROLS
+Windows UE    P parking brake, Shift speed band, W power, A/D steer,
+              Space brake, E load or unload, F view, V map.
+Tablet        Release the brake, select a speed and steer with the wheel.
+              Park at a complete stop before pressing the cargo control.
+
+TROUBLESHOOTING
+If a runtime DLL is missing, install Microsoft's Visual C++ x64 runtime.
+https://aka.ms/vs/17/release/vc_redist.x64.exe
+If UE cannot start on this GPU, try Play-PySide6.cmd.
+For LAN issues check that the two devices can communicate on the same private
+network and that TCP 19476-19478 and UDP 19479-19480 are available.
+Use a fresh invitation after a new room opens. No internet port forwarding
+is needed. If one seat loses control, reconnect, recover and release its brake.
+
+This public build uses the reproducible graybox truck. Cab art, mirrors and
+instruments can differ from the demonstration recorded with local assets.
+The source, build instructions and license notices accompany this release.

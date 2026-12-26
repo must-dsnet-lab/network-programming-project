@@ -12,6 +12,7 @@ from typing import TypeGuard
 
 
 DEFAULT_ACCOUNT_PORT = 19476
+LOGIN_LIFETIME_S = 4 * 60 * 60
 _MAX_PROFILE_BYTES = 16_384
 _PROFILE_FIELDS = {"version", "host", "port", "ca_pem"}
 
@@ -28,6 +29,7 @@ class TianmenLoginExpired(TianmenAccountError):
 class TianmenLogin:
     username: str
     token: str = field(repr=False)
+    local_deadline: float = field(default=0.0, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,7 @@ class TianmenAccountProfile:
             raise TianmenAccountError("账号配置中的服务器端口无效。")
         certificate = self.ca_pem.strip() if isinstance(self.ca_pem, str) else ""
         if (
-            len(certificate) > 8192
+            len(certificate) > 8192 or not certificate.isascii()
             or not certificate.startswith("-----BEGIN CERTIFICATE-----")
             or not certificate.endswith("-----END CERTIFICATE-----")
             or certificate.count("-----") != 4

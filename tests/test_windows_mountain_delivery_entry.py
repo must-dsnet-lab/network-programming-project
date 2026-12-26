@@ -28,3 +28,14 @@ class TestWindowsMountainDeliveryEntry(unittest.TestCase):
 
         self.assertEqual(error.exception.code, 2)
         run_delivery.assert_not_called()
+
+    @patch("rover.vehicle.tianmen_accounts.main", return_value=3)
+    def test_account_service_reuses_existing_cli(self, run_service):
+        args = ["--data-dir", "example", "--bind", "127.0.0.1"]
+        self.assertEqual(main(["--accounts", *args]), 3)
+        run_service.assert_called_once_with(args)
+
+    @patch("rover.desktop.mountain_delivery_session.run_delivery_app", return_value=0)
+    def test_windows_edition_selects_the_expected_menu(self, run_delivery):
+        self.assertEqual(main(["--edition", "ue5"]), 0)
+        run_delivery.assert_called_once_with(render_backend="auto", edition="ue5")

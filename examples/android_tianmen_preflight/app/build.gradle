@@ -7,6 +7,7 @@ layout.buildDirectory.set(file(providers.gradleProperty('roverAppBuildDir').get(
 def appSources = file(providers.gradleProperty('roverAppSources').get())
 def sharedPython = file(providers.gradleProperty('roverSharedPython').get())
 def guestBuild = providers.gradleProperty('roverGuest').orElse('false').get().toBoolean()
+def forEmulator = providers.gradleProperty('roverEmulator').orElse('false').get().toBoolean()
 
 android {
     namespace = 'org.rover.tianmen.preflight'
@@ -18,14 +19,17 @@ android {
         applicationId = guestBuild ? 'org.rover.tianmen.delivery' : 'org.rover.tianmen.preflight'
         minSdk = 24
         targetSdk = 36
-        versionCode = guestBuild ? 6 : 1
-        versionName = guestBuild ? '0.3.3' : '0.1.0'
+        versionCode = guestBuild ? 15 : 1
+        versionName = guestBuild ? '0.4.2' : '0.1.0'
+        if (guestBuild && forEmulator) {
+            testInstrumentationRunner 'org.rover.tianmen.check.DualTouchCheck'
+        }
         manifestPlaceholders = [
             roverTitle: guestBuild ? '天门山运输' : '天门山安卓预检',
             roverLauncher: guestBuild ? 'org.rover.tianmen.preflight.GuestActivity' : 'org.rover.tianmen.preflight.MainActivity',
         ]
         ndk {
-            abiFilters 'arm64-v8a'
+            abiFilters(forEmulator ? 'x86_64' : 'arm64-v8a')
         }
     }
 
@@ -44,6 +48,9 @@ android {
         main {
             manifest.srcFile new File(appSources, 'AndroidManifest.xml')
             java.setSrcDirs([new File(appSources, 'java')])
+        }
+        androidTest {
+            java.setSrcDirs([new File(appSources, '../androidTest/java')])
         }
     }
 }

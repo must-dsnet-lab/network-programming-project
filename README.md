@@ -1,12 +1,37 @@
-# network-programming-project
+# Rover · Tianmen Mountain Delivery
+
+**[Latest release · v0.4.2](https://github.com/must-dsnet-lab/network-programming-project/releases/latest)**  |  [Windows x64 ZIP](https://github.com/must-dsnet-lab/network-programming-project/releases/download/v0.4.2/Rover-Windows-x64-0.4.2.zip)  |  [Android ARM64 APK](https://github.com/must-dsnet-lab/network-programming-project/releases/download/v0.4.2/Rover-Android-arm64-0.4.2.apk)  |  [Build from source](START_HERE.md)  |  [SHA-256](https://github.com/must-dsnet-lab/network-programming-project/releases/download/v0.4.2/SHA256SUMS.txt)
+
+A Windows driver takes cement uphill while an Android driver returns for the next load. They meet at a passing bay on a 775 m mountain route. The room host checks driver authority, updates both trucks and records the cargo result. The course recording pairs Windows UE 5.9 with Android 0.4.2 (build 15). The public scene uses a substitute truck, so the dashboard and mirrors look different.
+
+| To run the project | Start here |
+| --- | --- |
+| One Windows PC | Extract the entire ZIP to a writable folder. Run **`Play-Windows.cmd`** and select a local drive. No account or Unreal Editor is required. |
+| Windows and Android | Install the APK on an ARM64 test device. Start **`Start-Accounts.cmd`** on Windows and enter the PC’s private LAN IPv4 address. Import only `tianmen-accounts.json` on the tablet. Use two accounts. Host A on Windows and enter the six-digit invitation as B on the tablet. |
+| Lightweight desktop | Run **`Play-PySide6.cmd`**. It uses the same room and driving rules. |
+| Source review | Open [START_HERE.md](START_HERE.md) for PowerShell commands and expected outputs. The [release revision](https://github.com/must-dsnet-lab/network-programming-project/tree/v0.4.2) pins the exact implementation. |
+
+[Controls and troubleshooting](scripts/portable/START-HERE.txt) · [Verification results](docs/verification.md#rover-042) · [Tagged source ZIP](https://github.com/must-dsnet-lab/network-programming-project/archive/refs/tags/v0.4.2.zip)
+
+## 天门山双车运输 · 0.4.2 正式版
+
+1. **单机体验**　完整解压 Windows 包，运行 `Play-Windows.cmd`。若显卡不支持 UE，可改用 `Play-PySide6.cmd`。`Check-Setup.cmd` 可以检查两个菜单和 OpenSSL。
+2. **双端联机**　两台设备连入允许互访的局域网。先运行 `Start-Accounts.cmd`，输入电脑的局域网 IPv4。仅将 `%LOCALAPPDATA%\Rover\Tianmen\Accounts\tianmen-accounts.json` 发到平板导入，保留服务窗口。两端用不同账号登录，电脑创建短途普通 A 座，平板输入六位口令加入 B 座。正式 APK 和早期开发包签名不同，已有测试数据的设备请保留原安装。
+3. **复现实录**　A 车在指定会车湾停车让行，B 车驶往下方补给站装货，A 车再到山顶卸货。UE 用 P 驻车、Shift 调限速、W/S 前进和倒车、A/D 转向、空格制动、E 装卸、F 切换视角、V 打开全图。结束后核对两端结算和联机历史。
+4. **核对结果**　实录两端显示用时 379.3 秒、会车等待 91.5 秒。源码中的自动短途测试由脚本控制，参考结果是 240.5 秒、等待 57.4 秒。实录使用本地车辆美术资源，公开版采用可从仓库重建的车辆。
+
+版本 [v0.4.2](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2) 对应程序提交 [b294c1f](https://github.com/must-dsnet-lab/network-programming-project/commit/b294c1f6dd2ba8ad77c27ff5f22fc566834bbf2b)。原课堂展示讲解早期共享控制，期末演示使用 Windows UE5 与 Android 双端。下方按阶段保留原实验命令与验证记录。
 
 Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Windows 与 Android 双车运输。玩家可以在一台 Windows 电脑上与 AI 驾驶，或在可互访的局域网里分别驾驶 A、B 两车。
 
-[当前三维版](#tianmen-preview) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
+[早期三维预览](#tianmen-preview) · [UE5 开发与复现](#tianmen-ue5) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
 
 <a id="tianmen-preview"></a>
 
-## 当前三维版 · 天门山双车运输
+<details>
+<summary>历史下载与联机方式 · 0.3.3 预览版和 0.1.0 二维版</summary>
+
+## 早期三维预览 · 天门山双车运输
 
 美化前基线使用 Windows x64 独立包和 Android ARM64 0.3.3。短途从补给站到山顶工点，两车会车后分别完成装卸。Windows 提供本机驾驶和联机，安卓提供触屏驾驶、建房与进房。 [三维操作手册](docs/final-mountain-transport-scenario.md#tianmen-windows-lan) · [构建与发布步骤](docs/final-mountain-transport-scenario.md#tianmen-preview-release) · [GitHub Releases](https://github.com/must-dsnet-lab/network-programming-project/releases)
 
@@ -16,9 +41,9 @@ Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Wind
 | Android ARM64 | 安装 `RoverTianmenDelivery-Android-ARM64-0.3.3.apk`。导入账号服务配置、登录，随后创建房间或导入队友的邀请。 |
 | Windows 开发端 | 启动统一账号服务并把它生成的 `tianmen-accounts.json` 交给玩家。结算由房主上报至中央 SQLite，玩家可在 Windows 的「我的联机记录」查询本人参与的房间。 [部署及查询](docs/final-mountain-transport-scenario.md#tianmen-central-accounts) |
 
-联机流程是 **连接同一个账号服务 → 两人用各自账号登录 → 房主创建房间 → 队友导入 `.rover-room` → 开车会车、分别装卸 → 两端结算**。两台设备需要能访问账号服务，也需要能与房主交换房间 TCP 和 UDP。Windows 和安卓均可担任房主。断网恢复使用「重连本局」，取得控制权后再手动解除驻车。 [房间与重连规则](docs/development-roadmap.md#mountain-lan-reconnect)
+联机流程是 **连接同一个账号服务 → 两人用各自账号登录 → 房主创建房间 → 队友导入 `.rover-room` → 开车会车、分别装卸 → 两端结算**。两台设备需要能访问账号服务，也需要能与房主交换房间 TCP 和 UDP。Windows 和安卓均可担任房主。开局后房主本机失去局域网，恢复原地址后用「复位并重连」。队友仅受连带暂停时用「重连本局」。重新取得控制后手动解除驻车。 [房间与重连规则](docs/development-roadmap.md#mountain-lan-reconnect)
 
-已完成 Windows 与 Android 两个房主方向的短途联机，中央库中有两车完成装卸的结算。项目负责人已实测三种本地断网场景。当前代码基线全量回归 996 项通过，1 项桌面 OpenGL 用例在离屏环境跳过。两台 Windows 的完整运输、校园网、受控跨网段与安卓完整应用的同端口重建分别验收。 [分版本证据](docs/verification.md#tianmen-previsual-verification)
+已完成 Windows 与 Android 两个房主方向的短途联机，中央库中有两车完成装卸的结算。项目负责人已实测三种本地断网场景。当时的 0.3.3 基线全量回归 996 项通过，1 项桌面 OpenGL 用例在离屏环境跳过。两台 Windows 的完整运输、校园网、受控跨网段与安卓完整应用的同端口重建分别验收。 [分版本证据](docs/verification.md#tianmen-previsual-verification)
 
 <a id="final-release"></a>
 <a id="最终交付版-v010"></a>
@@ -41,6 +66,8 @@ Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Wind
 3. **桌面登录**。点「连接车端」，再点「导入连接包…」。首次注册后重新输入凭据并连接。新账号默认为观察员。要驾驶，由部署人员在车端更新为操作者，桌面重新登录后申请控制权。
 
 该版交付范围为能互访的局域网和二维驾驶，支持独占控制权与零速交接。当时 Windows 本机全量回归 639 项通过，两种 Windows x64 包均在项目目录外解压并完成启动检查。 [二维用户版](#two-dimensional-user-edition) · [局域网部署](#lan-connection-provisioning) · [后续三维交付](#tianmen-preview)
+
+</details>
 
 ## 项目总览
 
@@ -117,6 +144,8 @@ Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Wind
 
 #### 当前任务怎么跑
 
+0.4.2 直接运行请用页面顶部的下载和启动说明。从源码启动 UE5 或构建 APK 请看[英文构建指南](START_HERE.md)。以下为 PySide6 入口及历史试验。
+
 按 [1.2 创建环境与安装依赖](#environment-setup) 配好环境后，在仓库根目录运行。第一条打开图形启动界面，第二条在终端自动复跑短途任务。
 
 ```powershell
@@ -125,11 +154,11 @@ Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Wind
 ```
 
 - **本机驾驶。** 大厅先选「本机驾驶」，单人可开 A 或 B，另一辆由 AI 驾驶。选择「同机双窗」后指定起始窗口，即可直接打开 A、B 两个窗口。键盘操控当前聚焦窗口的车辆。返回大厅后可沿用或调整本机设置。 [运输模式与角色](docs/final-mountain-transport-scenario.md#1-一轮运输怎么跑)
-- **Windows 与 Android 联机。** 房主在同一个玩家程序中驾驶并运行房间。加入时使用私发的 `.rover-room`，Windows 也可以手动填地址、座位和凭据并选择房主的公开 CA。房主收到两个座位的有效驾驶输入后开始计时。主动退席的一席由 AI 代驾，返场后交还驻车中的车辆。两席均主动退席时判负。 [启动、加入和返回房间](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
+- **Windows 与 Android 联机。** 房主在同一个玩家程序中驾驶并运行房间。0.4.2 使用六位口令，也可以使用私发的 `.rover-room`，Windows 也可以手动填地址、座位和凭据并选择房主的公开 CA。房主收到两个座位的有效驾驶输入后开始计时。主动退席的一席由 AI 代驾，返场后交还驻车中的车辆。两席均主动退席时判负。 [启动、加入和返回房间](docs/final-mountain-transport-scenario.md#tianmen-windows-lan)
 - **房主选网卡。** Windows 打开建房页和确认创建时刷新 IPv4。有一个可用的 Wi-Fi 或有线地址时自动选中，有多个时按网卡名称选择。安卓使用选定的实际局域网 IPv4 生成邀请，房主自己的驾驶连接走本机回环。换网后按当前地址发布账号配置和邀请。 [账号服务、房间端口与快照](docs/runtime-reference.md#tianmen-lan-protocol)
-- **三维统一账号与历史。** 在玩家端选择「局域网联机」，首次选择部署人员提供的账号配置，随即可以注册或登录。之后用邀请文件进房，两个驾驶窗显示房主验证的 A/B 驾驶员用户名。房主向中央 SQLite 上报房间、席位事件及结算，玩家在「我的联机记录」查看本人参与的房间。大厅「本机记录」可查看本机驾驶结算并打开自动更新的 CSV。 [双击启动、进房和查看记录](docs/final-mountain-transport-scenario.md#tianmen-central-accounts)
+- **三维统一账号与历史。** 在玩家端选择「局域网联机」，首次选择部署人员提供的账号配置，随即可以注册或登录。之后用六位口令或邀请文件进房，两个驾驶窗显示房主验证的 A/B 驾驶员用户名。房主向中央 SQLite 上报房间、席位事件及结算，玩家在「我的联机记录」查看本人参与的房间。大厅「本机记录」可查看本机驾驶结算并打开自动更新的 CSV。 [双击启动、进房和查看记录](docs/final-mountain-transport-scenario.md#tianmen-central-accounts)
 - **切换局域网。** 账号服务重新启动时按实际监听地址更新原位置的 `tianmen-accounts.json`。服务所在电脑可从该位置读取新版配置，其他设备要重新导入。如果只有房间地址变化，重新导出邀请即可。数据库查看脚本与账号服务使用同一个 `-DataDir`。
-- **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车，再按 `L` 装卸。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
+- **会车与装卸。** 先到湾区入口的一车入湾、停稳并驻车，AI 先到时也会入湾让行。等另一辆车的车尾通过后再并回主路。到站后两辆车分别整车入位、停车，按 `P` 驻车。UE 端按 E 装卸，轻量版按界面提示操作。AI 自动完成本车作业。先到的一车可立即完成装卸，两项完成后统一结算。 [任务规则与结果](docs/final-mountain-transport-scenario.md#tianmen-delivery-mission)
 - **碰撞与耐久。** 初始耐久均为 100，简单、普通、困难的碰撞伤害倍率分别为 0.45、1.00、2.40。重撞护栏会留下局部变形。三条路线在道路里程 5,400–5,420 m 共用一处谷侧无护栏段，驶离支撑区后进入坠落，按独立规则扣耐久并在结算中标注坠落车辆。 [碰撞与难度](docs/final-mountain-transport-scenario.md#vehicle-damage-plan)
 
 货车默认 D 挡，油门上限从 0% 起步。点按 `Shift` 每次升一档，六个上限位置的前进限速为 0、6、14、24、36、48 km/h。长按 `Shift` 0.5 秒先降一档，之后每 0.3 秒再降一档。`W/S` 前进或倒车，`空格` 制动。行驶中按反向键会先减速，停稳后转为反向行驶，同时按 `W` 和 `S` 则保持制动。`↑+←` / `↑+→` 逐步转向，只按住 `↑` 保舵，松开后平滑回中。`X` 立即回中。 [驾驶键位与限速](docs/final-mountain-transport-scenario.md#油门档位与车速)
@@ -146,11 +175,51 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 项目负责人确认本机基本流程和驾驶体验。引擎迁移基线版本已自动复跑短途单人 A、单人 B、AB，以及中途和长途 AB，并验证两车分别先到会车湾、B 先到站独立装货。当时 Python 3.12、Qt 离屏的全量回归共 856 项通过。此后 PySide6 继续开发正式运输、GPU 和跨端联机。 [引擎迁移基线](docs/mountain-engine-migration.md) · [联机阶段的新证据](docs/verification.md#tianmen-previsual-verification)
 
+<a id="tianmen-ue5"></a>
+
+#### UE5 开发与复现
+
+**0.4.2 交付入口**　[UE 5.9 完整重建](START_HERE.md#3-build-the-ue-59-client-for-windows) · [Android ARM64 构建](START_HERE.md#4-build-the-android-player) · [Windows 独立包](START_HERE.md#5-optional-windows-launcher-packaging) · [自动化检查](START_HERE.md#6-run-the-automated-checks)。本次交付支持 Windows UE 主机与 Android 平板联机。下面的阶段号和开发机路径用于查阅迁移历史。
+
+`v0.3.3-tianmen-preview` 保留 Windows PySide6 和 Android 的完整运输流程。UE5 开发早期提供独立试驾和从原大厅进入的单机运输，可选短、中、长途及三档难度。查看 [C++ 驾驶与显示代码](tools/tianmen_ue5/Source/TianmenGraybox/Private)、[路线导出](examples/export_tianmen_ue_graybox.py)、[关卡生成](tools/tianmen_ue5/editor/build_graybox.py) 和 [Windows 构建脚本](tools/tianmen_ue5/prepare_graybox.ps1)。
+
+| 迁移阶段 | 复验目标 |
+| --- | --- |
+| 0.1 源码与资产 | [从空输出目录重建灰盒](docs/ue5-assets.md#ue5-clean-build)，检查缺少本机车模时能否进入试驾。完整车模单独按[资产清单](docs/ue5-assets.md)核对。 |
+| 0.2 性能 | 以 2560 × 1600 原生渲染为主，对照相同输出下的超分辨率及 1920 × 1080。记录驾驶时的帧时间和整卡显存。[测试条件与结果](docs/mountain-engine-migration.md#ue5-stage-results) |
+| 1.1 车辆与通信 | 固定地图尺度，统一占位车和 Twin 车身判定。用短途任务验证 Python 到 UE5 的本机快照。[接入约定](docs/mountain-engine-migration.md#ue5-integration-baseline) |
+| 1.2 大厅短途 | [从大厅运行 775 米短途](docs/mountain-engine-migration.md#ue5-local-delivery)。驾驶 A 车，与 B 车 AI 会车，两端装卸后在大厅结算并重开。 |
+| 1.3 切换驾驶位 | [在同一大厅选 A 或 B](docs/mountain-engine-migration.md#ue5-role-swap)。选 B 车空载下山，AI 驾驶 A 车上山。两车完成装卸后共同结算。 |
+| 1.4 路线与难度 | [三条路线、三档难度、两个驾驶位](docs/mountain-engine-migration.md#ue5-route-matrix)。单人和 AI 配合，按本局路线会车、装卸，成功或失败后可重开。 |
+| 1.4.1 驾驶复验 | [指令颜色、驾驶室动态清晰度、导航距离、路缘碰撞及中文操作](docs/mountain-engine-migration.md#ue5-141)。[八项跟踪与手驾步骤](docs/tianmen-ue5-acceptance.md)区分本轮修正和后续多湾、坠崖及跨端验收。 |
+| 1.5 同机双窗 | [两个 UE5 驾驶位](docs/mountain-engine-migration.md#ue5-shared)共用一局。短途两端装卸后只记一场本机运输。 |
+| 1.6 局域网 | 登录后在「驾驶画面」选择 UE5 或 PySide6，电脑和 Android 平板或手机可互换房主。Android 0.3.4 跟进车辆和道路数据。 |
+| 1.7 恢复与兼容 | UE5 断线按 `R` 重试，保护停车时按提示用 `Enter` 复位。同一大厅中可返回原画面和驾驶位。双方主动退席与中止分开记录，见[联合验收](docs/tianmen-ue5-acceptance.md#drive-17)。 |
+| 2.1 驾驶提示 | [重连与车内反馈](docs/mountain-engine-migration.md#ue5-21)已接入。房主断网或两席同时离线时，双方驻车，运输停表。断线保留驾驶画面，三端都取消自动复位和预选框。Android 0.3.8 和 Windows 已接入房主本车断网保护。待实机复验复位、UE 切回提示音与独自返场。 |
+
+配置好本机试驾包后运行 `python -m examples.demo_mountain_prototype --delivery`，在大厅先选驾驶位、路线与难度，再点随路线变化的「UE5 …试驾」。A 车满载上山卸货，B 车空载下山装货。按 `P` 解除驻车，轻点 `Shift` 选择限速，再按 `W` 起步。停车入区后按 `P` 驻车、按 `E` 完成对应的装卸。原版「本机驾驶」和「局域网联机」继续可用。本机默认使用 [UE 5.9.0 试驾包](docs/ue5-assets.md#ue5-isolated-upgrade)，保留 5.8.4 回退（仅支持 A 车）。早期 2560 × 1600 原生行驶基准实测约 27–28 FPS，稳定 60 FPS 仍是优化目标。
+
+[阶段路线与验收顺序](docs/development-roadmap.md#tianmen-ue5-roadmap) · [UE5 开发规范](docs/mountain-engine-migration.md#ue5-development-workflow)
+
+以下保留试驾各轮的人工复验清单。
+
+- [ ] **1.5–1.7 与 2.1 联合验收。** 先在大厅选择「同机双窗 · A + B」，再从「局域网联机」用电脑和 Android 平板或手机互换房主。分别测房客断网、房主断网和双方断网，核对唯一让行、装卸、断线恢复与各自记录。[集中测试步骤](docs/tianmen-ue5-acceptance.md#drive-17)
+- [ ] **1.4.1 中途 B 车困难。** 用 `F` 和 `V` 查中文说明，快速回正方向盘，核对湾口与站口碰撞、导航距离和任务屏。换 A 车复查进湾指令。[手驾步骤及反馈格式](docs/tianmen-ue5-acceptance.md#drive-141)
+
+- [ ] **UE5 全图灰盒首轮。** 以 `v0.3.3-tianmen-preview` 为对照，核对长途全线路面、三处出发站、山顶工点和三处固定湾的几何。用灰盒货车实开急弯并试过代表湾，作为下一轮驾驶与场地验收的基线。 [试驾入口与验收](docs/mountain-engine-migration.md#ue5-full-graybox)
+- [ ] **UE5 第 1 轮 · 驾驶基础。** 手动试驾精细转向、左驾驾驶室、轻重撞击和无栏路缘下滑。 [手动试驾和复验](docs/mountain-engine-migration.md#ue5-driving-round)
+- [ ] **UE5 车模外形对比。** 在发卡弯按统一镜位对照车身、货斗和后视镜，确认后选定驾驶室及可动部件的开发底模。 [候选与尺寸测量](docs/mountain-engine-migration.md#ue5-truck-comparison)
+- [ ] **UE5 Twinmotion 正式试驾与高画质基线。** 已接入原车轮组、方向盘、驾驶室与双主镜，正式 Windows 包已验证 DX12／SM6、Lumen 及虚拟阴影贴图。负责人用固定入口实驾，确认转向、前方视野、仪表和后视镜。 [版本证据与试驾步骤](docs/mountain-engine-migration.md#ue5-twin-truck-high-quality)
+- [ ] **UE5 Twinmotion 驾驶室及镜头。** 以内饰原件为基准调整仪表、双屏、镜面和前窗视野。试驾时用 `F` 在驾驶室和追车之间切换，用 `V` 查看完整盘山道路，再复验转向与保舵。 [试验包与布局样板](docs/mountain-engine-migration.md#ue5-twin-cab-layout) · [镜头操作](docs/mountain-engine-migration.md#ue5-camera-views)
+- [ ] **UE5 美化前驾驶与玩法验收。** 打磨操控、路缘碰撞和左驾驾驶室白模。验证车内仪表与任务终端、固定会车湾短途、AI 小货车通行和四处站场预留。用碎石作业验证机械装货、卸货、暂存和入库的全过程。 [开发顺序与验收条件](docs/mountain-engine-migration.md#ue5-pre-art-work) · [运输目标与机械装卸](docs/mountain-engine-migration.md#ue5-haul-operation)
+
 <a id="mountain-pyside6-final"></a>
 
-#### PySide6 期末版分轮验收
+<a id="pyside6-期末版分轮验收"></a>
 
-本轮沿用 PySide6 和天门山运输场景。每轮先做自动复跑，再由项目负责人亲自操作并确认，通过后进入下一轮。UE5 研究及迁移数据另行保留。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
+#### PySide6 早期版本分轮验收
+
+期末版沿用 PySide6 和天门山运输场景。以下是原版的自动复跑与人工验收记录，作为 UE5 恢复运输流程的对照。 [完整分轮路线](docs/development-roadmap.md#mountain-pyside6-delivery-plan) · [引擎迁移对照基线](docs/mountain-engine-migration.md)
 
 - [ ] **第 1 轮 · 完整运输与弯道驾驶反馈。** 负责人已在 `c92b5d1` 实测确认三档难度差异、碰撞后的离壁反弹距离和结算统计。新增的屏幕撞击反馈待实玩验收。 [实玩步骤与计时口径](docs/development-roadmap.md#mountain-pyside6-round1)
 - [ ] **第 2 轮 · 装卸站点与场景修订。** 各站配不同体量的建筑和对应的货物，满载敞篷车显示该趟物料。实玩核对装卸、贴岩弯的遮挡、有栏段重撞和无栏段坠落。 [站点布景与验收](docs/development-roadmap.md#mountain-pyside6-stations)
@@ -233,7 +302,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 ### 章节导航
 
-三维体验从 [当前三维版](#tianmen-preview) 开始，线上的权限、状态和归档见 [三维协议调用](docs/runtime-reference.md#tianmen-lan-protocol)。下表用于按开发顺序复现基础示例、二维驾驶、高级及专家协议。早期示例中的 A/B/C 是各自的终端标签。
+三维体验从 [早期三维预览](#tianmen-preview) 开始，线上的权限、状态和归档见 [三维协议调用](docs/runtime-reference.md#tianmen-lan-protocol)。下表用于按开发顺序复现基础示例、二维驾驶、高级及专家协议。早期示例中的 A/B/C 是各自的终端标签。
 
 | 板块 | 内容 |
 | --- | --- |

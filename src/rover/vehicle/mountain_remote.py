@@ -44,6 +44,25 @@ class MountainEndpoint:
 @dataclass
 class _DeliveryNetworkState:
     pause_reason: str | None = None
+    host_network_available: Callable[[], bool] | None = None
+
+    def host_paused(self, simulation: MountainTrafficSimulation) -> bool:
+        # A loss observed anywhere in this tick wins over the remainder of the
+        # receive batch. Re-open only on the next tick, with fresh controls.
+        if self.pause_reason == "host_network_unavailable":
+            return True
+        if (self.host_network_available is None or simulation.delivery_result is not None
+                or self.host_network_available()):
+            return False
+        self.pause_reason = "host_network_unavailable"
+        for seat in TRUCKS:
+            simulation.halt_and_park(seat)
+        return True
+
+    def control_blocked(self, simulation: MountainTrafficSimulation, seat: TruckId) -> bool | str:
+        if self.host_paused(simulation):
+            return "host_network_unavailable"
+        return simulation.seat_departed(seat)
 
 
 @dataclass
@@ -119,10 +138,11 @@ def _delivery_snapshot(
     for seat, channel in channels.items():
         seat_guard = guard if seat == vehicle_id else channel.guard
         left = simulation.seat_departed(seat)
+        available = not left and network.pause_reason != "host_network_unavailable"
         controls[seat] = {
             "connected": channel.management.has_open_session,
-            "enabled": not left and seat_guard.enabled,
-            "receiving": not left and _accepted_input(seat_guard) is not None,
+            "enabled": available and seat_guard.enabled,
+            "receiving": available and _accepted_input(seat_guard) is not None,
             "fault_latched": not left and seat_guard.fault_latched,
             "ai": simulation.ai_truck == seat,
             "left": left,
@@ -216,32 +236,31 @@ def _run_traffic(
     read_driver_names: Callable[[], dict[TruckId, str]],
     network: _DeliveryNetworkState,
     host_network_available: Callable[[], bool] | None,
+    *,
+    host_seat: TruckId | None = None,
+    on_host_fault: Callable[[bool], None] | None = None,
 ) -> None:
     is_delivery = simulation.delivery is not None
+    network.host_network_available = host_network_available if is_delivery else None
     departed = {seat: partial(simulation.seat_departed, seat) for seat in channels}
     driving_started = not is_delivery
     archived_start = archived_result = False
+    published_host_fault = False
     last_seats: dict[TruckId, dict[str, object]] = {}
     next_tick_s = next_telemetry_s = monotonic()
     while not stop.is_set():
-        host_online = host_network_available is None or host_network_available()
+        if network.pause_reason == "host_network_unavailable":
+            network.pause_reason = "drivers_disconnected" if driving_started else None
         room_live = is_delivery and simulation.delivery_result is None
-        host_offline = room_live and not host_online
-        if host_offline:
-            network.pause_reason = "host_network_unavailable"
-            for seat, channel in channels.items():
-                simulation.halt_and_park(seat)
-                channel.guard = channel.management.revoke_active_control(channel.guard)
-
         park_disconnected = room_live and driving_started
         commands: dict[TruckId, DriveInput] = {}
         all_drivers_active = True
         any_human_active = False
         for vehicle_id, channel in channels.items():
+            if network.host_paused(simulation):
+                channel.guard = channel.management.revoke_active_control(channel.guard)
             channel.receive_commands(allow_mountain=is_delivery, departed=departed[vehicle_id])
-            if host_offline:
-                # Process snapshots and voluntary leave, but discard any grant
-                # requested while offline before accepting it for simulation.
+            if network.host_paused(simulation):
                 channel.guard = channel.management.revoke_active_control(channel.guard)
             if simulation.seat_departed(vehicle_id):
                 commands[vehicle_id] = STATIONARY_INPUT
@@ -260,6 +279,17 @@ def _run_traffic(
 
         # Once underway, a connected driver can continue alone. A vacant AI seat
         # can still be reclaimed while waiting for the first human input to return.
+        host_online = not network.host_paused(simulation)
+        if not host_online:
+            # The second seat may have reported the loss after the first was
+            # polled. Neither seat may retain a control window across a pause.
+            for seat, channel in channels.items():
+                channel.guard = channel.management.revoke_active_control(channel.guard)
+                # The owner's local TLS connection may already have closed. The
+                # hosting device confirms its own outage independently of UDP.
+                if (seat == host_seat and driving_started and simulation.delivery_result is None
+                        and not simulation.seat_departed(seat)):
+                    channel.guard = channel.management.latch_control_loss(channel.guard)
         driving_started = driving_started or (host_online and all_drivers_active)
         room_live = is_delivery and simulation.delivery_result is None
         if not room_live:
@@ -288,6 +318,13 @@ def _run_traffic(
                     channel.guard = channel.management.observe_vehicle(channel.guard, state, now_s=now_s)
             if now_s >= next_telemetry_s:
                 channel.send_state(state)
+
+        if host_seat is not None and on_host_fault is not None:
+            required = (simulation.delivery_result is None and not simulation.seat_departed(host_seat)
+                        and channels[host_seat].guard.fault_latched)
+            if published_host_fault != required:
+                published_host_fault = required
+                on_host_fault(required)
 
         if on_event is not None and not archived_result:
             for seat, username in read_driver_names().items():
@@ -330,8 +367,11 @@ def mountain_remote_server(
     control_ports: tuple[int, int] = (0, 0),
     on_status: RoomStatusListener | None = None,
     verify_account_ticket: VerifyAccountTicket | None = None,
+    redeem_guest_invite: Callable[[str], str | None] | None = None,
     on_event: RoomEventListener | None = None,
     host_network_available: Callable[[], bool] | None = None,
+    host_seat: TruckId | None = None,
+    on_host_fault: Callable[[bool], None] | None = None,
 ) -> Iterator[dict[TruckId, MountainEndpoint]]:
     """Run two authenticated control channels on one shared simulation thread."""
     if set(trusted_credentials) != set(TRUCKS):
@@ -347,6 +387,8 @@ def mountain_remote_server(
         raise ValueError("prototype telemetry requires addresses for both A and B")
     if not is_delivery and (verify_account_ticket is not None or on_event is not None):
         raise ValueError("account tickets require a delivery room")
+    if host_seat is not None and (not is_delivery or host_seat not in TRUCKS):
+        raise ValueError("the host must own a valid delivery seat")
 
     driver_names: dict[TruckId, str] = {}
     driver_lock = Lock()
@@ -391,11 +433,16 @@ def mountain_remote_server(
             } if is_delivery else None
             management = resources.enter_context(expert_management_listener(
                 cert_dir, trusted_credentials[vehicle_id], (bind_host, management_port), session_handlers=handlers,
-                control_blocked=partial(simulation.seat_departed, vehicle_id) if is_delivery else None,
+                control_blocked=partial(network.control_blocked, simulation, vehicle_id) if is_delivery else None,
                 authenticate_account_ticket=(
                     partial(authenticate_driver, vehicle_id) if verify_account_ticket is not None else None
                 ),
                 claim_account_seat=partial(claim_driver, vehicle_id) if verify_account_ticket is not None else None,
+                redeem_guest_invite=(
+                    redeem_guest_invite
+                    if verify_account_ticket is not None and host_seat is not None and vehicle_id != host_seat
+                    else None
+                ),
                 reuse_address=True,
             ))
             control_socket = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -421,7 +468,7 @@ def mountain_remote_server(
         def run() -> None:
             try:
                 _run_traffic(channels, stop, simulation, on_status, on_event, read_driver_names,
-                             network, host_network_available)
+                             network, host_network_available, host_seat=host_seat, on_host_fault=on_host_fault)
             except BaseException as exc:
                 completion.set_exception(exc)
             else:

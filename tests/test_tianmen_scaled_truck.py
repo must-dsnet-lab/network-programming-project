@@ -7,11 +7,8 @@ from unittest.mock import patch
 
 from examples.demo_mountain_prototype import main
 from rover.core.mountain_simulation import LARGE_TRUCK, MountainDriveInput
-from rover.core.tianmen_scene import (
-    TIANMEN_COACH_WHEELBASE_M,
-    TIANMEN_TRUCK_WHEELBASE_M,
-    tianmen_scene,
-)
+from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.core.tianmen_scene import tianmen_scene
 
 
 class TestTianmenScaledTruck(unittest.TestCase):
@@ -19,7 +16,7 @@ class TestTianmenScaledTruck(unittest.TestCase):
     def setUpClass(cls):
         cls.reference = tianmen_scene(coach=True)
         cls.scaled = tianmen_scene(scaled_truck=True)
-        cls.scale = TIANMEN_TRUCK_WHEELBASE_M / TIANMEN_COACH_WHEELBASE_M
+        cls.scale = 5.275 / 3.935  # Frozen survey transform used for the full UE road.
 
     def test_scaled_truck_starts_from_the_tianmen_preview_entry(self):
         arguments = ["demo_mountain_prototype", "--tianmen", "--scaled-truck", "--check"]
@@ -34,18 +31,29 @@ class TestTianmenScaledTruck(unittest.TestCase):
         self.assertIn("Scaled truck:", output.getvalue())
         self.assertIn("Water crossings: 3", output.getvalue())
 
-    def test_alignment_and_terrain_scale_together_while_width_matches_the_truck(self):
+    def test_twin_body_and_bogie_do_not_replace_the_generic_prototype(self):
+        self.assertEqual((LARGE_TRUCK.length_m, LARGE_TRUCK.width_m), (9.243, 2.60))
+        sim = self.scaled.driving_simulation()
+        self.assertAlmostEqual(sim.truck.dimensions.length_m, 8.557013511657715)
+        self.assertAlmostEqual(sim.truck.dimensions.width_m, 2.53940486907959)
+        self.assertAlmostEqual(sim.wheelbase_m, 4.83115)
+        self.assertAlmostEqual(sim.rear_axle_to_center_m, 2.0115208488464356)
+        self.assertAlmostEqual(sim.turn_radius_m, 7.4)
+        for route in DELIVERY_ROUTES:
+            _, delivery = build_delivery(route.key)
+            for seat in ("A", "B"):
+                self.assertEqual(delivery.vehicle(seat).truck.dimensions, sim.truck.dimensions)
+
+    def test_alignment_and_terrain_use_the_original_survey_scale(self):
         reference, scaled, scale = self.reference, self.scaled, self.scale
-        truck = scaled.driving_simulation().truck.dimensions
-        coach = reference.driving_simulation().truck.dimensions
-        self.assertEqual(truck, LARGE_TRUCK)
+        self.assertAlmostEqual(scaled.road.length_m, 5980.408720280737)
         self.assertAlmostEqual(scaled.road.length_m, reference.road.length_m * scale)
         for station in (0.0, 1552.0, 3275.0, reference.road.length_m):
             point, fitted = reference.road.at(station), scaled.road.at(station * scale)
             for old, new in zip((point.x_m, point.y_m, point.z_m), (fitted.x_m, fitted.y_m, fitted.z_m)):
                 self.assertAlmostEqual(new, old * scale)
             self.assertAlmostEqual(fitted.heading_rad, point.heading_rad)
-            self.assertAlmostEqual(fitted.width_m / truck.width_m, point.width_m / coach.width_m)
+            self.assertAlmostEqual(fitted.width_m, point.width_m * (2.60 / 2.05))
 
         self.assertEqual(len(scaled.stream_crossings_m), 3)
         for before, after in zip(reference.stream_crossings_m, scaled.stream_crossings_m):

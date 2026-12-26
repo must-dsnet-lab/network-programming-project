@@ -4,7 +4,9 @@ from queue import Empty, SimpleQueue
 from secrets import token_hex
 
 from rover.desktop.tianmen_account_client import _exchange, _refusal
-from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile, TianmenLogin
+from rover.protocol.tianmen_accounts import (
+    TianmenAccountError, TianmenAccountProfile, TianmenLogin, is_seat_ticket_value,
+)
 
 
 class RoomArchivePublisher:
@@ -27,6 +29,23 @@ class RoomArchivePublisher:
         )
         if reply != {"ok": True}:
             raise _refusal(reply)
+
+    def issue_invite_code(self, host: str, port: int, ca_pem: str) -> str:
+        reply = _exchange(
+            self._profile, "issue_tianmen_invite", room_id=self._room_id,
+            publisher_key=self._publisher_key, host=host, base_port=port, ca_pem=ca_pem,
+        )
+        code = reply.get("code")
+        if (reply.get("ok") is not True or not isinstance(code, str)
+                or len(code) != 6 or not code.isascii() or not code.isdigit()):
+            raise _refusal(reply)
+        return code
+
+    def redeem_invite(self, grant: str) -> bool:
+        return is_seat_ticket_value(grant) and _exchange(
+            self._profile, "redeem_tianmen_invite_grant", room_id=self._room_id,
+            publisher_key=self._publisher_key, grant=grant,
+        ) == {"ok": True}
 
     def enqueue(self, event: str, data: dict[str, object]) -> None:
         self._events.put((event, data))

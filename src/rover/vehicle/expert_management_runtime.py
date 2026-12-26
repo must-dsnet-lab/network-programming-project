@@ -4,6 +4,7 @@ from collections import deque
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import CancelledError, Future
 from contextlib import contextmanager
+from dataclasses import replace
 from math import isfinite
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -18,6 +19,7 @@ from rover.protocol.expert_management_codec import (
     decode_expert_management,
     encode_expert_management,
 )
+from rover.protocol.tianmen_accounts import is_seat_ticket_value
 from rover.transport.parallel_tls_server import parallel_tls_server
 from rover.transport.tcp_transport import iter_records, send_record
 from rover.vehicle.control_authority import AuthorityPhase, ControlAuthority, ControlSession
@@ -48,9 +50,10 @@ class ExpertManagementRuntime:
         self, trusted: dict[str, bytes], operation_timeout_s: float, *,
         accounts: AccountStore | None = None,
         session_handlers: Mapping[str, SessionMessageHandler] | None = None,
-        control_blocked: Callable[[], bool] | None = None,
+        control_blocked: Callable[[], bool | str] | None = None,
         authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
         claim_account_seat: Callable[[str], bool] | None = None,
+        redeem_guest_invite: Callable[[str], str | None] | None = None,
     ):
         self.address: tuple[str, int]
         self._trusted = trusted
@@ -59,6 +62,7 @@ class ExpertManagementRuntime:
         self._control_blocked = control_blocked
         self._authenticate_account_ticket = authenticate_account_ticket
         self._claim_account_seat = claim_account_seat
+        self._redeem_guest_invite = redeem_guest_invite
         self._operation_timeout_s = operation_timeout_s
         capacity = PRODUCT_SESSION_LIMIT + 2 if accounts is not None else 2
         self._pending: Queue[tuple[_Operation, Future[_Reply], float]] = Queue(maxsize=capacity)
@@ -66,6 +70,7 @@ class ExpertManagementRuntime:
         self._stopped = False
         self._closed_connections: list[str] = []
         self._sessions: dict[str, ControlSession] = {}
+        self._revoked_connections: set[str] = set()
         self._last_authority_results: dict[str, dict[str, object]] = {}
         self._control = ExpertVehicleControl()
         self._previous_tick_s: float | None = None
@@ -103,8 +108,14 @@ class ExpertManagementRuntime:
     def telemetry_destinations(self) -> tuple[tuple[str, int], ...]:
         return self._telemetry.destinations() if self._telemetry is not None else ()
 
+    def _blocked_reason(self) -> str | None:
+        blocked = self._control_blocked and self._control_blocked()
+        if not blocked:
+            return None
+        return blocked if isinstance(blocked, str) else "seat_left"
+
     def _can_control(self, session: ControlSession) -> bool:
-        if self._control_blocked is not None and self._control_blocked():
+        if session.connection_id in self._revoked_connections:
             return False
         return session.role == "operator" and (
             not self.dynamic_telemetry or (
@@ -172,17 +183,29 @@ class ExpertManagementRuntime:
         return self._control.last_lease_expiry
 
     def advance_time(self, guard: ControlGuardState, now_s: float) -> ControlGuardState:
+        # An application pause can arrive during a receive batch. Revoke its
+        # grant before running the watchdog. Existing latched faults survive.
+        if self._blocked_reason() is not None:
+            guard = self.revoke_active_control(guard)
         return self._control.advance_time(guard, now_s)
 
     def revoke_active_control(self, guard: ControlGuardState) -> ControlGuardState:
-        """Revoke the human grant when the application permanently closes its seat."""
+        """Cancel active or pending control, including a transfer still stopping."""
         grant = self.authority.grant
-        return self._control.disconnect(guard, grant.session) if grant is not None else guard
+        holder = grant.session if grant is not None else self.authority.pending_holder
+        return self._control.disconnect(guard, holder) if holder is not None else guard
+
+    def latch_control_loss(self, guard: ControlGuardState) -> ControlGuardState:
+        """Require a fresh authenticated connection after a confirmed local outage."""
+        self._revoked_connections.update(self._sessions)
+        return self._control.sync_fault(replace(guard, fault_latched=True))
 
     def apply_seat_control(
         self, guard: ControlGuardState, session: ControlSession, action: str, now_s: float,
     ) -> tuple[ControlGuardState, dict[str, object]]:
         """Apply an already-authorized application seat transition on the simulation thread."""
+        if session.connection_id in self._revoked_connections:
+            return guard, {"accepted": False, "reason": "session_disabled", "phase": self.authority.phase.value}
         return self._control.dispatch(
             guard, session, {"type": action, "session_id": session.session_id}, recipient=None, now_s=now_s,
         )
@@ -192,6 +215,7 @@ class ExpertManagementRuntime:
             closed, self._closed_connections = self._closed_connections, []
         for connection_id in closed:
             session = self._sessions.pop(connection_id, None)
+            self._revoked_connections.discard(connection_id)
             self._last_authority_results.pop(connection_id, None)
             if session is not None:
                 if connection_id in self._session_events:
@@ -275,11 +299,20 @@ class ExpertManagementRuntime:
             return guard, _error("invalid_session")
         if self.dynamic_telemetry:
             self._session_activity[connection_id] = now_s
+        # The link can drop between the watchdog check and this request. Use
+        # one decision for revocation, the reported holder and allowed actions.
+        blocked_reason = self._blocked_reason()
+        if blocked_reason is not None:
+            guard = self.revoke_active_control(guard)
+        elif connection_id in self._revoked_connections:
+            # Old requests must never revoke the new driver's grant.
+            blocked_reason = "fault_latched" if guard.fault_latched else "session_disabled"
         if handler is not None:
             return handler(guard, session, message, now_s)
 
         if message_type == "query_authority":
-            return guard, ("query_authority_result", self._status(guard, session, now_s, queue_wait_ms))
+            status = self._status(guard, session, now_s, queue_wait_ms, blocked=blocked_reason is not None)
+            return guard, ("query_authority_result", status)
 
         if message_type == "prepare_telemetry":
             if self._telemetry is None or peer_address is None:
@@ -287,9 +320,9 @@ class ExpertManagementRuntime:
             token = self._telemetry.issue(session_id, now_s=now_s, expected_ip=peer_address[0])
             return guard, ("prepare_telemetry_result", {"token": token, "port": self._registration_port})
 
-        if self._control_blocked is not None and self._control_blocked():
+        if blocked_reason is not None:
             return guard, (f"{message_type}_result", {
-                "accepted": False, "reason": "seat_left", "phase": self.authority.phase.value,
+                "accepted": False, "reason": blocked_reason, "phase": self.authority.phase.value,
             })
         if session.role != "operator":
             return guard, (f"{message_type}_result", {
@@ -327,7 +360,7 @@ class ExpertManagementRuntime:
         return guard, (f"{message_type}_result", fields)
 
     def _status(
-        self, guard: ControlGuardState, session: ControlSession, now_s: float, queue_wait_ms: float,
+        self, guard: ControlGuardState, session: ControlSession, now_s: float, queue_wait_ms: float, *, blocked: bool,
     ) -> dict[str, object]:
         authority = self.authority
         grant = authority.grant
@@ -356,7 +389,7 @@ class ExpertManagementRuntime:
             result["telemetry_registered"] = (
                 self._telemetry is not None and self._telemetry.destination(session.session_id) is not None
             )
-        if session.role != "operator":
+        if session.role != "operator" or blocked:
             return result
         if grant is not None and grant.session == session:
             result["generation"] = generation
@@ -394,6 +427,21 @@ class ExpertManagementRuntime:
             return
         request = decode_expert_management(payload)
         last_request_id = request["request_id"]
+        if request["type"] == "redeem_tianmen_invite" and self._redeem_guest_invite is not None:
+            # One exchange per connection. The driver must still authenticate on a fresh socket.
+            grant = request.get("grant")
+            issued = None
+            if request.keys() == {"version", "type", "request_id", "grant"} and is_seat_ticket_value(grant):
+                try:
+                    issued = self._redeem_guest_invite(grant)
+                except Exception:
+                    # Keep both the grant and any account service failure off the wire and logs.
+                    issued = None
+            if isinstance(issued, str) and issued.strip() and len(issued) <= 256:
+                send_reply(last_request_id, ("tianmen_invite_result", {"ok": True, "credential": issued}))
+            else:
+                send_reply(last_request_id, ("tianmen_invite_result", {"ok": False}))
+            return
         client_id, credential = request.get("client_id"), request.get("credential")
         if request["type"] == "register_account":
             reason = self._register_account(request, client_id, credential)
@@ -494,9 +542,10 @@ def expert_management_listener(
     operation_timeout_s: float = 1.0,
     accounts: AccountStore | None = None,
     session_handlers: Mapping[str, SessionMessageHandler] | None = None,
-    control_blocked: Callable[[], bool] | None = None,
+    control_blocked: Callable[[], bool | str] | None = None,
     authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
     claim_account_seat: Callable[[str], bool] | None = None,
+    redeem_guest_invite: Callable[[str], str | None] | None = None,
     reuse_address: bool = False,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
@@ -505,6 +554,7 @@ def expert_management_listener(
         trusted_credentials, operation_timeout_s, accounts=accounts, session_handlers=session_handlers,
         control_blocked=control_blocked,
         authenticate_account_ticket=authenticate_account_ticket, claim_account_seat=claim_account_seat,
+        redeem_guest_invite=redeem_guest_invite,
     )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
     with parallel_tls_server(

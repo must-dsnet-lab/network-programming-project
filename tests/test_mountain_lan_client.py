@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 from PySide6.QtCore import Qt
 from PySide6.QtNetwork import QHostAddress, QNetworkInterface
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QPushButton
 
 from rover.core.mountain_simulation import MountainDriveInput, _at_road_point
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
@@ -22,6 +22,31 @@ from tests.qt_fixture import dispose_widget
 
 
 class TestMountainLanClient(unittest.TestCase):
+    def test_authority_rejections_distinguish_host_pause_from_own_latch(self):
+        for reason, host_paused, needs_reset in (
+            ("host_network_unavailable", True, False),
+            ("fault_latched", False, True),
+            ("lease_expired", False, False),
+        ):
+            with self.subTest(reason=reason):
+                config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("ca.pem"), "secret")
+                connection = DeliveryLanConnection(config)
+                with patch("rover.desktop.mountain_lan_client.connect_expert_management") as connect:
+                    client = connect.return_value.__enter__.return_value
+                    client.request_delivery_snapshot.return_value = {
+                        "seat": "B", "controls": {"B": {"receiving": False}},
+                    }
+                    client.acquire_authority.return_value = {"accepted": False, "reason": reason}
+                    connection.activate_input()
+                    connection.start()
+                    try:
+                        self.assertTrue(connection.done.wait(2))
+                        self.assertIs(connection.host_network_unavailable, host_paused)
+                        self.assertIs(connection.reset_required, needs_reset)
+                        client.reset_control.assert_not_called()
+                    finally:
+                        connection.close(wait=True)
+
     def test_room_ports_group_the_same_seat_without_touching_the_other(self):
         config = DeliveryLanConfig("127.0.0.1", 19477, "B", Path("ca.pem"), "secret")
         self.assertEqual(config.management_address, ("127.0.0.1", 19478))
@@ -343,17 +368,16 @@ class TestMountainLanWindow(unittest.TestCase):
                    if button.isVisible() and button.text() == "返回我的房间"]
         self.assertEqual(len(buttons), 1)
         self.assertTrue(session.dialog.create_choice.isChecked())
-        self.assertTrue(session.dialog.reset_fault.isVisible())
-        session.dialog.reset_fault.setChecked(True)
+        self.assertFalse(session.dialog.findChildren(QCheckBox))
         self.assertFalse(any(peer.config.credential in label.text() for label in session.dialog.findChildren(QLabel)))
 
         rejoined = Mock(room=None, host=None, done=Event(), left_voluntarily=Event(), feedback=Queue())
-        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=True,
+        rejoined.config = replace(peer.config, ca_file=peer.room.ca_file, reset_fault=False,
                                   accounts=session._profile, username=session._login.username, login=session._login)
         rejoined.consume_snapshot.return_value = peer.consume_snapshot.return_value
         with patch("rover.desktop.mountain_lan_session.DeliveryLanConnection", return_value=rejoined) as connect:
             buttons[0].click()
-            connect.assert_called_once_with(rejoined.config)
+            connect.assert_called_once_with(rejoined.config, returning_room=peer.room)
             rejoined.start.assert_called_once_with()
         session._poll()
         self.assertIsNotNone(session.window)
@@ -417,7 +441,9 @@ class TestMountainLanWindow(unittest.TestCase):
         peer.error = "房间连接已中断。"
         peer.consume_snapshot.return_value = None
         session._poll()
-        self.assertIn("连接已中断", window._delivery_guidance(window.simulation, None, None, None)[0])
+        guidance = window._delivery_guidance(window.simulation, None, None, None)
+        self.assertIn("连接已中断", guidance[0])
+        self.assertNotIn("连接已中断", guidance[1])
         self.assertTrue(window.close())
         self.app.processEvents()
         peer.leave.assert_not_called()
@@ -450,6 +476,58 @@ class TestMountainLanWindow(unittest.TestCase):
         self.assertIn("队友已退出", window.windowTitle())
         self.assertIn("AI 接管", window.notice)
         self.assertEqual(window.simulation.ai_truck, "B")
+
+    @staticmethod
+    def _hud_lines(window):
+        with patch.object(window, "_text") as text:
+            window._draw_transport_hud(Mock(), window.simulation)
+        return [call.args[3] for call in text.call_args_list]
+
+    def test_hud_distinguishes_waiting_disconnect_fault_and_recovery_over_parked_snapshot(self):
+        session, link, window = self._room_window(elapsed_s=0)
+        view = link.consume_snapshot.return_value
+        self.assertIn("B 车未入场", self._hud_lines(window))
+        view["state"]["elapsed_s"] = 1.0
+        other = view["controls"]["B"]
+        other.update(connected=True)
+        session._poll()
+        self.assertIn("B 车已驻车 · 待会车", self._hud_lines(window))
+        other.update(connected=False, fault_latched=True)
+        session._poll()
+        window.notice_until = 0.0  # The permanent teammate row must survive the temporary notice.
+        self.assertIn("B 车已断线", self._hud_lines(window))
+        other.update(connected=True)
+        session._poll()
+        self.assertIn("B 车控制中断", self._hud_lines(window))
+        other.update(connected=False, left=True, ai=True)
+        session._poll()
+        self.assertIn("B 车 AI 驾驶 · 待会车", self._hud_lines(window))
+        other.update(connected=True, left=False, ai=False, fault_latched=False)
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("B 车已驻车 · 待会车", labels)
+        self.assertFalse(any("已退出" in line for line in labels))
+        self.assertFalse(window.reconnect_button.isVisible())
+
+    def test_hud_own_interruption_hides_stale_motion_and_peer_until_recovered(self):
+        session, link, window = self._room_window()
+        link.done.set()
+        link.error = "连接中断"
+        link.consume_snapshot.return_value = None
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("暂无数据", labels)
+        self.assertIn("控制中断", labels)
+        self.assertNotIn("驻车制动", labels)
+        self.assertNotIn("00.0", labels)
+        self.assertNotIn("B 车已驻车 · 待会车", labels)
+        self.assertEqual(window.reconnect_button.text(), "重连本局")
+        link.reset_required = True
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("本车已保护停车", labels)
+        self.assertIn("保护停车", labels)
+        self.assertEqual(window.reconnect_button.text(), "复位并重连")
 
     def test_both_voluntary_exits_show_the_authoritative_failure_reason(self):
         session, peer, window = self._room_window()
