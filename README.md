@@ -1,12 +1,18 @@
 # network-programming-project
 
+## Rover 0.4.2 | Tianmen Mountain Delivery
+
+**[Download Windows x64 and Android ARM64](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2)** · [English build and LAN guide](START_HERE.md) · [Quick controls](scripts/portable/START-HERE.txt)
+
+Windows 用户完整解压后双击 **Play-Windows.cmd**。本地驾驶无需账号。平板联机请先运行 **Start-Accounts.cmd**，用同一局域网内电脑的 IPv4 地址启动，向平板仅传输 tianmen-accounts.json。两端用不同账号登录，在 Windows 创建 A 座房间，在 Android 以六位口令加入 B 座。公开场景使用可从源码重建的替代车辆，驾驶室与录屏存在外观差异。
+
 Rover 是 MUST 网络编程小组项目，从二维虚拟车遥控发展为 Windows 与 Android 双车运输。玩家可以在一台 Windows 电脑上与 AI 驾驶，或在可互访的局域网里分别驾驶 A、B 两车。
 
-[当前三维版](#tianmen-preview) · [UE5 开发与复现](#tianmen-ue5) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
+[早期三维预览](#tianmen-preview) · [UE5 开发与复现](#tianmen-ue5) · [协议与运行架构](#protocol-overview) · [开发历程](#mountain-transport-history) · [验收记录](docs/verification.md#tianmen-previsual-verification) · [历史二维发布](#final-release) · [团队开发规范](docs/development-standards.md)
 
 <a id="tianmen-preview"></a>
 
-## 当前三维版 · 天门山双车运输
+## 早期三维预览 · 天门山双车运输
 
 美化前基线使用 Windows x64 独立包和 Android ARM64 0.3.3。短途从补给站到山顶工点，两车会车后分别完成装卸。Windows 提供本机驾驶和联机，安卓提供触屏驾驶、建房与进房。 [三维操作手册](docs/final-mountain-transport-scenario.md#tianmen-windows-lan) · [构建与发布步骤](docs/final-mountain-transport-scenario.md#tianmen-preview-release) · [GitHub Releases](https://github.com/must-dsnet-lab/network-programming-project/releases)
 
@@ -269,7 +275,7 @@ Windows 下，`--delivery` 的图形模式优先使用 OpenGL 3.3 绘制道路�
 
 ### 章节导航
 
-三维体验从 [当前三维版](#tianmen-preview) 开始，线上的权限、状态和归档见 [三维协议调用](docs/runtime-reference.md#tianmen-lan-protocol)。下表用于按开发顺序复现基础示例、二维驾驶、高级及专家协议。早期示例中的 A/B/C 是各自的终端标签。
+三维体验从 [早期三维预览](#tianmen-preview) 开始，线上的权限、状态和归档见 [三维协议调用](docs/runtime-reference.md#tianmen-lan-protocol)。下表用于按开发顺序复现基础示例、二维驾驶、高级及专家协议。早期示例中的 A/B/C 是各自的终端标签。
 
 | 板块 | 内容 |
 | --- | --- |
