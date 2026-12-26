@@ -17,6 +17,9 @@ from rover.transport.tcp_transport import iter_records, send_record
 
 
 _ERRORS = {
+    "invite_invalid": "邀请口令无效、已过期或房间已有队友。请向房主索取新口令。",
+    "invite_unavailable": "房间已关闭或已有队友，无法生成邀请口令。",
+    "invite_rate_limited": "口令尝试过于频繁，请稍后再试。",
     "invalid_account": "用户名不符合要求。请使用字母或数字开头，最多 64 个字符，可含点、横线和下划线。",
     "invalid_credential": "密码不符合要求。请填写至少 12 个字符的密码。",
     "account_exists": "这个用户名已经注册。请直接登录或更换用户名。",
@@ -73,6 +76,15 @@ def _refusal(reply: dict[str, object]) -> TianmenAccountError:
     if reply.get("ok") is False and isinstance(reason, str) and reason in _ERRORS:
         return TianmenAccountError(_ERRORS[reason])
     return TianmenAccountError("账号服务返回了无法识别的结果。")
+
+
+def probe_tianmen_account(profile: TianmenAccountProfile) -> None:
+    """Check the configured TLS identity and protocol without sending login details."""
+    reply = _exchange(profile, "probe_tianmen_account")
+    if reply == {"ok": False, "reason": "invalid_request"}:
+        raise TianmenAccountError("服务未支持检测，请更新账号服务后使用口令。仍可登录后手动输入或导入邀请文件。")
+    if reply != {"ok": True}:
+        raise _refusal(reply)
 
 
 def register_tianmen_account(profile: TianmenAccountProfile, username: str, password: str) -> None:

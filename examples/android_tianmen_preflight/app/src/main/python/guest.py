@@ -1,22 +1,28 @@
 """Bridge the Android UI to the shared account, room, and driving runtime."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 from pathlib import Path
-from queue import Empty
+from queue import Empty, SimpleQueue
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic
 
 from rover.core.mountain_impacts import Difficulty
-from rover.core.mountain_simulation import MountainDriveInput, mountain_forward_speed_limit_mps
+from rover.core.mountain_simulation import MountainDriveInput, MountainGear, mountain_forward_speed_limit_mps
 from rover.core.mountain_traffic import MountainTrafficSimulation
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
+from rover.core.tianmen_scene import tianmen_scene
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost, DeliveryLanRoom
-from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
-from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
+from rover.desktop.mountain_lan_invite import DeliveryRoomInvite, resolve_invite_code
+from rover.desktop.tianmen_account_client import login_tianmen_account, probe_tianmen_account, register_tianmen_account
+from rover.desktop.tianmen_menu_brake import MenuBrake
+from rover.desktop.tianmen_profile_store import TianmenProfileStore
+from rover.desktop.tianmen_room_archive_client import list_player_matches
 from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot
-from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile
+from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile, TianmenLoginExpired
 
 
 _FILE_LIMIT = 16_384
@@ -24,7 +30,7 @@ _BRAKE = MountainDriveInput(0.0, 1.0, 0.0)
 _UNREADABLE_STATE = "房间数据无法读取，请核对两端版本后重新加入。"
 _HOST_PAUSED = "房主网络中断，房间已暂停。请等房主网络恢复后手动重连本局。"
 _RESET_NEEDED = "本车已保护停车。确认安全后，请点「复位并重连」。"
-_HISTORY_HINT = "可在电脑登录同一账号，打开「局域网联机 → 我的联机记录」查看。"
+_HISTORY_HINT = "可从主菜单进入「运输记录 → 我的联机记录」查看。"
 _FEEDBACK = {
     "parked": "驻车制动已接合。",
     "released": "驻车制动已解除。",
@@ -68,8 +74,13 @@ def _route_map(sim: MountainTrafficSimulation) -> str:
         right, left = road.bounds(point.s_m)
         points.append((point.x_m, point.y_m, point.width_m / 2.0, point.s_m,
                        *point.offset_xy(left), *point.offset_xy(right), point.z_m))
+    scene = tianmen_scene(scaled_truck=True)
+    terrain = scene.terrain
     return _json({
         "points": points, "start_m": route.start_m, "end_m": route.end_m,
+        "rail_gaps": road.guardrail_gaps_m, "water": scene.watercourse,
+        "terrain": {"x": terrain.x0_m, "y": terrain.y0_m, "step": terrain.spacing_m,
+                    "heights": terrain.heights_m},
         "bay_start_m": road.bay_start_m, "bay_end_m": road.bay_end_m,
         "station_half_length_m": route.start_m - zone_start,
     })
@@ -88,14 +99,46 @@ class _HostedRoom:
     options: DeliveryLanHost
     certificate_store: TemporaryDirectory
     closing: bool = False
+    pending_code: SimpleQueue | None = field(default=None, repr=False)
+    code: str = field(default="", repr=False)
+    code_error: str = ""
+    code_expires: float = 0
+
+    def issue_code(self) -> None:
+        # Keep account I/O off the worker which polls connection health and sends input.
+        pending = self.pending_code = SimpleQueue()
+        self.code = self.code_error = ""
+        self.code_expires = monotonic() + 600
+
+        def issue():
+            try:
+                pending.put((self.room.issue_invite_code(), ""))
+            except (TianmenAccountError, ValueError) as exc:
+                pending.put(("", str(exc)))
+            except OSError:
+                pending.put(("", "账号服务连接失败，请重试。"))
+
+        Thread(target=issue, daemon=True, name="tianmen-invite").start()
+
+    def code_state(self) -> dict:
+        if self.pending_code is not None:
+            try:
+                self.code, self.code_error = self.pending_code.get_nowait()
+                self.pending_code = None
+            except Empty:
+                pass
+        if self.code and monotonic() >= self.code_expires:
+            self.code, self.code_error = "", "口令已过期，请刷新。"
+        return {"code_pending": self.pending_code is not None, "invite_code": self.code, "code_error": self.code_error}
 
 
 class GuestSession:
     """Use on one UI worker. The shared connection owns sockets and control timing."""
 
-    def __init__(self, private_cache: str | None = None, *,
+    def __init__(self, private_cache: str | None = None, private_data: str | None = None, *,
                  certificate_provider: Callable[[Path, str], Path] = _android_certificate) -> None:
         self._private_cache = Path(private_cache) if private_cache is not None else None
+        self._store = TianmenProfileStore(Path(private_data)) if private_data else None
         self._certificate_provider = certificate_provider
         self._profile = None
         self._login = None
@@ -114,6 +157,7 @@ class GuestSession:
         self._reconnect_target = None
         self._reset_required = False
         self._control_established = False
+        self._menu_brake: MenuBrake | None = None
 
     def _load(self, text: str, loader):
         if not isinstance(text, str) or len(text) > _FILE_LIMIT:
@@ -127,19 +171,72 @@ class GuestSession:
             return loader(path)
 
     def configure(self, text: str) -> str:
-        if self._busy():
+        if self._busy() or self._hosted_room() is not None:
             return _error("请先退出当前房间。")
         try:
             profile = self._load(text, TianmenAccountProfile.load)
+            return self._use_profile(profile)
         except (ValueError, TianmenAccountError) as exc:
             return _error(str(exc))
         except OSError:
             return _error("无法在应用内读取账号配置。")
-        if self._profile != profile:
-            self._profile, self._login = profile, None
-            if self._reconnect_target == "guest":
-                self._reconnect_target = None
-                self._reset_required = False
+
+    def profiles(self) -> str:
+        try:
+            profiles = self._store.entries() if self._store else []
+        except TianmenAccountError as exc:
+            return _error(str(exc))
+        if profiles and self._profile is None:
+            self._profile = profiles[0]
+        return _ok(servers=[f"{item.host}:{item.port}" for item in profiles])
+
+    def select_profile(self, index: int) -> str:
+        if self._busy() or self._hosted_room() is not None:
+            return _error("请先退出当前房间。")
+        try:
+            profiles = self._store.entries() if self._store else []
+            if type(index) is not int or not 0 <= index < len(profiles):
+                return _error("请选择已保存的账号服务器。")
+            return self._use_profile(profiles[index])
+        except TianmenAccountError as exc:
+            return _error(str(exc))
+
+    def _use_profile(self, profile: TianmenAccountProfile) -> str:
+        if self._store:
+            self._store.remember(profile)
+        changed = self._profile != profile
+        if changed:
+            self.logout()
+            self._profile = profile
+        return _ok(changed=changed, username=self._login.username if self._login else "")
+
+    def check_server(self) -> str:
+        if self._profile is None:
+            return _error("请先导入 Windows 账号服务配置。")
+        try:
+            probe_tianmen_account(self._profile)
+        except TianmenAccountError as exc:
+            return _error(str(exc))
+        return _ok()
+
+    def history(self) -> str:
+        if self._profile is None or self._login is None:
+            return _error("请先登录联机账号。")
+        try:
+            return _ok(records=list_player_matches(self._profile, self._login))
+        except TianmenLoginExpired as exc:
+            self._login = None
+            return _json({"ok": False, "login_expired": True, "message": str(exc)})
+        except TianmenAccountError as exc:
+            return _error(str(exc))
+
+    def logout(self) -> str:
+        if self._busy():
+            return _error("请先退出当前房间。")
+        self._login = self._invite = None
+        if self._reconnect_target == "guest":
+            self._reconnect_target = None
+            self._reset_required = False
         return _ok()
 
     def register(self, username: str, password: str) -> str:
@@ -169,15 +266,45 @@ class GuestSession:
         if self._busy():
             return _error("请先退出当前房间。")
         try:
-            self._invite = self._load(text, DeliveryRoomInvite.load)
+            invitation = self._load(text, DeliveryRoomInvite.load)
         except ValueError as exc:
             return _error(str(exc))
         except OSError:
             return _error("无法在应用内读取房间邀请。")
-        if self._reconnect_target == "guest":
+        return self._set_invite(invitation)
+
+    def manual_invite(self, host: str, port: int, seat: str, credential: str, ca_pem: str) -> str:
+        if self._busy():
+            return _error("请先退出当前房间。")
+        try:
+            return self._set_invite(DeliveryRoomInvite(host, port, seat, credential, ca_pem))
+        except ValueError as exc:
+            return _error(str(exc))
+
+    def _set_invite(self, invitation: DeliveryRoomInvite) -> str:
+        if self._invite != invitation and self._reconnect_target == "guest":
             self._reconnect_target = None
             self._reset_required = False
-        return _ok(seat=self._invite.seat, host=self._invite.host)
+        self._invite = invitation
+        return _ok(seat=self._invite.seat, host=self._invite.host,
+                   guest_reconnect=self._reconnect_target == "guest", reset_required=self._reset_required)
+
+    def join_code(self, code: str) -> str:
+        if self._busy() or self._hosted_room() is not None:
+            return _error("请先退出当前房间。")
+        if not self._lan_available:
+            return _error("请先恢复本机局域网，再连接房间。")
+        if self._login is None or self._profile is None:
+            return _error("请先登录 Windows 账号服务。")
+        try:
+            invitation = resolve_invite_code(self._profile, self._login, code)
+        except TianmenLoginExpired as exc:
+            self._login = None
+            return _json({"ok": False, "message": str(exc), "login_expired": True})
+        except (TianmenAccountError, ValueError) as exc:
+            return _error(str(exc))
+        self._set_invite(invitation)
+        return self.join()
 
     def _busy(self) -> bool:
         return self._connection is not None and not self._connection.done.is_set()
@@ -196,6 +323,7 @@ class GuestSession:
         return self._hosted
 
     def _start(self, connection: DeliveryLanConnection, message: str) -> str:
+        self._cancel_menu()
         self._connection = connection
         self._status, self._message, self._leaving = "joining", message, False
         self._departure_title = None
@@ -271,7 +399,8 @@ class GuestSession:
 
     def host_invite(self) -> str:
         hosted = self._hosted_room()
-        if hosted is None or not hosted.room.can_resume or not hosted.room.lan_available or hosted.room.ca_file is None:
+        if (hosted is None or not self._is_room_owner(hosted) or not hosted.room.can_resume
+                or not hosted.room.lan_available or hosted.room.ca_file is None):
             return _error("房间尚未就绪，暂不能导出邀请。")
         config = hosted.config
         guest_seat = "B" if config.seat == "A" else "A"
@@ -284,6 +413,24 @@ class GuestSession:
                 return _ok(invitation=path.read_text(encoding="utf-8"), seat=guest_seat, host=config.host)
         except (OSError, ValueError):
             return _error("无法读取自建房间的邀请。请重新创建房间。")
+
+    def issue_code(self) -> str:
+        hosted = self._hosted_room()
+        if (hosted is None or not self._is_room_owner(hosted) or not hosted.room.can_resume
+                or not self._lan_available or not hosted.room.lan_available or hosted.closing):
+            return _error("房间尚未就绪，暂不能生成口令。")
+        if not self._seat_available(hosted):
+            return _error("请确认驾驶连接就绪且队友座位尚未绑定。")
+        if hosted.pending_code is not None:
+            return _error("正在生成口令，请稍候。")
+        hosted.issue_code()
+        return _ok()
+
+    def _seat_available(self, hosted: _HostedRoom) -> bool:
+        seat = "B" if hosted.config.seat == "A" else "A"
+        return (self._status == "joined" and self._view is not None
+                and self._view["state"].get("result") is None
+                and not self._view["controls"][seat].get("driver_name"))
 
     def _is_room_owner(self, hosted: _HostedRoom) -> bool:
         return (self._profile == hosted.config.accounts and self._login is not None
@@ -337,6 +484,7 @@ class GuestSession:
         return _ok()
 
     def _disconnect_for_reconnect(self, message: str) -> None:
+        self._cancel_menu()
         connection = self._connection
         hosted = self._hosted_room()
         self._reconnect_target = "host" if hosted is not None else "guest"
@@ -382,6 +530,14 @@ class GuestSession:
         self._status = "joined"
         if own_control["receiving"] or state.get("result") is not None:
             self._reconnect_target = None
+        # Parking toggles at the authority. Only count newly consumed snapshots.
+        if self._menu_brake is not None:
+            if simulation.delivery_result is not None:
+                self._cancel_menu()
+            elif (own_control["receiving"] and own_control["connected"] and own_control["enabled"]
+                  and not (own_control["ai"] or own_control["left"] or own_control["fault_latched"])
+                  and not view.get("pause_reason") and self._menu_brake.update(simulation.vehicle(connection.config.seat))):
+                connection.request_action("park")
         self._message = ("正在退出房间。" if self._leaving else
                          "正在恢复本车驾驶权限。" if self._reconnect_target else None)
 
@@ -419,6 +575,8 @@ class GuestSession:
         connection = self._connection
         feedback = None
         if connection is not None:
+            if self._menu_brake is not None and not connection.done.is_set():
+                connection.submit_input(_BRAKE)
             view = connection.consume_snapshot()
             host_paused = isinstance(view, dict) and view.get("pause_reason") == "host_network_unavailable"
             if view is not None and self._status in ("joining", "joined") and not connection.done.is_set():
@@ -428,10 +586,12 @@ class GuestSession:
                     else:
                         self._update_view(connection, view)
                 except (AttributeError, KeyError, TypeError, ValueError):
+                    self._cancel_menu()
                     connection.submit_input(_BRAKE)
                     connection.close()
                     self._status, self._message = "failed", _UNREADABLE_STATE
             if connection.done.is_set():
+                self._cancel_menu()
                 self._connection = None
                 hosted = self._hosted
                 if hosted is not None:
@@ -446,8 +606,11 @@ class GuestSession:
                     self._login = None
                 # The last frame or the authority rejection may arrive between UI polls.
                 # An unclassified socket failure alone never authorizes a reset prompt.
-                if (self._status in ("joining", "joined") and not self._leaving
-                        and not connection.left_voluntarily.is_set()):
+                # A click cannot stand in for the room's leave ACK. A transport
+                # failure in between still needs the original manual recovery.
+                if (self._status in ("joining", "joined") and not connection.left_voluntarily.is_set()
+                        and (self._simulation is None or self._simulation.delivery_result is None)):
+                    self._leaving = False
                     if connection.reset_required is True or self._last_frame_latched(connection, view):
                         self._reset_required = True
                         self._status, self._message = "closed", _RESET_NEEDED
@@ -481,12 +644,16 @@ class GuestSession:
         recovery_ready = ((guest_reconnect or (host_reconnect and host_ready and self._is_room_owner(hosted)))
                           and self._lan_available and self._login is not None and self._connection is None)
         seat = hosted.config.seat if hosted is not None else self._invite.seat if self._invite is not None else None
+        owner_ready = host_ready and self._is_room_owner(hosted)
+        offer_code = owner_ready and self._seat_available(hosted)
         return _json({key: value for key, value in {
             "status": self._status, "message": self._message,
             "departure_title": self._departure_title,
             "username": self._login.username if self._login is not None else None,
             "seat": seat,
             "view": self._view, "feedback": feedback,
+            "destinations": ({key: asdict(self._simulation.destination_status(key)) for key in ("A", "B")}
+                             if self._simulation is not None and self._view is not None else None),
             "lan_available": self._lan_available,
             "reset_required": self._reset_required,
             "recovery_active": recovery_active,
@@ -496,27 +663,52 @@ class GuestSession:
             "guest_reconnect_ready": guest_reconnect and self._lan_available and not self._busy(),
             "host_active": hosted is not None,
             "host_closing": hosted is not None and hosted.closing,
-            "host_invite_ready": host_ready,
+            "host_invite_ready": owner_ready,
+            "offer_code": offer_code,
+            **(hosted.code_state() if offer_code else {}),
             "host_reconnect": host_reconnect,
-            "host_returnable": host_ready and self._lan_available and not self._busy(),
+            "host_returnable": owner_ready and self._lan_available and not self._busy(),
             "archive_warning": hosted.room.archive_warning if hosted is not None else self._archive_warning,
         }.items() if value is not None})
 
     def map_data(self) -> str:
         return self._map
 
+    def _cancel_menu(self) -> None:
+        if self._menu_brake is not None:
+            self._menu_brake = None
+            if self._connection is not None:
+                self._connection.cancel_input()
+
+    def menu(self, opened: bool) -> str:
+        """Keep the room running and brake only the local seat while its menu is up."""
+        if type(opened) is not bool:
+            return _error("菜单状态无效。")
+        if not opened:
+            self._menu_brake = None
+        elif self._menu_brake is None:
+            connection = self._drive_connection()
+            if connection is None:
+                return _error("当前没有可驾驶的座位。")
+            connection.cancel_input()
+            self._menu_brake = MenuBrake()
+        return _ok()
+
     def _drive_connection(self) -> DeliveryLanConnection | None:
-        if (not self._lan_available or self._status != "joined" or self._leaving
+        if (not self._lan_available or self._status != "joined" or self._leaving or self._menu_brake is not None
                 or self._reconnect_target is not None or not self._busy()):
             return None
         if self._simulation is None or self._simulation.delivery_result is not None:
             return None
         return self._connection
 
-    def input(self, throttle: float, brake: float, steering: float, reverse: bool, speed_limit_pct: int = 60) -> str:
+    def input(self, throttle: float, brake: float, steering: float, reverse: bool, speed_limit_pct: int = 60,
+              gear: str = "D") -> str:
         try:
-            controls = MountainDriveInput(throttle, brake, steering, reverse=reverse,
-                                          forward_speed_limit_mps=mountain_forward_speed_limit_mps(speed_limit_pct))
+            selected = MountainGear(gear)
+            limit = mountain_forward_speed_limit_mps(speed_limit_pct, selected)
+            controls = MountainDriveInput(throttle if speed_limit_pct else 0., brake, steering,
+                                          reverse=reverse, gear=selected, forward_speed_limit_mps=limit)
         except ValueError:
             return _error("驾驶输入超出范围。")
         connection = self._drive_connection()
@@ -537,10 +729,11 @@ class GuestSession:
         return _ok()
 
     def leave(self) -> str:
-        if self._reconnect_target is not None:
-            return self.dismiss_recovery()
-        if self._status != "joined" or not self._busy():
-            return self.close()
+        self._cancel_menu()
+        if self._reconnect_target is not None or self._status != "joined" or not self._busy():
+            # A socket may have closed after the last UI poll. Do not tear down
+            # the host room or discard its recovery state on this stale click.
+            return _error("连接已变化，暂未确认退席。请检查连接状态。")
         if not self._leaving:
             self._leaving = True
             self._connection.submit_input(_BRAKE)
@@ -548,6 +741,7 @@ class GuestSession:
         return _ok()
 
     def close(self) -> str:
+        self._cancel_menu()
         self._status, self._message, self._leaving = "closed", "已与房间断开。", False
         self._departure_title = None
         self._reconnect_target = None

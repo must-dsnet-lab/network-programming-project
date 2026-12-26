@@ -78,6 +78,73 @@ class TestDeliveryLanUE(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest.update(self.sim, self.link)
 
+    def test_menu_brakes_and_requests_park_once_after_fresh_stopped_snapshots(self):
+        self.ue._exchange(DRIVE)
+        menu = DRIVE | {"menu": True, "action": "service"}
+        self.ue._exchange(menu)
+        self.assertEqual(self.link._current_input(), HOLD)
+        self.assertTrue(self.link._actions.empty())
+        self.ue.update(self.sim, self.link)  # First snapshot could predate braking.
+        self.assertTrue(self.link._actions.empty())
+        self.clock.return_value += .15
+        self.ue.update(self.sim, self.link)
+        for _ in range(3):
+            frame, status = self.ue._exchange(menu)
+            self.assertEqual(status, "")
+            self.assertEqual(frame["a"]["steer"], 0)
+        self.assertEqual(self.link._actions.get_nowait(), "park")
+        self.assertTrue(self.link._actions.empty())
+        self.assertFalse(self.sim.vehicle("A").parking_brake)
+        self.sim.toggle_parking_brake("A")
+        self.ue.update(self.sim, self.link)
+        self.ue._exchange(menu)
+        self.assertTrue(self.link._actions.empty())
+
+    def test_menu_does_not_request_park_while_moving_or_reconnecting(self):
+        self.ue._exchange(DRIVE | {"menu": True})
+        for _ in range(4):
+            self.sim.step(MountainDriveInput(1.0, 0, 0), HOLD, 1 / 60)
+            self.assertGreater(self.sim.vehicle("A").truck.speed_mps, 0)
+            self.ue.update(self.sim, self.link)
+        self.assertTrue(self.link._actions.empty())
+        self.ue.update(self.sim, self.link, status="reset_required")
+        self.ue._exchange(DRIVE | {"menu": True})
+        self.assertIsNone(self.ue.take_room_action())
+        self.assertTrue(self.link._actions.empty())
+        self.ue._exchange(DRIVE | {"action": "recover"})
+        self.assertEqual(self.ue.take_room_action(), "recover")
+
+    def test_disconnect_cancels_pending_menu_park_and_never_treats_menu_enter_as_reset(self):
+        menu = DRIVE | {"menu": True}
+        self.ue._exchange(menu)
+        self.ue.update(self.sim, self.link)
+        self.ue.update(self.sim, self.link)
+        self.assertFalse(self.link._actions.empty())
+        self.ue.set_room_prompt("reset_required")
+        self.assertTrue(self.link._actions.empty())
+        self.ue._exchange(menu)
+        self.ue._exchange(menu | {"action": "recover"})
+        self.assertIsNone(self.ue.take_room_action())
+        self.ue._exchange(DRIVE | {"action": "recover"})
+        self.assertEqual(self.ue.take_room_action(), "recover")
+
+    def test_menu_survives_an_ongoing_trip_without_freezing_the_room(self):
+        menu = DRIVE | {"menu": True}
+        self.ue._exchange(menu)
+        self.sim.toggle_parking_brake("B")
+        initial = self.sim.vehicle("B").truck.s_m
+        for _ in range(5):
+            self.sim.step(HOLD, MountainDriveInput(1, 0, 0), 1 / 60)
+            self.clock.return_value += 1 / 60
+            self.ue.update(self.sim, self.link)
+            frame, status = self.ue._exchange(menu)
+            self.assertEqual(status, "")
+            self.assertEqual(frame["elapsed_s"], self.sim.elapsed_s)
+        self.assertLess(self.sim.vehicle("B").truck.s_m, initial)
+        self.ue._exchange(menu | {"focused": False})
+        self.assertTrue(self.link._actions.empty())
+        self.assertEqual(self.link._current_input(), HOLD)
+
     def test_wait_pause_lost_focus_and_stale_input_drop_edges_and_brake(self):
         for event in ("waiting", "paused", "reconnecting", "both_offline", "host_offline",
                       "host_retry", "unfocused", "stale", "network"):

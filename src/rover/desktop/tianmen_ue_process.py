@@ -24,11 +24,11 @@ _DAILY_TRIALS = (_DEFAULT_TRIAL, _DEFAULT_TRIAL.with_name("Stage141"), _DEFAULT_
                  _DEFAULT_TRIAL.with_name("Stage13"), _ENGINE_TRIAL)
 _TRIALS = (*_DAILY_TRIALS, _PREFLIGHT / "CabLayout")
 _BINARY = Path("Build/Windows/TianmenGraybox/Binaries/Win64/TianmenGraybox.exe")
-_TRIAL_ROOTS = {(root / _BINARY).absolute(): root for root in _TRIALS}
+_TRIAL_ROOTS = {(root / _BINARY).resolve(): root for root in _TRIALS}
 _KEYS = {"v", "kind", "token", "seq", "focused", "limit", "steer", "throttle", "brake",
          "action_id", "action", "finished_ack"}
 _CONFIRMATIONS = {"player": ("B",), "route": ("medium", "long"), "difficulty": ("easy", "hard")}
-_INPUT_KEYS = _KEYS | _CONFIRMATIONS.keys()
+_INPUT_KEYS = _KEYS | _CONFIRMATIONS.keys() | {"menu"}
 _STEP = 1 / 60
 _PAUSE = .35
 _DISCONNECT = 5.0
@@ -51,7 +51,7 @@ def resolve_ue_game(game: Path | None = None, *, shared: bool = False) -> Path:
     return result
 
 
-def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | None:
+def _read_controls(data: bytes, token: str, *, shared: bool = False, dual: bool = False) -> dict | None:
     if len(data) > 1024:
         return None
     try:
@@ -69,7 +69,10 @@ def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | N
     key = msg["token"]
     if not isinstance(key, str) or not key.isascii() or not secrets.compare_digest(key, token):
         return None
-    if msg["kind"] != "input" or (msg["action"] not in ("", "park", "service")
+    if "menu" in msg and msg["menu"] is not True:
+        return None
+    restart = msg["action"] == "restart" and msg.get("menu") and (not shared or dual)
+    if msg["kind"] != "input" or (not restart and msg["action"] not in ("", "park", "service")
                                   and not (shared and msg["action"] in ("reconnect", "recover"))):
         return None
     if any(type(msg[k]) is not bool for k in ("focused", "brake", "finished_ack")):
@@ -85,29 +88,42 @@ def _read_controls(data: bytes, token: str, *, shared: bool = False) -> dict | N
     return msg
 
 
-_POSE_FIELDS = ("x_cm", "y_cm", "z_cm", "yaw_deg", "pitch_deg")
+_POSE_FIELDS = ("x_cm", "y_cm", "z_cm", "yaw_deg", "pitch_deg", "roll_deg")
 
 
 def _pose_delta(before: dict, current: dict, dt_s: float) -> tuple[float, ...] | None:
     """Return a continuous step, or None for an immediate authoritative correction."""
-    if (current["parked"] or before["parked"] or current["speed_mps"] == 0
-            or before["reversing"] != current["reversing"]):
+    if (current["parked"] or before["parked"] or before["reversing"] != current["reversing"]
+            or before.get("off_road") != current.get("off_road")):
         return None
+    if current.get("off_road"):
+        # Clip the buffer at touchdown or out-of-bounds. During the fall use
+        # the 3D speed and allow for a larger change between LAN samples.
+        if "fall_speed_mps" not in current or "fall_speed_mps" not in before:
+            return None
+        speed = max(before["fall_speed_mps"], current["fall_speed_mps"])
+        angle_limit = max(5.0, 180.0 * dt_s)
+    else:
+        if current["speed_mps"] == 0:
+            return None
+        speed = max(before["speed_mps"], current["speed_mps"])
+        angle_limit = 5.0
     delta = [current[key] - before[key] for key in _POSE_FIELDS[:3]]
     yaw = math.remainder(current["yaw_deg"] - before["yaw_deg"], 360)
     pitch = current["pitch_deg"] - before["pitch_deg"]
+    roll = current.get("roll_deg", 0.0) - before.get("roll_deg", 0.0)
     # Allow for slope and turning about the rear axle, but snap to corrections and teleports.
-    travel_cm = 100 * dt_s * max(before["speed_mps"], current["speed_mps"])
-    if math.hypot(*delta) > max(1.0, 2 * travel_cm) or max(abs(yaw), abs(pitch)) > 5:
+    travel_cm = 100 * dt_s * speed
+    if math.hypot(*delta) > max(1.0, 2 * travel_cm) or max(abs(yaw), abs(pitch), abs(roll)) > angle_limit:
         return None
-    return (*delta, yaw, pitch)
+    return (*delta, yaw, pitch, roll)
 
 
 def _blend_pose(before: dict, delta: tuple[float, ...], fraction: float, live: dict) -> dict:
     """Interpolate only the visible chassis, never the speed, controls or mission state."""
     pose = live.copy()
     for key, movement in zip(_POSE_FIELDS, delta):
-        pose[key] = before[key] + fraction * movement
+        pose[key] = before.get(key, 0.0) + fraction * movement
     pose["yaw_deg"] = math.remainder(pose["yaw_deg"], 360)
     return pose
 
@@ -130,6 +146,7 @@ class DeliveryHost:
         self._debt = 0.0
         self._previous: dict | None = None
         self._active = False
+        self._menu = False
         self.last_input: float | None = None
         self.acknowledged = False
         self.sent_result = False
@@ -181,9 +198,21 @@ class DeliveryHost:
             if not msg["focused"]:
                 self._pause()
                 self._ack = event  # never replay a button from before focus loss
+            elif msg.get("menu"):
+                # Heartbeats continue. Freeze both the physics and its one-step
+                # interpolation, including the fractional time at menu entry.
+                if event > self._ack and msg["action"] == "restart":
+                    self.session.simulation.reset()
+                    self.session.halt()
+                    self._previous = None
+                    self._debt = 0.0
+                self._ack = event
+                self._menu = True
+                self._active = True
             else:
-                if self._active and self.last_input is not None:
+                if self._active and not self._menu and self.last_input is not None:
                     self._debt += min(.1, now - self.last_input)
+                self._menu = False
                 self._active = True
                 # Only the parent selects the pilot and clock. Real-time checks
                 # share the player's fixed-step accumulator and interpolation.
@@ -222,7 +251,7 @@ def run_ue_delivery(
     """Run in the lobby worker. Only a UE-confirmed final state can be recorded."""
     if stop.is_set():
         return None
-    if check not in (None, "route", "input", "render", "realtime"):
+    if check not in (None, "route", "input", "render", "realtime", "menu"):
         raise ValueError("Unknown delivery check")
     if player not in ("A", "B"):
         raise ValueError("Expected player A or B")
@@ -247,10 +276,12 @@ def run_ue_delivery(
         args += ["-Unattended", "-NoSound", "-TianmenDeliveryCheck"]
         if check == "input":
             args.append("-TianmenDeliveryInputCheck")
-        if check in ("render", "realtime"):
+        if check in ("render", "realtime", "menu"):
             args += ["-RenderOffscreen", "-ForceRes", "-ResX=2560", "-ResY=1600"]
             # The screenshot flag also turns the cab camera toward the dashboard.
-            if check == "render":
+            if check == "menu":
+                args.append("-TianmenPauseCheck")
+            if check in ("render", "menu"):
                 args.append(f"-TianmenDeliveryScreenshot={log.with_suffix('.png').as_posix()}")
             else:
                 args.append("-TianmenDeliveryRealtime")
@@ -260,7 +291,7 @@ def run_ue_delivery(
         args += ["-fullscreen", "-ResX=2560", "-ResY=1600"]
 
     token = secrets.token_hex(16)
-    host = DeliveryHost(session, token, replay=check in ("route", "render"), autopilot=check == "realtime")
+    host = DeliveryHost(session, token, replay=check in ("route", "render", "menu"), autopilot=check == "realtime")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.bind(("127.0.0.1", 0))
         sock.settimeout(.02)

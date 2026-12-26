@@ -16,13 +16,13 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtGui import QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from rover.core.mountain_simulation import _at_road_point
 from rover.core.tianmen_delivery import build_delivery
 from rover.desktop.mountain_delivery_session import DeliverySession
 from rover.desktop.mountain_lan_client import DeliveryLanConfig, DeliveryLanConnection, DeliveryLanHost
-from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
+from rover.desktop.mountain_lan_invite import DeliveryRoomInvite, resolve_invite_code
 from rover.desktop.mountain_lan_session import DeliveryLanSession
 from rover.desktop.tianmen_account_client import login_tianmen_account, register_tianmen_account
 from rover.desktop.tianmen_room_archive_client import list_player_matches
@@ -154,6 +154,9 @@ class SharedPackage(unittest.TestCase):
         self.wait(lambda: room.window is not None)
         if host:
             self.wait(lambda: room.invite is not None)
+            if options.invite_code:
+                self.wait(room.invite.findChild(QPushButton, "copyCode").isEnabled)
+                self.windows_code = room.invite.findChild(QLabel, "roomCode").text()
             room.invite.accept()
         self.wait(lambda: room.window.driver and room.window.driver.ready, 100)
 
@@ -168,11 +171,14 @@ class SharedPackage(unittest.TestCase):
         self._open(DeliveryLanConfig(_HOST, self.port, "A", None, token_urlsafe(24)),
                    DeliveryLanHost("short", "normal", self.root / "room", credential))
         self.assertTrue(self.room.window.waiting)
-        path = self.root / "B.rover-room"
-        DeliveryRoomInvite(_HOST, self.port, "B", credential,
-                           self.room.connection.ca_file.read_text(encoding="ascii")).save(path)
-        self.ok(self.android.invite(path.read_text(encoding="utf-8")))
-        self.ok(self.android.join(False))
+        if options.invite_code:
+            self.ok(self.android.join_code(self.windows_code))
+        else:
+            path = self.root / "B.rover-room"
+            DeliveryRoomInvite(_HOST, self.port, "B", credential,
+                               self.room.connection.ca_file.read_text(encoding="ascii")).save(path)
+            self.ok(self.android.invite(path.read_text(encoding="utf-8")))
+            self.ok(self.android.join(False))
         self.wait(self._ready)
         sim = self.room.window.simulation
         start = sim.vehicle("B").truck.s_m
@@ -205,9 +211,16 @@ class SharedPackage(unittest.TestCase):
               patch("rover.desktop.mountain_lan_client.mountain_remote_server", loopback)):
             self.ok(self.android.host(_HOST, self.port, "A", "short", "normal"))
             self.wait(lambda: self.mobile["host_invite_ready"])
-        path = self.root / "B.rover-room"
-        path.write_text(self.ok(self.android.host_invite())["invitation"], encoding="utf-8")
-        self._open(DeliveryRoomInvite.load(path).connection_config())
+        if options.invite_code:
+            self.wait(lambda: self.mobile.get("offer_code"))
+            self.ok(self.android.issue_code())
+            self.wait(lambda: self.mobile.get("invite_code"))
+            invite = resolve_invite_code(self.profile, self.login, self.mobile["invite_code"])
+        else:
+            path = self.root / "B.rover-room"
+            path.write_text(self.ok(self.android.host_invite())["invitation"], encoding="utf-8")
+            invite = DeliveryRoomInvite.load(path)
+        self._open(invite.connection_config())
         self.wait(self._ready)
 
     def test_android_returns_before_windows_guest_or_account_service(self):
@@ -319,6 +332,7 @@ if __name__ == "__main__":
     parser.add_argument("--game", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--render", action="store_true", help="Render the dual trip instead of NullRHI")
+    parser.add_argument("--invite-code", action="store_true", help="Join mobile sessions by code instead of a file")
     options, remaining = parser.parse_known_args()
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     unittest.main(argv=[__file__, *remaining], verbosity=2)

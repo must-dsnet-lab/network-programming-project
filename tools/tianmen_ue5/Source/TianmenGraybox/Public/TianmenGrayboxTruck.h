@@ -20,6 +20,7 @@ class UTextureRenderTarget2D;
 class UMaterialInterface;
 class UFont;
 struct FTianmenDeliveryDriver;
+struct FTianmenDeliveryMenu;
 struct FTianmenDeliveryOptions;
 struct FTianmenDeliveryFrame;
 struct FTianmenDeliveryFeedback;
@@ -83,6 +84,9 @@ private:
     void ServiceDelivery();
     void ReconnectDelivery();
     void RecoverDelivery();
+    const FTianmenDeliveryMenu* DeliveryMenu() const;
+    bool HandleDeliveryMenuKey(const FKey& Key, EInputEvent Event);
+    void SetDeliveryMenuOpen(bool bOpen);
     void BeginLeaveDelivery();
     void LeaveDelivery();
     void SwitchView();

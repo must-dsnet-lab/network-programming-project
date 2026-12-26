@@ -29,6 +29,8 @@ from rover.desktop.mountain_cargo import cargo_mesh
 from rover.desktop.mountain_coach import coach_faces
 from rover.desktop.mountain_mirrors import MirrorDraw, draw_mirrors, driver_view, windshield_center
 from rover.desktop.mountain_stations import delivery_station_faces, delivery_station_terraces
+from rover.desktop.tianmen_drive_menu import DriveMenu
+from rover.desktop.tianmen_dual_windows import Rect, dual_windows
 
 if TYPE_CHECKING:
     from rover.core.tianmen_scene import TianmenScene, TianmenTerrain
@@ -162,6 +164,51 @@ def _movement_status(truck: TruckState) -> str:
     if truck.speed_mps == 0:
         return "已停稳"
     return "倒车中" if truck.reversing else "行驶中"
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryLinks:
+    """Connection state takes precedence over the last vehicle poses in the HUD."""
+
+    control_alert: str = ""
+    peer: str = ""
+    paused: bool = False
+
+    def partner(self, sim: MountainTrafficSimulation, seat: TruckId) -> str:
+        other = "B" if seat == "A" else "A"
+        vehicle = sim.vehicle(other)
+        label = f"{other} 车"
+        finished = sim.delivery_result is not None
+        if not finished:
+            if self.control_alert:
+                return "暂无数据"
+            if self.peer == "offline":
+                return label + "已断线"
+            if self.peer == "protected":
+                return label + "控制中断"
+            if self.peer == "left":
+                return label + "已退出"
+            if self.peer == "waiting":
+                return label + "未入场"
+        if not finished and sim.ai_truck == other:
+            label += " AI 驾驶"
+        elif vehicle.cargo_serviced:
+            return label + "已" + _STATIONS[other][1]
+        else:
+            label += "已驻车" if vehicle.parking_brake else "行驶中" if vehicle.truck.speed_mps > 0 else "已停稳"
+        if finished or self.paused or vehicle.cargo_serviced or sim.vehicle(seat).cargo_serviced:
+            return label
+        # Both seats see the same phase, even after one truck passes the end of the bay.
+        if sim.passing_phase is BayPassingPhase.READY_TO_MERGE:
+            if sim.yielding_truck is None:
+                return label
+            return label + (" · 已通过" if sim.yielding_truck == seat else " · 可并线")
+        phase = {
+            BayPassingPhase.WAITING: "待会车", BayPassingPhase.READY_TO_PASS: "准备会车",
+            BayPassingPhase.PASSING: "会车中", BayPassingPhase.COMPLETE: "会车完成",
+            BayPassingPhase.ABORTED: "会车中断",
+        }.get(sim.passing_phase)
+        return f"{label} · {phase}" if phase else label
 
 
 def _dot(first: Point3, second: Point3) -> float:
@@ -1139,7 +1186,9 @@ def _truck_faces(
 
 class MountainWindow(QWidget):
     reset_requested = Signal()
+    pause_requested = Signal()
     closed = Signal()
+    _online_drive = False
 
     def __init__(
         self, simulation: MountainSimulation | MountainTrafficSimulation, *, animate: bool = True,
@@ -1154,6 +1203,7 @@ class MountainWindow(QWidget):
         self._pressed: set[int] = set()
         self._steering_tick_ns: int | None = None
         self._shared_clock = local_truck is not None
+        self._pause_dialog: DriveMenu | None = None
         self._delivery = simulation.delivery if isinstance(simulation, MountainTrafficSimulation) else None
         self._overhead = not self._delivery and (
             (self._is_tianmen and not self._coach)
@@ -1304,7 +1354,7 @@ class MountainWindow(QWidget):
         self.setAccessibleName(f"{name}窗口")
 
     def advance_frame(self) -> None:
-        if self._shared_clock:
+        if self._shared_clock or self.pause_menu_open:
             return
         sim = self.simulation
         dt_s = _FRAME_MS / 1000
@@ -1457,11 +1507,61 @@ class MountainWindow(QWidget):
         sim = self.simulation
         return sim.vehicle(self._followed).truck if isinstance(sim, MountainTrafficSimulation) else sim.truck
 
+    @property
+    def pause_menu_open(self) -> bool:
+        return self._pause_dialog is not None
+
+    def _can_open_pause_menu(self) -> bool:
+        return True
+
+    def dismiss_pause_menu(self) -> None:
+        """Connection recovery and the final result must supersede the menu."""
+        if self._pause_dialog is not None:
+            self._pause_dialog.reject()
+
+    def _request_pause_menu(self) -> None:
+        if self._shared_clock and not self._online_drive:
+            self.pause_requested.emit()
+        else:
+            self._open_pause_menu()
+
+    def _open_pause_menu(self, pair: "_TwoTruckWindows | None" = None) -> None:
+        if self.pause_menu_open or self.simulation.delivery_result is not None or not self._can_open_pause_menu():
+            return
+        windows = pair.windows if pair is not None else (self,)
+        menu = DriveMenu(self, seat=self._local_truck, route=self._delivery.label,
+                         difficulty=self.simulation.difficulty, dual=pair is not None, online=self._online_drive)
+        for window in windows:
+            window._clear_active_input()
+            window._pause_dialog = menu
+
+        def finish(_code: int) -> None:
+            for window in windows:
+                window._pause_dialog = None
+                window._clear_active_input()
+            timer = pair._timer if pair is not None else self._timer
+            if timer is not None:
+                timer.reset_clock()
+            menu.deleteLater()
+            if menu.action == "leave":
+                # Closing a LAN window routes the request through the existing room handshake.
+                for window in windows:
+                    window.close()
+            elif menu.action == "retry" and not self._online_drive:
+                (pair if pair is not None else self).reset()
+
+        menu.finished.connect(finish)
+        menu.show()
+
     def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.WindowDeactivate:
             self._clear_active_input()
         elif event.type() == QEvent.Type.UngrabMouse:
             self._end_pointer_drag()
+        elif event.type() == QEvent.Type.KeyPress and self.pause_menu_open:
+            # A queued key on either desk must not start driving or reset a paused round.
+            event.accept()
+            return True
         # QWidget reserves Tab for focus traversal before short-cut key handling.
         if (
             event.type() == QEvent.Type.KeyPress and isinstance(event, QKeyEvent)
@@ -1481,7 +1581,10 @@ class MountainWindow(QWidget):
             super().keyPressEvent(event)
             return
         key = event.key()
-        if key in _DRIVE_KEYS:
+        if key == Qt.Key.Key_Escape and self._delivery is not None:
+            if not event.isAutoRepeat():
+                self._request_pause_menu()
+        elif key in _DRIVE_KEYS:
             if not event.isAutoRepeat():
                 if key in _STEER_KEYS and self._is_tianmen and not self._coach:
                     self._apply_timed_steering(monotonic_ns())
@@ -1537,7 +1640,11 @@ class MountainWindow(QWidget):
         elif key == Qt.Key.Key_R:
             result_pending = self._delivery is not None and self.simulation.delivery_result is not None
             if not event.isAutoRepeat() and not result_pending:
-                if self._shared_clock:
+                if self._delivery is not None and not self._online_drive:
+                    self._request_pause_menu()
+                    if self._pause_dialog is not None:
+                        self._pause_dialog.ask_restart()
+                elif self._shared_clock:
                     self.reset_requested.emit()
                 else:
                     self.reset()
@@ -1630,6 +1737,7 @@ class MountainWindow(QWidget):
         super().focusOutEvent(event)
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self.dismiss_pause_menu()
         if self._timer is not None:
             self._timer.stop()
         if self._shared_clock and isinstance(self.simulation, MountainTrafficSimulation):
@@ -1783,7 +1891,7 @@ class MountainWindow(QWidget):
             x_axis, y_axis = zip(*projected)
             left, right = min(x_axis), max(x_axis)
             bottom, top = min(y_axis), max(y_axis)
-            content_top, content_bottom = 104.0, self.height() - 102.0
+            content_top, content_bottom = 104.0*self._hud_scale(), self.height() - 102.0*self._hud_scale()
             camera.focal_length = self._overview_zoom * min(
                 0.80 * self.width() / max(0.05, right - left),
                 (content_bottom - content_top) / max(0.05, top - bottom),
@@ -2003,9 +2111,18 @@ class MountainWindow(QWidget):
             draw_mirrors(painter, self.width(), self.height(), sim.road, truck, mirror_faces, _Camera,
                          coach=self._coach, draw_scene=draw_mirror)
         if isinstance(sim, MountainTrafficSimulation):
+            # Compact dual windows still need all three panels and the key strip.
+            # Keep the scene, mirrors and wheel hit testing in real widget coordinates.
+            scale = self._hud_scale()
+            painter.save()
+            painter.scale(scale, scale)
             self._draw_traffic_hud(painter, sim)
+            painter.restore()
         else:
             self._draw_hud(painter, sim)
+
+    def _hud_scale(self) -> float:
+        return min(1.0, self.width()/760, self.height()/480) if self._shared_clock else 1.0
 
     def _draw_backdrop(self, painter: QPainter) -> None:
         if self._overhead:
@@ -2051,7 +2168,7 @@ class MountainWindow(QWidget):
             self._draw_transport_hud(painter, sim)
             return
 
-        width = self.width()
+        width = self.width()/self._hud_scale()
         muted, amber = "#a7bab5", "#f5c87f"
         for truck_id, color in _TRAFFIC_COLORS.items():
             vehicle = sim.vehicle(truck_id)
@@ -2107,7 +2224,8 @@ class MountainWindow(QWidget):
         self._draw_traffic_controls(painter, sim)
 
     def _draw_traffic_controls(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
-        width, height = self.width(), self.height()
+        scale = self._hud_scale()
+        width, height = self.width()/scale, self.height()/scale
         self._panel(painter, QRectF(22, height - 80, width - 44, 58))
         self._text(painter, 39, height - 63, f"{self._local_truck}   {self._pedal_hint()}", 12,
                    _TRAFFIC_COLORS[self._local_truck], bold=True)
@@ -2119,10 +2237,18 @@ class MountainWindow(QWidget):
             keys = "H 换班   T 辅助掉头" if self._local_truck == "A" else "T 辅助掉头"
             self._text(painter, width - 176, height - 63, keys, 12, "#f5c87f")
 
-        self._draw_view_keys(painter, ("Tab  切换视角", "F  驾驶室", "V  切换俯视", "C  镜头回正", "R  重开"))
+        labels = ("Tab  切换视角", "F  驾驶室", "V  切换俯视", "C  镜头回正")
+        if not self._online_drive:
+            labels += ("R  重开",)
+        if self._delivery is not None:
+            labels += ("Esc  菜单",)
+        self._draw_view_keys(painter, labels)
+
+    def _delivery_links(self) -> DeliveryLinks:
+        return DeliveryLinks()
 
     def _draw_transport_hud(self, painter: QPainter, sim: MountainTrafficSimulation) -> None:
-        width = self.width()
+        width = self.width()/self._hud_scale()
         muted, amber, green = "#a7bab5", "#f5c87f", "#a8d6be"
         truck_id = self._local_truck
         vehicle = sim.vehicle(truck_id)
@@ -2130,24 +2256,36 @@ class MountainWindow(QWidget):
         destination = sim.destination_status(truck_id)
         uphill = sim.is_uphill(truck_id)
         station = _STATIONS["A" if uphill else "B"][0]
-        if self._delivery and not uphill:
-            station = self._delivery.start_label
+        if self._delivery:
+            station = "山顶工程站" if uphill else self._delivery.start_label
         half_length = truck.dimensions.length_m / 2
         beyond_bay = (truck.s_m - half_length > sim.road.bay_end_m if uphill
                       else truck.s_m + half_length < sim.road.bay_start_m)
         phase = None if beyond_bay else sim.passing_phase
 
+        links = self._delivery_links()
+        alert = links.control_alert
+        cargo = "重载" if vehicle.loaded else "空载"
+        if self._delivery:
+            cargo = "已" + _STATIONS[truck_id][1] if vehicle.cargo_serviced else "满载" if vehicle.loaded else "空载"
         self._panel(painter, QRectF(22, 22, 190, 144))
         self._text(painter, 38, 49, f"本车 {truck_id}", 19, _TRAFFIC_COLORS[truck_id], bold=True)
-        self._text(painter, 151, 49, "重载" if vehicle.loaded else "空载", 13, muted)
-        self._text(painter, 38, 100, f"{truck.speed_mps * 3.6:04.1f}", 35, bold=True)
+        self._text(painter, 151, 49, "离线" if alert else cargo, 13, muted)
+        self._text(painter, 38, 100, "—" if alert else f"{truck.speed_mps * 3.6:04.1f}", 35, bold=True)
         self._text(painter, 132, 99, "km/h", 11, muted)
         impact = vehicle.impact.contact if vehicle.impact is not None else None
         contact = vehicle.collision or ("fall" if vehicle.fall is not None else impact)
-        motion = (_COLLISIONS.get(contact, "发生碰撞") if contact
-                  else "驻车制动" if vehicle.parking_brake else _movement_status(truck))
-        self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or contact else muted)
-        self._text(painter, 125, 138, f"{truck.s_m:.1f} m", 12, muted)
+        if alert:
+            self._text(painter, 38, 138, alert, 13, "#ff9f81", bold=True)
+        else:
+            if contact:
+                motion = _COLLISIONS.get(contact, "发生碰撞")
+            elif self._delivery:
+                motion = "P 驻车" if vehicle.parking_brake else "R 倒车" if truck.reversing else "D 前进"
+            else:
+                motion = "驻车制动" if vehicle.parking_brake else _movement_status(truck)
+            self._text(painter, 38, 138, motion, 13, amber if vehicle.parking_brake or contact else muted)
+            self._text(painter, 125, 138, f"{truck.s_m:.1f} m", 12, muted)
 
         left = width / 2 - 148
         self._panel(painter, QRectF(left, 22, 296, 144))
@@ -2163,7 +2301,7 @@ class MountainWindow(QWidget):
             remaining = destination.remaining_m
             gap = "<0.1 m" if remaining < 0.1 else f"{remaining:.1f} m"
             distance = f"整车还差 {gap}"
-        self._text(painter, left + 16, 72, f"{station} · {distance}", 13)
+        self._text(painter, left + 16, 72, station if alert else f"{station} · {distance}", 13)
         action, detail = self._transport_guidance(sim, vehicle, destination, phase)
         complete = action in ("首程完成", "整轮完成", "到站待卸", "运输完成", "已卸货", "已装货")
         self._text(painter, left + 16, 111, action, 20, green if complete else amber, bold=True)
@@ -2173,7 +2311,7 @@ class MountainWindow(QWidget):
         right = width - 212
         self._panel(painter, QRectF(right, 22, 190, 144))
         if self._delivery:
-            self._draw_delivery_progress(painter, sim, right, phase)
+            self._draw_delivery_progress(painter, sim, right, links)
             self._draw_traffic_controls(painter, sim)
             return
         header, progress = self._transport_progress(sim)
@@ -2189,8 +2327,13 @@ class MountainWindow(QWidget):
         self._draw_traffic_controls(painter, sim)
 
     def _draw_delivery_progress(
-        self, painter: QPainter, sim: MountainTrafficSimulation, left: float, phase: BayPassingPhase | None,
+        self, painter: QPainter, sim: MountainTrafficSimulation, left: float, links: DeliveryLinks,
     ) -> None:
+        partner = links.partner(sim, self._local_truck)
+        if links.control_alert:
+            self._text(painter, left + 16, 48, "队友", 15, bold=True)
+            self._text(painter, left + 16, 88, partner, 13, "#a7bab5")
+            return
         self._text(painter, left + 16, 48, f"{self._delivery.label}进度", 15, bold=True)
         self._text(painter, left + 128, 48, "耐久", 12, "#a7bab5")
         for index, (seat, (_, cargo_action, _)) in enumerate(_STATIONS.items()):
@@ -2204,15 +2347,13 @@ class MountainWindow(QWidget):
             color = "#d89780" if health <= 25 else _TRAFFIC_COLORS[seat]
             action = f"已{cargo_action}" if vehicle.cargo_serviced else cargo_action
             self._text(painter, left + 16, y, f"{status} {seat} {action}{who}", 12, color)
-            self._text(painter, left + 128, y, f"{health:.0f}%", 12, color)
+            self._text(painter, left + 128, y, "100%" if health == 100 else f"{health:.1f}%", 12, color)
             track = QRectF(left + 16, y + 5, 158, 5)
             painter.fillRect(track, QColor("#38494a"))
             painter.fillRect(QRectF(track.left(), track.top(), track.width() * health / 100, track.height()), QColor(color))
-        if phase is not None and not sim.transport_complete and not sim.vehicle(self._local_truck).cargo_serviced:
-            status = _BAY_GUIDANCE[phase][0]
-            if phase is BayPassingPhase.WAITING and sim.yielding_truck is not None:
-                status = f"{sim.yielding_truck} 车先入湾"
-            self._text(painter, left + 16, 141, f"会车湾 · {status}", 12, "#a7bab5")
+        warning = links.peer in ("offline", "protected")
+        self._text(painter, left + 16, 141, partner, 12,
+                   "#ff9f81" if warning else "#a8d6be", bold=warning)
 
     def _transport_progress(self, sim: MountainTrafficSimulation) -> tuple[str, tuple[tuple[str, bool], ...]]:
         a, b = sim.vehicle("A"), sim.vehicle("B")
@@ -2329,6 +2470,8 @@ class MountainWindow(QWidget):
         seat = self._local_truck
         peer = "B" if seat == "A" else "A"
         action = _STATIONS[seat][1]
+        if sim.delivery_result is not None and sim.delivery_result.reason == "both_left":
+            return "运输失败", "两名驾驶员均已退出房间"
         if sim.transport_complete:
             return "运输完成", "A 已卸货，B 已回站装货"
         for truck_id in _STATIONS:
@@ -2371,9 +2514,10 @@ class MountainWindow(QWidget):
         return depart, "整车进站后停稳并驻车"
 
     def _draw_view_keys(self, painter: QPainter, labels: tuple[str, ...]) -> None:
+        scale = self._hud_scale()
         for index, label in enumerate(labels):
-            x = 39 + index * (self.width() - 75) / len(labels)
-            self._text(painter, x, self.height() - 31, label, 12, "#f5c87f")
+            x = 39 + index * (self.width()/scale - 75) / len(labels)
+            self._text(painter, x, self.height()/scale - 31, label, 12, "#f5c87f")
 
     def _draw_hud(self, painter: QPainter, sim: MountainSimulation) -> None:
         width, height = self.width(), self.height()
@@ -2453,38 +2597,36 @@ class _TwoTruckWindows(QObject):
         )
         for window in self.windows:
             window.reset_requested.connect(self.reset)
-        self._arrange()
+            window.pause_requested.connect(self._pause)
         focused, peer = self.windows if focus_truck == "A" else self.windows[::-1]
         for window in (peer, focused):
+            window.setScreen(QApplication.primaryScreen())
             window.show()
+        self._arrange()
         focused.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         self._timer = _FrameTimer(self)
         self._timer.frame_due.connect(self.advance_frame)
         if animate:
             self._timer.start_frames()
 
+    def _pause(self) -> None:
+        self.sender()._open_pause_menu(self)
+
     def _arrange(self) -> None:
-        a, b = self.windows
-        screen = a.screen().availableGeometry()
-        height = min(a.height(), max(a.minimumHeight(), screen.height() - 80))
-        gap = 22
-        side_by_side = (screen.width() - gap - 24) // 2
-        if side_by_side >= a.minimumWidth():
-            width = min(a.width(), side_by_side)
-            left = screen.left() + (screen.width() - 2 * width - gap) // 2
-            top = screen.top() + (screen.height() - height) // 2
-            a.move(left, top)
-            b.move(left + width + gap, top)
-        else:
-            width = min(a.width(), max(a.minimumWidth(), screen.width() - 68))
-            # Keep both titles reachable when the desktop cannot fit two views side by side.
-            a.move(screen.left() + 52, screen.top() + 44)
-            b.move(screen.left() + 10, screen.top() + 8)
-        for window in self.windows:
-            window.resize(width, height)
+        # Qt reports logical pixels, including decorations only after the first show().
+        screen = QApplication.primaryScreen().availableGeometry()
+        margins = self.windows[0].windowHandle().frameMargins()
+        frame = margins.left(), margins.top(), margins.right(), margins.bottom()
+        plans = dual_windows(Rect(*screen.getRect()), frame, max_width=1080)
+        for window, plan in zip(self.windows, plans):
+            window.setMinimumSize(min(760, plan.client.width), min(480, plan.client.height))
+            window.resize(plan.client.width, plan.client.height)
+            window.move(plan.outer.x, plan.outer.y)
 
     def advance_frame(self) -> None:
         a, b = self.windows
+        if a.pause_menu_open:
+            return
         if not (a.isVisible() or b.isVisible()):
             self._timer.stop()
             return

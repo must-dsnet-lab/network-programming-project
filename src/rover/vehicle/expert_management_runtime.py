@@ -19,6 +19,7 @@ from rover.protocol.expert_management_codec import (
     decode_expert_management,
     encode_expert_management,
 )
+from rover.protocol.tianmen_accounts import is_seat_ticket_value
 from rover.transport.parallel_tls_server import parallel_tls_server
 from rover.transport.tcp_transport import iter_records, send_record
 from rover.vehicle.control_authority import AuthorityPhase, ControlAuthority, ControlSession
@@ -52,6 +53,7 @@ class ExpertManagementRuntime:
         control_blocked: Callable[[], bool | str] | None = None,
         authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
         claim_account_seat: Callable[[str], bool] | None = None,
+        redeem_guest_invite: Callable[[str], str | None] | None = None,
     ):
         self.address: tuple[str, int]
         self._trusted = trusted
@@ -60,6 +62,7 @@ class ExpertManagementRuntime:
         self._control_blocked = control_blocked
         self._authenticate_account_ticket = authenticate_account_ticket
         self._claim_account_seat = claim_account_seat
+        self._redeem_guest_invite = redeem_guest_invite
         self._operation_timeout_s = operation_timeout_s
         capacity = PRODUCT_SESSION_LIMIT + 2 if accounts is not None else 2
         self._pending: Queue[tuple[_Operation, Future[_Reply], float]] = Queue(maxsize=capacity)
@@ -424,6 +427,21 @@ class ExpertManagementRuntime:
             return
         request = decode_expert_management(payload)
         last_request_id = request["request_id"]
+        if request["type"] == "redeem_tianmen_invite" and self._redeem_guest_invite is not None:
+            # One exchange per connection. The driver must still authenticate on a fresh socket.
+            grant = request.get("grant")
+            issued = None
+            if request.keys() == {"version", "type", "request_id", "grant"} and is_seat_ticket_value(grant):
+                try:
+                    issued = self._redeem_guest_invite(grant)
+                except Exception:
+                    # Keep both the grant and any account service failure off the wire and logs.
+                    issued = None
+            if isinstance(issued, str) and issued.strip() and len(issued) <= 256:
+                send_reply(last_request_id, ("tianmen_invite_result", {"ok": True, "credential": issued}))
+            else:
+                send_reply(last_request_id, ("tianmen_invite_result", {"ok": False}))
+            return
         client_id, credential = request.get("client_id"), request.get("credential")
         if request["type"] == "register_account":
             reason = self._register_account(request, client_id, credential)
@@ -527,6 +545,7 @@ def expert_management_listener(
     control_blocked: Callable[[], bool | str] | None = None,
     authenticate_account_ticket: Callable[[str, str], str | None] | None = None,
     claim_account_seat: Callable[[str], bool] | None = None,
+    redeem_guest_invite: Callable[[str], str | None] | None = None,
     reuse_address: bool = False,
 ) -> Iterator[ExpertManagementRuntime]:
     if not isfinite(operation_timeout_s) or operation_timeout_s <= 0:
@@ -535,6 +554,7 @@ def expert_management_listener(
         trusted_credentials, operation_timeout_s, accounts=accounts, session_handlers=session_handlers,
         control_blocked=control_blocked,
         authenticate_account_ticket=authenticate_account_ticket, claim_account_seat=claim_account_seat,
+        redeem_guest_invite=redeem_guest_invite,
     )
     options = {"max_connections": PRODUCT_SESSION_LIMIT + 2} if accounts is not None else {}
     with parallel_tls_server(

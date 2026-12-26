@@ -2,266 +2,300 @@ package org.rover.tianmen.preflight;
 
 import android.content.Context;
 import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.DashPathEffect;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
-import android.view.View;
+import android.graphics.Shader;
+import android.opengl.GLSurfaceView;
+import android.view.MotionEvent;
+import android.widget.FrameLayout;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.util.ArrayList;
-import java.util.List;
+import javax.microedition.khronos.egl.EGL10;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
 
-/** A vehicle-following view of the road geometry used by the room simulation. */
-public final class DriveMap extends View {
-    private static final int BACKGROUND = Color.rgb(16, 28, 31);
-    private static final int PAVEMENT = Color.rgb(60, 76, 80);
-    private static final int EDGE = Color.rgb(231, 233, 214);
-    private static final int STATION = Color.rgb(56, 104, 92);
-    private static final int BAY = Color.rgb(99, 85, 60);
-    private static final int CENTER_LINE = Color.rgb(197, 180, 135);
-    private static final int TRUCK_A = Color.rgb(238, 183, 91);
-    private static final int TRUCK_B = Color.rgb(117, 214, 205);
-    private static final double NEAR_STATION_RANGE_M = 85.0;
+import static java.lang.Math.*;
 
+/** Each pane owns its camera, gestures and GL surface. The driver's seat never changes on inspection. */
+public final class DriveMap extends FrameLayout {
+    private final DriveRenderer renderer = new DriveRenderer(this::postInvalidateOnAnimation);
+    private final GLSurfaceView surface;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path path = new Path();
-    private final DashPathEffect centerDash;
-    private final List<double[]> points = new ArrayList<>();
-    private JSONObject room;
-    private double startM;
-    private double endM;
-    private double bayStartM;
-    private double bayEndM;
-    private double stationHalfLengthM;
-    private double originX;
-    private double originY;
-    private double heading;
-    private double sinHeading;
-    private double cosHeading;
-    private float centerX;
-    private float centerY;
-    private float scale;
+    private final Path dash = new Path();
+    private LinearGradient trim;
+    private int seat;
+    private boolean seatFixed, lookingAtPeer, paused;
+    private float lastX, lastY, distance, angle;
+    private double savedYaw, savedPitch, savedZoom;
 
     public DriveMap(Context context) {
         super(context);
-        centerDash = new DashPathEffect(new float[]{dp(7), dp(9)}, 0);
+        surface = new GLSurfaceView(context);
+        surface.setEGLContextClientVersion(2);
+        surface.setEGLConfigChooser(DriveMap::chooseSurface);
+        surface.setRenderer(renderer);
+        surface.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        addView(surface, new LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.MATCH_PARENT));
+        home();
     }
 
-    public void setRoad(JSONObject road) {
-        points.clear();
-        if (road != null) {
-            startM = road.optDouble("start_m", Double.NaN);
-            endM = road.optDouble("end_m", Double.NaN);
-            bayStartM = road.optDouble("bay_start_m", Double.NaN);
-            bayEndM = road.optDouble("bay_end_m", Double.NaN);
-            stationHalfLengthM = road.optDouble("station_half_length_m", 14.0);
-            JSONArray rows = road.optJSONArray("points");
-            if (rows != null) {
-                for (int index = 0; index < rows.length(); index++) {
-                    JSONArray source = rows.optJSONArray(index);
-                    if (source == null || source.length() < 8) {
-                        continue;
-                    }
-                    double[] point = new double[8];
-                    for (int component = 0; component < point.length; component++) {
-                        point[component] = source.optDouble(component, Double.NaN);
-                    }
-                    if (validPoint(point)) {
-                        points.add(point);
-                    }
-                }
+    // Keep a 16-bit depth fallback for older devices. Never require multisampling.
+    private static EGLConfig chooseSurface(EGL10 egl, EGLDisplay display) {
+        int[] count=new int[1];
+        EGLConfig[] result=new EGLConfig[1];
+        for (int depth:new int[]{24,16}) {
+            for (int samples:new int[]{2,0}) {
+                int[] attributes={
+                        EGL10.EGL_RENDERABLE_TYPE,4, // OpenGL ES 2
+                        EGL10.EGL_RED_SIZE,8, EGL10.EGL_GREEN_SIZE,8, EGL10.EGL_BLUE_SIZE,8,
+                        EGL10.EGL_SURFACE_TYPE,EGL10.EGL_WINDOW_BIT, EGL10.EGL_DEPTH_SIZE,depth,
+                        EGL10.EGL_SAMPLES,samples, EGL10.EGL_NONE};
+                if (egl.eglChooseConfig(display,attributes,result,1,count) && count[0]>0) return result[0];
             }
         }
+        throw new IllegalStateException("没有适用的 OpenGL ES 2 深度缓冲区");
+    }
+
+    @Override protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (surface == null) return;
+        if (visibility != VISIBLE && !paused) {
+            paused = true;
+            surface.onPause();
+        } else if (visibility == VISIBLE && paused) {
+            paused = false;
+            surface.onResume();
+            refresh();
+        }
+    }
+
+    private void refresh() {
+        if (!paused) surface.requestRender();
         invalidate();
+    }
+
+    /** Physical pixels covered by this pane's HUD, rail and pedals on each edge. */
+    public void setMapInsets(int left, int top, int right, int bottom) {
+        int[] old=renderer.mapInsets;
+        if (old[0]==left && old[1]==top && old[2]==right && old[3]==bottom) return;
+        renderer.mapInsets=new int[]{left,top,right,bottom};
+        refresh();
+    }
+
+    public void setRoad(JSONObject next) {
+        if (renderer.road == next) return;
+        renderer.road = next;
+        if (next == null) {
+            renderer.vehicles = null;
+            renderer.cab = renderer.overview = lookingAtPeer = false;
+            home();
+        }
+        refresh();
+    }
+
+    public void setSeat(String id) {
+        seatFixed = true;
+        seat = "B".equals(id) ? 1 : 0;
+        renderer.watched = seat;
+        lookingAtPeer = false;
+        renderer.overview = false;
+        refresh();
+    }
+
+    private static boolean unchanged(JSONObject next, JSONObject previous, String id) {
+        JSONObject a = next.optJSONObject(id), b = previous.optJSONObject(id);
+        if (a == null || b == null || a.optBoolean("loaded") != b.optBoolean("loaded")) return false;
+        JSONObject p=a.optJSONObject("truck"), q=b.optJSONObject("truck");
+        return p != null && q != null
+                && p.optDouble("x_m")==q.optDouble("x_m") && p.optDouble("y_m")==q.optDouble("y_m")
+                && p.optDouble("z_m")==q.optDouble("z_m") && p.optDouble("s_m")==q.optDouble("s_m")
+                && p.optDouble("pitch_rad")==q.optDouble("pitch_rad")
+                && p.optDouble("heading_rad")==q.optDouble("heading_rad");
     }
 
     public void setSnapshot(JSONObject session) {
-        room = session;
-        invalidate();
+        if (!seatFixed && session != null) seat = "B".equals(session.optString("seat")) ? 1 : 0;
+        renderer.watched = lookingAtPeer ? 1 - seat : seat;
+        JSONObject view = session == null ? null : session.optJSONObject("view");
+        JSONObject state = view == null ? null : view.optJSONObject("state");
+        JSONObject pair = state == null ? null : state.optJSONObject("vehicles");
+        JSONObject previous = renderer.vehicles;
+        if (seatFixed && pair != null && previous != null && unchanged(pair, previous, "A")
+                && unchanged(pair, previous, "B")) return;
+        renderer.vehicles = pair;
+        refresh();
     }
 
-    @Override
-    protected void onDraw(Canvas canvas) {
-        super.onDraw(canvas);
-        canvas.drawColor(BACKGROUND);
-        String seat = room == null ? "" : room.optString("seat");
-        JSONObject snapshot = room == null ? null : room.optJSONObject("view");
-        JSONObject state = snapshot == null ? null : snapshot.optJSONObject("state");
-        JSONObject vehicles = state == null ? null : state.optJSONObject("vehicles");
-        JSONObject own = truck(vehicles, seat);
-        if (own == null || points.size() < 2) {
-            paint.setColor(EDGE);
-            paint.setTextSize(dp(14));
-            paint.setTextAlign(Paint.Align.CENTER);
-            canvas.drawText("正在核对本局的账号和驾驶位…", getWidth() / 2f, getHeight() / 2f, paint);
-            return;
-        }
-        originX = own.optDouble("x_m");
-        originY = own.optDouble("y_m");
-        heading = own.optDouble("heading_rad");
-        double station = own.optDouble("s_m");
-        if (!Double.isFinite(originX) || !Double.isFinite(originY) || !Double.isFinite(heading)
-                || !Double.isFinite(station)) {
-            return;
-        }
-        sinHeading = Math.sin(heading);
-        cosHeading = Math.cos(heading);
-        centerX = getWidth() / 2f;
-        centerY = getHeight() * 0.64f;
-        scale = Math.min(getHeight() / 34f, getWidth() / 22f);
-        int first = 0;
-        int end = points.size();
-        while (first + 1 < end && points.get(first + 1)[3] < station - NEAR_STATION_RANGE_M) {
-            first++;
-        }
-        while (end - 2 > first && points.get(end - 2)[3] > station + NEAR_STATION_RANGE_M) {
-            end--;
-        }
-        drawRoad(canvas, first, end);
-        String otherSeat = "A".equals(seat) ? "B" : "A";
-        JSONObject other = truck(vehicles, otherSeat);
-        if (other != null && Math.abs(other.optDouble("s_m") - station) <= NEAR_STATION_RANGE_M) {
-            drawTruck(canvas, other, otherSeat, false);
-        }
-        drawTruck(canvas, own, seat, true);
-        drawScale(canvas);
+    public String viewLabel() {
+        if (renderer.overview) return "全图";
+        return (renderer.cab ? "驾驶室 " : "跟车 ") + (renderer.watched == 0 ? "A" : "B");
     }
 
-    private void drawRoad(Canvas canvas, int first, int end) {
-        path.reset();
-        for (int i = first; i < end; i++) {
-            addPoint(points.get(i), 4, i == first);
-        }
-        for (int i = end - 1; i >= first; i--) {
-            addPoint(points.get(i), 6, false);
-        }
-        path.close();
-        fill(canvas, PAVEMENT);
-        for (int i = first; i + 1 < end; i++) {
-            double[] near = points.get(i);
-            double[] far = points.get(i + 1);
-            double middleM = (near[3] + far[3]) / 2;
-            boolean inStation = Math.abs(middleM - startM) <= stationHalfLengthM
-                    || Math.abs(middleM - endM) <= stationHalfLengthM;
-            if (inStation || (middleM >= bayStartM && middleM <= bayEndM)) {
-                boolean bay = !inStation;
-                path.reset();
-                addPoint(near, bay ? 0 : 4, true);
-                addPoint(far, bay ? 0 : 4, false);
-                addPoint(far, 6, false);
-                addPoint(near, 6, false);
-                path.close();
-                fill(canvas, bay ? BAY : STATION);
-            }
-        }
-        contour(canvas, first, end, 4, EDGE, null);
-        contour(canvas, first, end, 6, EDGE, null);
-        contour(canvas, first, end, 0, CENTER_LINE, centerDash);
+    private void home() {
+        renderer.panX = renderer.panY = 0;
+        renderer.zoom = 1;
+        renderer.yaw = 0;
+        renderer.pitch = renderer.overview ? DriveRenderer.MAP_PITCH : renderer.cab ? 0 : atan2(5.4,hypot(15.5,1.45));
     }
 
-    private void contour(Canvas canvas, int first, int end, int edge, int color, DashPathEffect dash) {
-        path.reset();
-        for (int i = first; i < end; i++) {
-            addPoint(points.get(i), edge, i == first);
-        }
-        paint.setColor(color);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeJoin(Paint.Join.ROUND);
-        paint.setStrokeWidth(dp(1.1f));
-        paint.setPathEffect(dash);
-        canvas.drawPath(path, paint);
-        paint.setPathEffect(null);
-        paint.setStyle(Paint.Style.FILL);
+    public void cycleView() {
+        renderer.overview = false;
+        renderer.cab = !renderer.cab;
+        home();
+        refresh();
     }
 
-    private void drawTruck(Canvas canvas, JSONObject truck, String seat, boolean own) {
-        JSONObject dimensions = truck.optJSONObject("dimensions");
-        double x = truck.optDouble("x_m");
-        double y = truck.optDouble("y_m");
-        double orientation = truck.optDouble("heading_rad");
-        double width = dimensions == null ? 0.0 : dimensions.optDouble("width_m");
-        double length = dimensions == null ? 0.0 : dimensions.optDouble("length_m");
-        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(orientation)
-                || !(width > 0.0 && length > 0.0)) {
-            return;
-        }
-        float halfWidth = (float) width * scale / 2f;
-        float halfLength = (float) length * scale / 2f;
-        canvas.save();
-        canvas.translate(projectX(x, y), projectY(x, y));
-        canvas.rotate((float) Math.toDegrees(heading - orientation));
-        paint.setColor("A".equals(seat) ? TRUCK_A : TRUCK_B);
-        canvas.drawRoundRect(-halfWidth, -halfLength, halfWidth, halfLength, dp(2), dp(2), paint);
-        paint.setColor(BACKGROUND);
-        canvas.drawRect(-halfWidth * 0.76f, -halfLength * 0.78f,
-                halfWidth * 0.76f, -halfLength * 0.46f, paint);
-        if (own) {
-            paint.setColor(EDGE);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(1.1f));
-            canvas.drawRoundRect(-halfWidth, -halfLength, halfWidth, halfLength, dp(2), dp(2), paint);
-            paint.setStyle(Paint.Style.FILL);
-        }
-        paint.setColor(BACKGROUND);
-        paint.setTextAlign(Paint.Align.CENTER);
-        paint.setTextSize(dp(11));
-        canvas.drawText(seat, 0, dp(4), paint);
-        canvas.restore();
-    }
-
-    private void drawScale(Canvas canvas) {
-        paint.setColor(EDGE);
-        paint.setStrokeWidth(dp(1));
-        float left = dp(12);
-        float bottom = getHeight() - dp(12);
-        canvas.drawLine(left, bottom, left + 10 * scale, bottom, paint);
-        paint.setTextAlign(Paint.Align.LEFT);
-        paint.setTextSize(dp(10));
-        canvas.drawText("10 m", left, bottom - dp(4), paint);
-    }
-
-    private void fill(Canvas canvas, int color) {
-        paint.setColor(color);
-        paint.setStyle(Paint.Style.FILL);
-        canvas.drawPath(path, paint);
-    }
-
-    private void addPoint(double[] point, int offset, boolean first) {
-        float x = projectX(point[offset], point[offset + 1]);
-        float y = projectY(point[offset], point[offset + 1]);
-        if (first) {
-            path.moveTo(x, y);
+    public void toggleOverview() {
+        if (!renderer.overview) {
+            savedYaw = renderer.yaw;
+            savedPitch = renderer.pitch;
+            savedZoom = renderer.zoom;
+            renderer.overview = true;
+            home();
         } else {
-            path.lineTo(x, y);
+            renderer.yaw = savedYaw;
+            renderer.pitch = savedPitch;
+            renderer.zoom = savedZoom;
+            renderer.overview = false;
         }
+        refresh();
     }
 
-    private float projectX(double x, double y) {
-        return centerX + (float) ((x - originX) * sinHeading - (y - originY) * cosHeading) * scale;
+    public void resetCamera() {
+        if (!renderer.overview) renderer.cab = false;
+        home();
+        refresh();
     }
 
-    private float projectY(double x, double y) {
-        return centerY - (float) ((x - originX) * cosHeading + (y - originY) * sinHeading) * scale;
+    public void toggleTruck() {
+        lookingAtPeer = !lookingAtPeer;
+        renderer.watched = lookingAtPeer ? 1-seat : seat;
+        renderer.overview = false;
+        home();
+        refresh();
     }
 
-    private static JSONObject truck(JSONObject vehicles, String seat) {
-        JSONObject vehicle = vehicles == null ? null : vehicles.optJSONObject(seat);
-        return vehicle == null ? null : vehicle.optJSONObject("truck");
-    }
-
-    private static boolean validPoint(double[] point) {
-        for (double component : point) {
-            if (!Double.isFinite(component)) {
-                return false;
+    @Override public boolean onTouchEvent(MotionEvent e) {
+        int action = e.getActionMasked();
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (getParent()!=null) getParent().requestDisallowInterceptTouchEvent(false);
+            distance = 0;
+            return true;
+        }
+        if (action == MotionEvent.ACTION_DOWN) getParent().requestDisallowInterceptTouchEvent(true);
+        if (action == MotionEvent.ACTION_POINTER_UP) {
+            int other = e.getActionIndex()==0 ? 1 : 0;
+            lastX=e.getX(other); lastY=e.getY(other); distance=0;
+            return true;
+        }
+        float x=e.getX(), y=e.getY();
+        double sensitivity=PI/max(1,getWidth());
+        if (e.getPointerCount()>=2) {
+            float dx = e.getX(1)-x, dy=e.getY(1)-y;
+            float span=(float)hypot(dx,dy), turn=(float)atan2(dy,dx);
+            x+=dx*.5f; y+=dy*.5f;
+            if (action==MotionEvent.ACTION_MOVE && distance>4 && span>4 && (!renderer.cab || renderer.overview)) {
+                renderer.yaw+=turn-angle;
+                renderer.zoom=clamp(renderer.zoom*span/distance,.5,renderer.overview?24:1.65);
+                renderer.pitch=clamp(renderer.pitch+(y-lastY)*sensitivity,
+                        toRadians(renderer.overview?22:12),toRadians(renderer.overview?85:75));
+            }
+            distance=span;
+            angle=turn;
+        } else if (action == MotionEvent.ACTION_MOVE) {
+            double dx=x-lastX, dy=y-lastY;
+            if (renderer.overview) {
+                double a=renderer.baseMapYaw+renderer.yaw, k=1/(renderer.zoom*renderer.mapPixelsPerSpan);
+                dy/=sin(renderer.pitch);
+                renderer.panX=clamp(renderer.panX+k*(sin(a)*dx-cos(a)*dy),-1,1);
+                renderer.panY=clamp(renderer.panY-k*(cos(a)*dx+sin(a)*dy),-1,1);
+            } else {
+                renderer.yaw+=dx*sensitivity;
+                if (renderer.cab) renderer.yaw=clamp(renderer.yaw,-1.42,1.42);
+                renderer.pitch=clamp(renderer.pitch+dy*sensitivity,
+                        renderer.cab?-.44:toRadians(12),renderer.cab?.44:toRadians(75));
             }
         }
+        lastX=x; lastY=y;
+        refresh();
         return true;
     }
 
-    private float dp(float value) {
-        return value * getResources().getDisplayMetrics().density;
+    private static double clamp(double v,double lo,double hi) {
+        return max(lo,min(hi,v));
+    }
+
+    @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+        super.onSizeChanged(w,h,oldW,oldH);
+        if(h>0) trim=new LinearGradient(0,h*.708f,0,h,0xff394749,0xff111d1f,Shader.TileMode.CLAMP);
+    }
+
+    private void mapPins(Canvas canvas, float[] vp, float w, float h) {
+        float radius = min(w,h)*.025f;
+        for (int i=0;i<2;i++) {
+            String seat = i==0 ? "A" : "B";
+            JSONObject vehicle=renderer.vehicles.optJSONObject(seat);
+            JSONObject t=vehicle==null ? null : vehicle.optJSONObject("truck");
+            if(t==null) continue;
+            double x=t.optDouble("x_m"), y=t.optDouble("y_m"), z=t.optDouble("z_m");
+            double depth=vp[3]*x+vp[7]*y+vp[11]*z+vp[15];
+            if (depth<1) continue;
+            float cx=(float)((1+(vp[0]*x+vp[4]*y+vp[8]*z+vp[12])/depth)*w*.5);
+            float cy=(float)((1-(vp[1]*x+vp[5]*y+vp[9]*z+vp[13])/depth)*h*.5);
+            float top=cy+(i==0 ? -1 : 1)*radius*1.45f;
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xff102125);
+            paint.setStrokeWidth(radius*.2f);
+            canvas.drawLine(cx,cy,cx,top,paint);
+            canvas.drawCircle(cx,top,radius*1.12f,paint);
+            paint.setColor(i==0?0xffffc662:0xff7fd8ca);
+            canvas.drawCircle(cx,top,radius,paint);
+            paint.setTextSize(radius*1.36f);
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(0xff102125);
+            canvas.drawText(seat,cx,top-(paint.ascent()+paint.descent())*.5f,paint);
+        }
+    }
+
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        float w=getWidth(),h=getHeight();
+        if (renderer.vehicles==null || renderer.road==null) {
+            paint.setStyle(Paint.Style.FILL);
+            paint.setTextSize(min(w*.053f,h*.052f));
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setColor(0xffdce6df);
+            canvas.drawText("正在同步道路和车辆…",w*.5f,h*.5f,paint);
+            return;
+        }
+        if (renderer.overview) {
+            if (renderer.mapProjection != null) mapPins(canvas, renderer.mapProjection, w, h);
+            return;
+        }
+        if (!renderer.cab) return;
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0xff202e30);
+        canvas.drawRect(0,0,w,h*.033f,paint);
+        canvas.drawRect(0,0,w*.031f,h,paint);
+        canvas.drawRect(w*.969f,0,w,h,paint);
+        DriveProjection.Frame frame=renderer.frame;
+        if (frame==null) return;
+        dash.reset();
+        dash.moveTo(0,frame.dashY);
+        dash.cubicTo(w*.3f,frame.dashY+.04f*h,w*.72f,frame.dashY+.01f*h,w,frame.dashY-.01f*h);
+        dash.lineTo(w,h); dash.lineTo(0,h); dash.close();
+        paint.setShader(trim);
+        canvas.drawPath(dash,paint);
+        paint.setShader(null);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(max(3,h*.009f));
+        for (int side=-1; side<=1; side+=2) {
+            int left = side>0 ? frame.mirrorLeft : frame.mirrorRight;
+            int right = left + frame.mirrorWidth;
+            canvas.drawRect(left,frame.mirrorTop,right,frame.mirrorBottom,paint);
+            canvas.drawLine(left,frame.mirrorSeam,right,frame.mirrorSeam,paint);
+        }
     }
 }

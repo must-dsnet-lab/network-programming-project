@@ -51,6 +51,22 @@ class SharedDrivingTests(unittest.TestCase):
 
 
 class DualDriveTests(unittest.TestCase):
+    def test_menu_stops_both_clocks_and_suppresses_stale_controls(self):
+        drive = dual._DualDrive("short", "normal")
+        drive.manual(0, {"A": _drive("park"), "B": _drive("park")})
+        drive.manual(.1, {"A": _drive()})
+        frozen = drive.frame()
+        drive.manual(.15, {"A": _drive() | {"menu": True}})
+        drive.manual(2, {"B": _drive("park")})
+        self.assertEqual(drive.frame(), frozen)
+        drive.manual(2.2, {"A": _drive()})
+        self.assertEqual(drive.frame(), frozen)
+        drive.manual(2.3, {"A": _drive()})
+        self.assertGreater(drive.frame()["elapsed_s"], frozen["elapsed_s"])
+        drive.manual(2.4, {"B": _drive("restart") | {"menu": True}})
+        self.assertEqual(drive.frame()["elapsed_s"], 0)
+        self.assertTrue(drive.frame()["a"]["parked"] and drive.frame()["b"]["parked"])
+
     def test_both_seats_share_one_clock_and_focus_changes_park_only_one(self):
         drive = dual._DualDrive("short", "normal")
         self.assertIsNone(drive.sim.ai_truck)
@@ -138,7 +154,9 @@ class _Seat:
 class DualRunnerTests(unittest.TestCase):
     def setUp(self):
         self.a, self.b = _Seat("A"), _Seat("B")
-        self.launch = self.enterContext(patch.object(dual, "UEPeer", side_effect=[self.a, self.b]))
+        self.launch = self.enterContext(patch.object(
+            dual, "UEPeer", side_effect=lambda seat, **options: self.a if seat == "A" else self.b,
+        ))
         self.stop = Event()
 
     def test_short_replay_is_lockstep_and_yields_one_confirmed_result(self):
@@ -160,7 +178,15 @@ class DualRunnerTests(unittest.TestCase):
         for call in self.launch.call_args_list:
             self.assertTrue(call.kwargs["dual"])
             self.assertEqual((call.kwargs["route"], call.kwargs["difficulty"]), ("medium", "hard"))
+        self.assertEqual([call.args[0] for call in self.launch.call_args_list], ["B", "A"])
+
+    def test_selected_window_launches_last_without_exchanging_seats(self):
+        self.b.quit_at = 8
+        with self.assertRaises(ValueError):
+            dual.run_ue_dual(self.stop, focus_truck="AB")
+        self.assertIsNone(dual.run_ue_dual(self.stop, focus_truck="B"))
         self.assertEqual([call.args[0] for call in self.launch.call_args_list], ["A", "B"])
+        self.assertEqual([status for _, status in self.a.frames[:3]], ["waiting"] * 3)
 
     def test_confirmation_required_from_both_renderers_even_if_both_exit_normally(self):
         self.b.confirm = False

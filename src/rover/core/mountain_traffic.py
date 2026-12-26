@@ -882,7 +882,7 @@ class MountainTrafficSimulation:
         )
         for vehicle_id, vehicle, truck, impact in zip(("A", "B"), (a, b), trucks, impacts):
             moving = truck.speed_mps > 0.02 or hypot(impact.rebound_x_mps, impact.rebound_y_mps) > 0.02
-            ended_fall = impact.fall is not None and impact.fall.landed
+            ended_fall = impact.fall is not None and (impact.fall.landed or impact.fall.out_of_bounds)
             collision = vehicle.collision or (impact.contact if ended_fall or not impact.health else None)
             self._vehicles[vehicle_id] = replace(
                 vehicle, truck=truck, impact=impact, collision=collision,

@@ -16,7 +16,8 @@ from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_client import DeliveryLanConfig
 from rover.desktop.mountain_lan_session import DeliveryLanSession
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
-from rover.protocol.tianmen_accounts import TianmenAccountError
+from rover.protocol.tianmen_accounts import TianmenAccountError, TianmenAccountProfile
+from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from tests.qt_fixture import dispose_widget
 
 
@@ -24,6 +25,14 @@ class TestTianmenAccountUi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        cls.root = Path(cls.enterClassContext(TemporaryDirectory()))
+        cls.ca = (ensure_vehicle_certificate(cls.root / "tls", "127.0.0.1") / "ca.pem").read_text("ascii")
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch("rover.desktop.mountain_lan_session.QStandardPaths.writableLocation",
+                                return_value=str(self.folder)))
+        self.enterContext(patch("rover.desktop.mountain_lan_session.probe_tianmen_account", create=True))
 
     def _session(self, settings=None):
         launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
@@ -50,7 +59,7 @@ class TestTianmenAccountUi(unittest.TestCase):
     def test_logged_in_room_shows_username_and_uses_login_without_password_fields(self):
         from rover.protocol.tianmen_accounts import TianmenLogin
 
-        profile = Mock()
+        profile = TianmenAccountProfile("127.0.0.1", 19476, self.ca)
         session = self._session()
         gate = self._open_login(session, profile)
         self.assertEqual(gate.password.echoMode(), QLineEdit.EchoMode.Password)
@@ -82,7 +91,8 @@ class TestTianmenAccountUi(unittest.TestCase):
         folder = Path(self.enterContext(TemporaryDirectory()))
         ini_file = folder / "settings.ini"
         profile_file = folder / "tianmen-accounts.json"
-        profile = Mock(host="127.0.0.1", port=19476)
+        profile = TianmenAccountProfile("127.0.0.1", 19476, self.ca)
+        profile_file.write_text(profile.to_json(), encoding="utf-8")
         session = self._session(QSettings(str(ini_file), QSettings.Format.IniFormat))
         gate = self._open_login(session, None)
         self.assertIsNone(session.dialog)
@@ -92,17 +102,14 @@ class TestTianmenAccountUi(unittest.TestCase):
         with (
             patch("rover.desktop.mountain_lan_session.QFileDialog.getOpenFileName",
                   return_value=(str(profile_file), "")),
-            patch("rover.desktop.mountain_lan_session.TianmenAccountProfile.load", return_value=profile) as load,
         ):
             gate.profile_button.click()
-            load.assert_called_once_with(profile_file)
-            self.assertIs(gate.profile, profile)
+            self.assertEqual(gate.profile, profile)
             self.assertTrue(gate.login_button.isEnabled())
-            load.reset_mock()
+            profile_file.unlink()
             relaunched = self._session(QSettings(str(ini_file), QSettings.Format.IniFormat))
             next_gate = self._open_login(relaunched, None)
-            load.assert_called_once_with(profile_file)
-        self.assertIs(next_gate.profile, profile)
+        self.assertEqual(next_gate.profile, profile)
         self.assertTrue(next_gate.login_button.isEnabled())
 
     def test_cancel_and_bad_import_keep_gate_disabled_and_do_not_replace_settings(self):
@@ -126,7 +133,7 @@ class TestTianmenAccountUi(unittest.TestCase):
 
     def test_explicit_import_replaces_environment_profile_for_current_process(self):
         initial = Mock(host="127.0.0.1", port=19476)
-        selected = Mock(host="192.168.1.3", port=19476)
+        selected = TianmenAccountProfile("192.168.1.3", 19476, self.ca)
         folder = Path(self.enterContext(TemporaryDirectory()))
         profile_file = folder / "tianmen-accounts.json"
         session = self._session()
@@ -144,7 +151,7 @@ class TestTianmenAccountUi(unittest.TestCase):
             self.assertIs(gate.profile, selected)
             session.close(notify=False)
             next_gate = self._open_login(session, initial)
-        self.assertIs(next_gate.profile, selected)
+        self.assertEqual(next_gate.profile, selected)
 
     def test_expired_login_returns_to_login_gate(self):
         from rover.protocol.tianmen_accounts import TianmenLogin

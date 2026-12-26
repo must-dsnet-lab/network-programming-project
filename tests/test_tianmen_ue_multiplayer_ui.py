@@ -97,7 +97,7 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.assertIsNone(self.session.result_dialog)
         self.assertFalse(self.history.exists())
 
-    def _lan(self):
+    def _lan(self, *, immersive=False):
         self.driver = Mock(ready=False, done=Event(), acknowledged=False, error=None)
         self.factory = Mock(return_value=self.driver)
         self.enterContext(patch("rover.desktop.tianmen_ue_lan.DeliveryLanUE", self.factory))
@@ -106,14 +106,21 @@ class TestUEMultiplayerUI(unittest.TestCase):
         self.connect = self.enterContext(patch("rover.desktop.mountain_lan_session.DeliveryLanConnection"))
         self.enterContext(patch("rover.desktop.mountain_lan_session._RemoteWindow.__init__",
                                 side_effect=AssertionError("Unexpected second renderer")))
-        launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        if immersive:
+            from rover.desktop.tianmen_menu import TransportMenu
+            launcher = TransportMenu(DELIVERY_ROUTES, "ue5")
+            self.enterContext(patch.object(launcher.backdrop, "start"))
+            launcher.showFullScreen()
+            launcher._finish_intro()
+        else:
+            launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
         session = DeliveryLanSession(launcher, "software")
         self.addCleanup(dispose_widget, launcher)
         self.addCleanup(session.close, notify=False)
         session._login, session._profile = Mock(username="driver"), Mock()
         session._show_room()
         dialog = session.dialog
-        self.assertEqual(dialog.renderer_input.currentData(), "pyside6")
+        self.assertEqual(dialog.renderer_input.currentData(), "ue5" if immersive else "pyside6")
         dialog.renderer_input.setCurrentIndex(dialog.renderer_input.findData("ue5"))
         self.assertEqual(dialog.renderer_input.currentData(), "ue5")
         self.config = DeliveryLanConfig("127.0.0.1", 19477, "B", None, "test")
@@ -462,6 +469,43 @@ class TestUEMultiplayerUI(unittest.TestCase):
         session._poll()
         self.assertIsNone(session.window)
         self.driver.close.assert_called_once()
+
+    def test_immersive_invite_stays_in_single_fullscreen_until_entering_cab(self):
+        from PySide6.QtWidgets import QPushButton
+        session = self._lan(immersive=True)
+        session._start_connection(self.config, host=Mock(guest_credential="test-only"))
+        session._poll()
+        self.app.processEvents()
+        self.assertTrue(session.launcher.isFullScreen() and session.launcher.isVisible())
+        self.assertIs(session.invite.window(), session.launcher)
+        self.assertFalse(session.window.isVisible())
+        self.assertTrue(session.invite.isVisible())
+        self.driver.start.assert_not_called()
+        session.invite.findChild(QPushButton, "manualToggle").click()
+        self.assertTrue(session.invite.findChild(QLabel, "manualDetails").isVisible())
+        session.invite.findChild(QPushButton, "primary").click()
+        session._poll()
+        self.assertFalse(session.launcher.isVisible() or session.window.isVisible())
+        self.driver.start.assert_called_once()
+        self.driver.ready = True
+        self.driver.done.set()
+        session._poll()
+        session.connection.leave.assert_called_once()
+
+    def test_immersive_guest_has_visible_recovery_only_when_game_launch_fails(self):
+        session = self._lan(immersive=True)
+        session._start_connection(self.config)
+        session._poll()
+        self.assertFalse(session.launcher.isVisible() or session.window.isVisible())
+        self.driver.error = "测试启动失败"
+        self.driver.done.set()
+        session._poll()
+        self.assertTrue(session.window.restart_button.isVisible())
+        self.driver.done.clear()
+        self.driver.error = None
+        session.window.restart_button.click()
+        session._poll()
+        self.assertFalse(session.window.isVisible())
 
     def test_host_invite_gates_arming_and_terminal_result_survives_closing_game(self):
         session = self._lan()

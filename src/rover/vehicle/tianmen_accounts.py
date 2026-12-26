@@ -24,6 +24,7 @@ from rover.transport.parallel_tls_server import parallel_tls_server
 from rover.transport.tcp_transport import iter_records, send_record
 from rover.vehicle.accounts import AccountStore
 from rover.vehicle.managed_tls import ensure_vehicle_certificate
+from rover.vehicle.tianmen_invite_codes import INVITE_REQUESTS, InviteCodes
 from rover.vehicle.tianmen_room_archive import TianmenRoomArchive
 
 
@@ -162,6 +163,7 @@ def tianmen_account_listener(
     tickets = _SeatTickets()
     logins = _LoginSessions()
     archive = TianmenRoomArchive(database_path)
+    invites = InviteCodes(archive)
 
     def serve(tls: socket.socket) -> None:
         record = next(iter_records(tls, record_timeout_s=2.0), None)
@@ -169,7 +171,11 @@ def tianmen_account_listener(
             return
         request = decode_expert_management(record)
         try:
-            if request["type"] == "redeem_tianmen_room_seat_ticket":
+            if request["type"] == "probe_tianmen_account" and request.keys() == _FIELDS:
+                reply = {"ok": True}
+            elif request["type"] in INVITE_REQUESTS:
+                reply = invites.dispatch(request, logins.lookup, tls.getpeername()[0])
+            elif request["type"] == "redeem_tianmen_room_seat_ticket":
                 reply = archive.redeem_for_room(request, tickets.redeem)
             elif request["type"] in _ARCHIVE_REQUESTS:
                 reply = archive.dispatch(request, logins.lookup)

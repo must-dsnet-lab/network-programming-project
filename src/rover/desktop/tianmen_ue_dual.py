@@ -25,6 +25,7 @@ class _DualDrive:
         self._last: float | None = None
         self._debt = 0.0
         self._previous: dict | None = None
+        self.menu_owner: TruckId | None = None
 
     def _controls(self, seat: TruckId) -> MountainDriveInput:
         msg = self._inputs.get(seat)
@@ -36,6 +37,29 @@ class _DualDrive:
         )
 
     def manual(self, now: float, packets: dict[TruckId, dict], *, stale=()) -> None:
+        if self.menu_owner is None:
+            self.menu_owner = next((seat for seat, msg in packets.items()
+                                    if msg.get("menu") and msg["focused"]), None)
+        if self.menu_owner:
+            owner = packets.get(self.menu_owner)
+            if owner is not None and not owner.get("menu"):
+                self.menu_owner = None
+            else:
+                # Drain the other window's input too. A pause must not bank
+                # simulation time or a toggle for either seat.
+                self._inputs.clear()
+                self._last = None
+                if owner and owner["focused"] and owner["action"] == "restart":
+                    self.sim.reset()
+                    self._debt = 0
+                    self._previous = None
+                    self._steer = {seat: 0.0 for seat in _SEATS}
+                for seat in _SEATS:
+                    self._pedals[seat].reset()
+                    if seat in stale or (seat in packets and not packets[seat]["focused"]):
+                        self.sim.halt_and_park(seat)
+                        self._steer[seat] = 0.0
+                return
         # Handle each button once, including frames without a physics step. A
         # silent window keeps its axes only while its last packet is fresh.
         for seat in _SEATS:
@@ -122,20 +146,25 @@ def _run(stop: Event, drive: _DualDrive, peers: dict[TruckId, UEPeer], *, replay
                 drive.manual(monotonic(), packets, stale=stale)
         state = drive.frame()
         for seat in recipients:
-            peers[seat].reply(state, status=status)
+            other_menu = drive.menu_owner is not None and drive.menu_owner != seat
+            peers[seat].reply(state, status="paused" if other_menu else status)
     return None
 
 
 def run_ue_dual(
     stop: Event, *, route: str = "short", difficulty: str = "normal", game: Path | None = None,
-    log_dir: Path | None = None, check: str | None = None,
+    log_dir: Path | None = None, check: str | None = None, focus_truck: TruckId = "A",
 ) -> DeliveryResult | None:
     """Return one settlement only after both UE processes acknowledge it and exit normally."""
     if stop.is_set():
         return None
     if check not in (None, "route", "render"):
         raise ValueError("Unknown dual delivery check")
+    if focus_truck not in _SEATS:
+        raise ValueError("Expected initial window A or B")
     drive = _DualDrive(route, difficulty)
     options = dict(route=route, difficulty=difficulty, game=game, log_dir=log_dir, check=check, dual=True)
-    with UEPeer("A", **options) as a, UEPeer("B", **options) as b:
-        return _run(stop, drive, {"A": a, "B": b}, replay=check is not None)
+    other: TruckId = "B" if focus_truck == "A" else "A"
+    with UEPeer(other, **options) as first, UEPeer(focus_truck, **options) as selected:
+        peers = {other: first, focus_truck: selected}
+        return _run(stop, drive, peers, replay=check is not None)

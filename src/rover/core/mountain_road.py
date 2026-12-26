@@ -8,6 +8,10 @@ import math
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from rover.core.tianmen_surface import TianmenSurface
 
 
 STRAIGHT_WIDTH_M = 4.90
@@ -52,6 +56,17 @@ class RoadBoundary:
     station_m: float
 
 
+@dataclass(frozen=True, slots=True)
+class RoadSupport:
+    kind: Literal["pavement", "shoulder", "terrain", "open"]
+    z_m: float | None
+    station_m: float
+
+    @property
+    def supported(self) -> bool:
+        return self.z_m is not None
+
+
 @dataclass(frozen=True)
 class _CrossSection:
     point: RoadPoint
@@ -83,6 +98,7 @@ class MountainRoad:
     other_bays_m: tuple[tuple[float, float], ...] = ()
     # Only formal deliveries have a matching exported polygonal surface.
     pavement_stations_m: tuple[float, ...] = field(default=(), repr=False)
+    surface: "TianmenSurface | None" = field(default=None, repr=False, compare=False)
     _stations_m: tuple[float, ...] = field(init=False, repr=False)
     _projection_blocks: tuple[tuple[float, float, float, float, tuple[tuple[RoadPoint, RoadPoint], ...]], ...] = field(
         init=False, repr=False,
@@ -186,6 +202,37 @@ class MountainRoad:
         """Return whether the valley-side edge is protected at this station."""
         return not any(start <= s_m <= end for start, end in self.guardrail_gaps_m)
 
+    @property
+    def has_surface_model(self) -> bool:
+        return self.surface is not None
+
+    def terrain_height_at(self, x_m: float, y_m: float) -> float | None:
+        return None if self.surface is None else self.surface.terrain_height_at(x_m, y_m)
+
+    def support_at(self, x_m: float, y_m: float, near_station_m: float) -> RoadSupport:
+        """Query a single wheel against the triangles on the current deck."""
+        if self.surface is None:
+            raise ValueError("This road does not have a surface model")
+        stations, sections = self.pavement_stations_m, self._pavement_sections
+        lo = max(0, bisect_left(stations, near_station_m - _DECK_WINDOW_M) - 1)
+        hi = min(len(sections) - 1, bisect_right(stations, near_station_m + _DECK_WINDOW_M))
+        xy = x_m, y_m
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if sections[mid].longitudinal(xy) >= 0:
+                lo = mid
+            else:
+                hi = mid
+        a, b = sections[lo].longitudinal(xy), sections[hi].longitudinal(xy)
+        fraction = a / (a - b) if a >= 0 > b else float(b >= 0)
+        s = stations[lo] + fraction * (stations[hi] - stations[lo])
+        return self.surface.support_at(lo, x_m, y_m, s)
+
+    def warm_pavement(self) -> None:
+        """Populate both cached properties at load time instead of first movement."""
+        if self.pavement_stations_m:
+            _ = self._pavement_edges
+
     @cached_property
     def _pavement_sections(self) -> tuple[_CrossSection, ...]:
         sections = []
@@ -205,23 +252,33 @@ class MountainRoad:
 
     def pavement_boundary(self, footprint: tuple[_XY, ...], near_station_m: float, *,
                           include_open: bool = False) -> RoadBoundary:
-        """Signed clearance to the actual tapered edges, restricted to the vehicle's deck."""
+        """Check physical obstacles or, with include_open, both raw pavement limits."""
         stations = self.pavement_stations_m
         sections, edges = self._pavement_sections, self._pavement_edges
+        walls = self.surface.left_wall if self.surface is not None and not include_open else None
         lower = max(0, bisect_left(stations, near_station_m - _DECK_WINDOW_M) - 1)
         upper = min(len(sections) - 1, bisect_right(stations, near_station_m + _DECK_WINDOW_M))
         best: tuple[float, _XY, str, _XY, int] | None = None
+        finite_barriers = self.surface if not include_open and len(footprint) == 4 else None
+        hillside: RoadBoundary | None = None
 
         def check(i: int, xy: _XY) -> None:
-            nonlocal best
+            nonlocal best, hillside
             a = sections[i]
             right, left, guarded = edges[i]
             gap = (xy[0] - a.left[0]) * left[0] + (xy[1] - a.left[1]) * left[1]
-            if best is None or gap < best[0]:
-                best = gap, left, "rock_wall", xy, i
+            if walls is None or walls[i]:
+                if (best is None or gap < best[0]) and (
+                        gap >= 0 or finite_barriers is None or finite_barriers.touches_barrier(i, footprint, left=True)):
+                    best = gap, left, "rock_wall", xy, i
+            elif gap < 0 and finite_barriers is not None:
+                bank = finite_barriers.hillside(i, xy, left)
+                if bank is not None and (hillside is None or bank.gap_m < hillside.gap_m):
+                    hillside = bank
             if guarded or include_open:
                 gap = (xy[0] - a.right[0]) * right[0] + (xy[1] - a.right[1]) * right[1]
-                if gap < best[0]:
+                if (best is None or gap < best[0]) and (
+                        gap >= 0 or finite_barriers is None or finite_barriers.touches_barrier(i, footprint, left=False)):
                     best = gap, right, "guardrail", xy, i
 
         strips = []
@@ -248,7 +305,10 @@ class MountainRoad:
                 xy = (start[0] + t * (end[0] - start[0]), start[1] + t * (end[1] - start[1]))
                 check(i - 1, xy)
                 check(i, xy)
-        assert best is not None
+        if hillside is not None and (best is None or hillside.gap_m < best[0]):
+            return hillside
+        if best is None:
+            return RoadBoundary(math.inf, (0.0, 0.0), "open", footprint[0], near_station_m)
         # Locate the impact on the same face used for the normal and clearance.
         gap, normal, kind, xy, i = best
         a, b = sections[i], sections[i + 1]

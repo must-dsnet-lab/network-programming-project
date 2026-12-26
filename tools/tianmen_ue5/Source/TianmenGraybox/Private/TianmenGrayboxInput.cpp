@@ -58,6 +58,10 @@ bool IsSteeringHoldDown(const FViewport& Viewport)
 
 bool ATianmenGrayboxPlayerController::InputKey(const FInputKeyEventArgs& Params)
 {
+    if (ATianmenGrayboxTruck* Truck = Cast<ATianmenGrayboxTruck>(GetPawn()))
+    {
+        if (Truck->HandleDeliveryMenuKey(Params.Key, Params.Event)) { return true; }
+    }
     // Keep normal UE input state for propulsion, camera and scenario keys.
     const bool bEngineHandled = Super::InputKey(Params);
     const KeyboardKey Control = FindControl(Params.Key);

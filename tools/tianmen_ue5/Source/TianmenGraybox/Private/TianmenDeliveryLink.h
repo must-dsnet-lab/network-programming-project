@@ -20,6 +20,7 @@ struct FTianmenDeliveryPose
     FVector RoadCm = FVector::ZeroVector;
     double Yaw = 0.0;
     double Pitch = 0.0;
+    double Roll = 0.0;
     double StationM = 0.0;
     double SpeedMps = 0.0;
     double Steer = 0.0;
@@ -30,6 +31,10 @@ struct FTianmenDeliveryPose
     bool bLoaded = false;
     bool bServiced = false;
     bool bInZone = false;
+    bool bOffRoad = false;
+
+    bool UsesBaseAnchor() const { return bOffRoad || Roll != 0.0; }
+    FTransform ChassisTransform() const;
 };
 
 struct FTianmenDeliveryFrame : FTianmenDeliveryOptions
@@ -68,7 +73,7 @@ public:
     bool Open(const FTianmenDeliveryOptions& Options);
     bool Open(int32 Port, const FString& SessionToken, const FTianmenDeliveryOptions& Options = {});
     void Send(double Throttle, double Steer, bool bBrake, int32 Limit, bool bFocused,
-        int32 ActionId, const FString& Action, bool bFinishedAck);
+        int32 ActionId, const FString& Action, bool bFinishedAck, bool bMenu = false);
     // Non-blocking. Leaves Out untouched if there is no newer valid state.
     bool Receive(FTianmenDeliveryFrame& Out);
 

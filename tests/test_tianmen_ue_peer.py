@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from rover.desktop.tianmen_ue_peer import UEPeer
+from rover.desktop.tianmen_ue_process import _read_controls
 
 
 class TestUEPeer(TestCase):
@@ -48,11 +49,30 @@ class TestUEPeer(TestCase):
         self.assertEqual(resumed["action"], "")
 
     def test_launch_matches_trip_and_does_not_pass_secret_on_command_line(self):
+        self.assertIn("-TianmenDual", self.args)
         for arg in ("-TianmenShared", "-TianmenPlayerB", "-TianmenRoute=medium", "-TianmenDifficulty=hard", "-Windowed"):
             self.assertIn(arg, self.args)
         self.assertNotIn(self.token, " ".join(self.args))
         self.assertTrue(self.seat.stale)
         self.assertFalse(self.seat.started)
+
+    def test_window_correction_waits_for_verified_first_frame_and_only_targets_our_pid_once(self):
+        self.child.pid = 9381
+        planned = self.seat._initial_frame
+        self.assertIsNotNone(planned)
+        with patch("rover.desktop.tianmen_ue_peer.place_game_window") as place:
+            self.assertIsNone(self.send(token="unknown"))
+            place.assert_not_called()
+            self.send()
+            self.send(2)
+            place.assert_called_once_with(9381, planned)
+
+    def test_restart_can_only_reach_a_local_simulation(self):
+        msg = self.send(menu=True, action_id=1, action="restart")
+        self.assertEqual(msg["action"], "restart")
+        self.assertTrue(msg["menu"])
+        data = json.dumps(dict(msg, shared=True)).encode()
+        self.assertIsNone(_read_controls(data, self.token, shared=True))
 
     def test_wrong_token_role_stale_or_other_socket_cannot_claim_controls(self):
         self.assertIsNone(self.send(token="bad"))

@@ -3,10 +3,11 @@
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from math import atan, ceil, cos, exp, hypot, radians, remainder, sin, sqrt, tau
+from math import atan, ceil, copysign, cos, exp, hypot, radians, remainder, sin, sqrt, tau
 
 from rover.core.mountain_road import MountainRoad, RoadBoundary
 from rover.core.mountain_simulation import LARGE_EMPTY_MASS_KG, Point, TruckState, _edges, _footprint, _road_grade
+from rover.core.tianmen_support import approach, supported_pose
 
 
 class Difficulty(StrEnum):
@@ -23,7 +24,9 @@ _VEHICLE_RESTITUTION = 0.25
 _RELEASE_GAP_M = 0.12
 _TRUCK_HEIGHT_M = 3.25
 _GRAVITY_MPS2 = 9.81
-_MAX_SIMULATED_DROP_M = 24.0
+_SLIDE_SECONDS = 1.2
+_SLIDE_BRAKE_SECONDS = 0.65
+_LOST_SURFACE_SECONDS = 8.0
 
 type FallFloor = Callable[[float, float], float | None]
 type GuardrailImpact = Callable[[float, float, float], None]
@@ -35,6 +38,9 @@ class FallState:
     horizontal_velocity: Point
     downward_speed_mps: float = 0.0
     landed: bool = False
+    elapsed_s: float = 0.0
+    grounded_s: float = 0.0
+    out_of_bounds: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,33 +165,76 @@ def _impact(
     return replace(state, contact=kind, _notice_s=0.50, health=health)
 
 
+def _ground_gradient(floor_at: FallFloor, x: float, y: float, z: float) -> Point:
+    # A tyre-sized baseline suppresses triangle-edge noise. Never extrapolate outside the grid.
+    def grade(dx: float, dy: float) -> float:
+        ahead = floor_at(x + dx, y + dy)
+        behind = floor_at(x - dx, y - dy)
+        return (z if ahead is None else ahead) - (z if behind is None else behind)
+
+    return grade(0.5, 0.0), grade(0.0, 0.5)
+
+
 def _advance_fall(
     truck: TruckState, state: ImpactState, dt_s: float, floor_at: FallFloor | None,
 ) -> tuple[TruckState, ImpactState, Point]:
     fall = state.fall
     assert fall is not None
-    if fall.landed:
+    if fall.landed or fall.out_of_bounds:
         return truck, state, (0.0, 0.0)
     vx, vy = fall.horizontal_velocity
-    x_m, y_m = truck.x_m + vx * dt_s, truck.y_m + vy * dt_s
-    floor_m = fall.start_z_m - _MAX_SIMULATED_DROP_M
-    terrain_m = floor_at(x_m, y_m) if floor_at is not None else None
-    if terrain_m is not None:
-        floor_m = max(floor_m, min(fall.start_z_m, terrain_m))
+    x, y = truck.x_m + vx * dt_s, truck.y_m + vy * dt_s
+    terrain = floor_at(x, y) if floor_at is not None else None
+    elapsed = fall.elapsed_s + dt_s
     downward = fall.downward_speed_mps + _GRAVITY_MPS2 * dt_s
-    free_z_m = truck.z_m - (fall.downward_speed_mps + downward) * dt_s / 2.0
-    landed = free_z_m <= floor_m
-    z_m = min(truck.z_m, max(free_z_m, floor_m))
-    direction = 1.0 if truck.reversing else -1.0
-    pitch = max(-radians(55), min(radians(55), truck.pitch_rad + direction * radians(28) * dt_s))
-    next_truck = replace(truck, x_m=x_m, y_m=y_m, z_m=z_m, pitch_rad=pitch)
+    z = truck.z_m - (fall.downward_speed_mps + downward) * dt_s / 2
+    c, s = cos(truck.heading_rad), sin(truck.heading_rad)
+    grounded = 0.0
+    if terrain is not None and (z <= terrain or (fall.grounded_s and terrain >= z - 0.12)):
+        z = terrain
+        grounded = fall.grounded_s + dt_s
+        gx, gy = _ground_gradient(floor_at, x, y, z)
+        # Inelastic first contact, followed by gravity along the slope and sliding friction.
+        # Using horizontal coordinates on z=f(x,y) keeps the base on the actual terrain.
+        normal_sq = 1 + gx * gx + gy * gy
+        # Reproject on a change of grade too. Gravity is already included in downward.
+        projected = max(0.0, downward + gx * vx + gy * vy) / normal_sq
+        vx, vy = vx - projected * gx, vy - projected * gy
+        if not fall.grounded_s:
+            # Scrub some tangential speed at first impact, even on level ground.
+            vx *= 0.8
+            vy *= 0.8
+        tangent_speed = hypot(vx, vy, gx * vx + gy * vy)
+        friction = 0.45 * _GRAVITY_MPS2 / sqrt(normal_sq)
+        retention = max(0.0, 1 - friction * dt_s / max(1e-8, tangent_speed))
+        # Dissipate the remaining energy progressively before the failure screen.
+        remaining = max(0.0, _SLIDE_SECONDS - grounded)
+        if remaining < _SLIDE_BRAKE_SECONDS:
+            retention *= (remaining / min(_SLIDE_BRAKE_SECONDS, remaining + dt_s)) ** 2
+        vx *= retention
+        vy *= retention
+        downward = max(0.0, -gx * vx - gy * vy)
+        pitch = approach(truck.pitch_rad, atan(gx * c + gy * s), radians(65) * dt_s)
+        roll = approach(truck.roll_rad, atan((gy * c - gx * s) * cos(pitch)), radians(65) * dt_s)
+    else:
+        # Carry the tilt acquired as the wheels unloaded. Do not steer in mid-air.
+        direction = 1.0 if truck.reversing else -1.0
+        pitch = truck.pitch_rad + direction * radians(28) * dt_s
+        side = truck.roll_rad if abs(truck.roll_rad) > 1e-6 else vx * s - vy * c
+        roll = truck.roll_rad + (copysign(radians(26), side) * dt_s if side else 0.0)
+
+    # A short slide is part of delivery failure. Only stop on real contact, never at a drop height.
+    landed = grounded > 0 and (hypot(vx, vy, downward) < 0.25 or grounded >= _SLIDE_SECONDS)
+    lost = terrain is None and elapsed >= _LOST_SURFACE_SECONDS
     health = state.health
-    if landed:
-        # The fall is a separate damage event. Even a survivable drop strands the load below the road.
-        fall_damage = min(100.0, max(25.0, 8.0 * (fall.start_z_m - z_m)))
-        health = max(0.0, health - fall_damage)
-        next_truck = replace(next_truck, speed_mps=0.0)
-    fall = replace(fall, downward_speed_mps=downward, landed=landed)
+    if landed or lost:
+        health = 0.0 if lost else max(0.0, health - max(25.0, 8.0 * (fall.start_z_m - z)))
+        vx = vy = downward = 0.0
+    next_truck = replace(truck, x_m=x, y_m=y, z_m=z, speed_mps=hypot(vx, vy),
+                         pitch_rad=max(-radians(65), min(radians(65), pitch)),
+                         roll_rad=max(-radians(70), min(radians(70), roll)))
+    fall = replace(fall, horizontal_velocity=(vx, vy), downward_speed_mps=downward, landed=landed,
+                   elapsed_s=elapsed, grounded_s=grounded, out_of_bounds=lost)
     return next_truck, replace(state, health=health, fall=fall), (0.0, 0.0)
 
 
@@ -211,8 +260,11 @@ def _resolve_boundary(
     velocity = ((proposal.x_m - before.x_m) / dt_s, (proposal.y_m - before.y_m) / dt_s)
     boundary = _road_boundary(road, proposal)
     if boundary.gap_m >= -1e-6:
-        # The centre must leave the platform. Body overhang alone can still have wheel support.
-        if _centre_off_valley_edge(road, proposal):
+        if road.has_surface_model:
+            proposal, supported = supported_pose(road, before, proposal, dt_s)
+        else:
+            supported = not _centre_off_valley_edge(road, proposal)
+        if not supported:
             state = replace(state, fall=FallState(proposal.z_m, velocity), contact="fall",
                             rebound_x_mps=0.0, rebound_y_mps=0.0, _active_edge=None, _notice_s=0.0)
             return proposal, state, velocity

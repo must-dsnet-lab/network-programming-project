@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 import logging
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -27,19 +28,36 @@ class DeliverySession(QObject):
         self, app: QApplication, *, animate: bool = True, render_backend: RenderBackend = "software",
         history_path: Path | None = None,
         ue_runner: Callable[..., DeliveryResult | None] | None = None,
+        edition: str | None = None,
     ) -> None:
         super().__init__(app)
         self._app = app
         self._animate = animate
         self._render_backend = render_backend
-        self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+        self.edition = edition
+        self._inherited_ue_settings = {
+            name: os.environ.get(name)
+            for name in ("ROVER_TIANMEN_PRESET", "ROVER_TIANMEN_VOLUME")
+        } if edition == "ue5" else {}
+        self._renderer_override = render_backend
+        if edition is None:
+            # Retain the combined launcher for earlier API clients and QA tools.
+            self.launcher = DeliveryLaunchDialog(DELIVERY_ROUTES)
+            self.launcher.ue_button.clicked.connect(self._start_ue)
+        else:
+            from rover.desktop.tianmen_menu import TransportMenu
+
+            self.launcher = TransportMenu(DELIVERY_ROUTES, edition)
+            self.launcher.ue_requested.connect(self._start_ue)
+            self.launcher.account_button.clicked.connect(lambda: self._open_lan("account"))
+            self.launcher.settings_applied.connect(self._apply_settings)
+            self._apply_settings()
         self.launcher.accepted.connect(self._start_drive)
-        self.launcher.ue_button.clicked.connect(self._start_ue)
         self.launcher.ue_stop_button.clicked.connect(self._stop_ue)
         self._ue_runner = ue_runner
         self._ue_stop: Event | None = None
         self._ue_finished.connect(self._finish_ue, Qt.ConnectionType.QueuedConnection)
-        self.launcher.lan_button.clicked.connect(self._open_lan)
+        self.launcher.lan_button.clicked.connect(lambda: self._open_lan("room"))
         self.launcher.history_button.clicked.connect(self._show_history)
         self._lan = None
         self.launcher.rejected.connect(app.quit)
@@ -53,6 +71,17 @@ class DeliverySession(QObject):
         self._result_timer = QTimer(self)
         self._result_timer.setInterval(100)
         self._result_timer.timeout.connect(self.show_result_if_ready)
+
+    def _apply_settings(self) -> None:
+        from rover.desktop.tianmen_settings import load_settings
+
+        preset, volume = load_settings(self.edition)
+        if self.edition == "ue5":
+            # Only the launcher process and its children inherit these overrides.
+            os.environ["ROVER_TIANMEN_PRESET"] = preset
+            os.environ["ROVER_TIANMEN_VOLUME"] = str(volume)
+        elif self._renderer_override == "auto":
+            self._render_backend = preset
 
     def _start_ue(self) -> None:
         if self._ue_stop is not None or self.drive is not None or self.result_dialog is not None:
@@ -69,7 +98,8 @@ class DeliverySession(QObject):
                 if choice.two_windows:
                     from rover.desktop.tianmen_ue_dual import run_ue_dual
 
-                    result = run_ue_dual(stop, route=choice.route, difficulty=choice.difficulty)
+                    options = {"focus_truck": "B"} if choice.host_truck == "B" else {}
+                    result = run_ue_dual(stop, route=choice.route, difficulty=choice.difficulty, **options)
                 elif runner is None:
                     from rover.desktop.tianmen_ue_process import run_ue_delivery
 
@@ -109,8 +139,6 @@ class DeliverySession(QObject):
         if self._ue_stop is not stop:
             return
         self._ue_stop = None
-        if self.launcher.isMinimized():
-            self.launcher.showNormal()
         if result is None:
             self._history_match_id = None
             self._show_lobby()
@@ -118,15 +146,18 @@ class DeliverySession(QObject):
                 self.launcher.ue_error.setText(error)
                 self.launcher.ue_error.show()
             return
+        if self.launcher.isMinimized():
+            self._present_launcher()
         self._show_result(result, self.launcher)
 
-    def _open_lan(self) -> None:
+    def _open_lan(self, target: str = "room") -> None:
         if self._lan is None:
             from rover.desktop.mountain_lan_session import DeliveryLanSession
 
             self._lan = DeliveryLanSession(self.launcher, self._render_backend)
             self._lan.finished.connect(self._show_lobby)
-        self._lan.open()
+        self._lan.backend = self._render_backend
+        self._lan.open(target)
 
     def _show_history(self) -> None:
         if self.history_dialog is None:
@@ -134,6 +165,8 @@ class DeliverySession(QObject):
             self.history_dialog = dialog
             dialog.setWindowModality(Qt.WindowModality.WindowModal)
             dialog.finished.connect(self._close_history)
+            if self.edition:
+                dialog.online_requested.connect(lambda: self._open_lan("history"))
             dialog.show()
 
     def _close_history(self) -> None:
@@ -233,7 +266,9 @@ class DeliverySession(QObject):
         self.result_dialog = DeliveryResultDialog(result, parent)
         layout = self.result_dialog.layout()
         choice = self.launcher.choice
-        if parent is self.launcher and choice is not None:
+        if self.edition and choice is not None:
+            self.result_dialog.set_local_mode(choice)
+        elif parent is self.launcher and choice is not None:
             seats = ("同机双窗 · A 车与 B 车均由玩家驾驶" if choice.two_windows else
                      f"你驾驶 {choice.host_truck} 车　·　AI 驾驶 {choice.ai_truck} 车")
             layout.insertWidget(1, QLabel(
@@ -270,8 +305,26 @@ class DeliverySession(QObject):
             self._show_lobby()
 
     def _show_lobby(self) -> None:
+        if self.edition and self._lan:
+            self.launcher.account_button.setText("联机账号　│　" + (self._lan.account_name or "未登录"))
         self.launcher.prepare_setup()
-        self.launcher.show()
+        self._present_launcher()
+
+    def _present_launcher(self) -> None:
+        if self.edition == "ue5":
+            # On Windows a pending restore from minimized can undo showFullScreen.
+            if self.launcher.isMinimized():
+                self.launcher.setWindowState(self.launcher.windowState() & ~Qt.WindowState.WindowMinimized)
+            # Pre-position the dialog so Qt does not centre its previous windowed
+            # geometry in the work area before the first fullscreen resize.
+            self.launcher.setGeometry(self.launcher.screen().geometry())
+            self.launcher.showFullScreen()
+            self.launcher.raise_()
+            self.launcher.activateWindow()
+        elif self.launcher.isMinimized():
+            self.launcher.showNormal()
+        else:
+            self.launcher.show()
 
     def _on_drive_window_closed(self) -> None:
         closing_drive = self.drive
@@ -305,11 +358,18 @@ class DeliverySession(QObject):
             result.deleteLater()
 
     def dispose(self) -> None:
+        if self.edition:
+            self.launcher.stop_backdrop()
         if self._ue_stop is not None:
             self._ue_stop.set()
             self._ue_stop = None
         if self._lan is not None:
             self._lan.close(wait=True, notify=False)
+        for name, value in self._inherited_ue_settings.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
         self._close_result()
         self._close_drive()
         if self.history_dialog is not None:
@@ -320,11 +380,11 @@ class DeliverySession(QObject):
         self.deleteLater()
 
 
-def run_delivery_app(*, render_backend: RenderBackend = "auto") -> int:
+def run_delivery_app(*, render_backend: RenderBackend = "auto", edition: str = "pyside6") -> int:
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    session = DeliverySession(app, render_backend=render_backend)
-    session.launcher.show()
+    session = DeliverySession(app, render_backend=render_backend, edition=edition)
+    session._present_launcher()
     try:
         return app.exec()
     finally:

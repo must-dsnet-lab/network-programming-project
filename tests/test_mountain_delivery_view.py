@@ -137,8 +137,13 @@ class TestMountainDeliveryView(unittest.TestCase):
     def test_two_local_seats_on_delivery_share_the_tianmen_road_and_clock(self):
         scene, sim = build_delivery("short", ai_truck=None)
         group = show_two_truck_windows(sim, tianmen=scene, focus_truck="B", animate=False)
+        self.addCleanup(group.close)
+        self.app.processEvents()
+        frames = [window.frameGeometry() for window in group.windows]
+        self.assertFalse(frames[0].intersects(frames[1]), frames)
+        for frame in frames:
+            self.assertTrue(self.app.primaryScreen().availableGeometry().contains(frame), frame)
         for seat, window in zip(("A", "B"), group.windows):
-            self.addCleanup(dispose_widget, window)
             self.assertIn(f"天门山运输 · {seat} 车驾驶", window.windowTitle())
             self.assertIs(window.simulation.road, scene.road)
         group.advance_frame()
@@ -200,6 +205,35 @@ class TestMountainDeliveryView(unittest.TestCase):
         title, detail = window._transport_guidance(sim, serviced, station, BayPassingPhase.WAITING)
         self.assertEqual(title, "已装货")
         self.assertIn("等待 A 车", detail)
+
+    def test_delivery_hud_reports_driver_gear_cargo_and_peer_relative_to_each_seat(self):
+        _, sim = build_delivery("short", ai_truck=None)
+        a, b = (MountainWindow(sim, local_truck=seat, animate=False) for seat in ("A", "B"))
+        for window in (a, b):
+            self.addCleanup(dispose_widget, window)
+
+        def labels(window):
+            with patch.object(window, "_text", wraps=window._text) as text:
+                window.grab()
+            return [call.args[3] for call in text.call_args_list]
+
+        self.assertIn("满载", labels(a))
+        self.assertIn("空载", labels(b))
+        self.assertIn("P 驻车", labels(b))
+        sim.toggle_parking_brake("A")
+        sim.toggle_parking_brake("B")
+        sim.yielding_truck = "B"
+        sim.passing_phase = BayPassingPhase.READY_TO_MERGE
+        b_state = sim.vehicle("B")
+        sim._vehicles["B"] = replace(b_state, truck=replace(b_state.truck, reversing=True, speed_mps=1.0))
+        up, down = labels(a), labels(b)
+        self.assertIn("D 前进", up)
+        self.assertIn("R 倒车", down)
+        self.assertIn("B 车行驶中 · 可并线", up)
+        self.assertIn("A 车已停稳 · 已通过", down)
+        sim._vehicles["B"] = replace(b_state, cargo_serviced=True, loaded=True, parking_brake=True)
+        self.assertIn("已装货", labels(b))
+        self.assertIn("B 车已装货", labels(a))
 
     def test_bay_guidance_assigns_b_to_enter_and_a_to_wait_when_b_arrives_first(self):
         _, sim = build_delivery("short", ai_truck=None)

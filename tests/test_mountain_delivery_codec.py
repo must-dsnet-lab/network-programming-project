@@ -1,5 +1,6 @@
 import copy
 from dataclasses import replace
+from math import radians
 import unittest
 
 from rover.core.mountain_impacts import FallState, ImpactState
@@ -7,11 +8,51 @@ from rover.core.mountain_simulation import MountainDriveInput, MountainGear, _at
 from rover.core.mountain_traffic import BayPassingPhase
 from rover.core.tianmen_delivery import build_delivery
 from rover.protocol.control_codec import AuthorityGeneration, ControlCommand, decode_expert_command, encode_expert_command
-from rover.protocol.expert_management_codec import encode_expert_management
+from rover.protocol.expert_management_codec import decode_expert_management, encode_expert_management
 from rover.protocol.mountain_delivery_codec import apply_delivery_snapshot, encode_delivery_snapshot
 
 
 class TestMountainDeliveryCodec(unittest.TestCase):
+    def test_roll_and_fall_progress_survive_management_round_trip_and_legacy_hosts(self):
+        _, server = build_delivery("short", ai_truck=None)
+        _, view = build_delivery("short", ai_truck=None)
+        vehicle = server.vehicle("B")
+        fall = FallState(400, (1.0, 2.0), 3.0, elapsed_s=1.25, grounded_s=.12, out_of_bounds=True)
+        server._vehicles["B"] = replace(vehicle, truck=replace(vehicle.truck, roll_rad=radians(-70)),
+                                        impact=ImpactState(fall=fall, contact="fall"))
+        packet = encode_expert_management("mountain_snapshot_result", 1, state=encode_delivery_snapshot(server))
+        state = decode_expert_management(packet)["state"]
+        apply_delivery_snapshot(view, state)
+        self.assertEqual(view.vehicle("B"), server.vehicle("B"))
+        self.assertFalse(view.vehicle("B").fall.landed)
+
+        old = state["vehicles"]["B"]
+        del old["truck"]["roll_rad"]
+        for key in ("elapsed_s", "grounded_s", "out_of_bounds"):
+            del old["impact"]["fall"][key]
+        apply_delivery_snapshot(view, state)
+        self.assertEqual(view.vehicle("B").truck.roll_rad, 0.0)
+        self.assertEqual(view.vehicle("B").fall, FallState(400, (1.0, 2.0), 3.0))
+
+    def test_invalid_roll_or_fall_extension_is_rejected_before_updating_either_seat(self):
+        _, view = build_delivery("short", ai_truck=None)
+        original = encode_delivery_snapshot(view)
+        state = copy.deepcopy(original)
+        state["vehicles"]["A"]["parking_brake"] = False
+        vehicle = state["vehicles"]["B"]
+        fall = vehicle["impact"]["fall"] = dict(start_z_m=400, horizontal_velocity=[1, 2],
+                                                downward_speed_mps=3, landed=False)
+        for target, key, bad in ((vehicle["truck"], "roll_rad", float("nan")),
+                                 (vehicle["truck"], "roll_rad", radians(71)),
+                                 (fall, "elapsed_s", -1), (fall, "grounded_s", float("inf")),
+                                 (fall, "out_of_bounds", 1)):
+            with self.subTest(key=key, bad=bad):
+                target[key] = bad
+                with self.assertRaises(ValueError):
+                    apply_delivery_snapshot(view, state)
+                self.assertEqual(encode_delivery_snapshot(view), original)
+                del target[key]
+
     def test_signed_expert_controls_preserve_direction_gear_and_speed_limit(self):
         key = b"mountain controls"
         command = ControlCommand("session", 12, MountainDriveInput(

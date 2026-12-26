@@ -113,11 +113,11 @@ class TestMountainEdgeHazards(unittest.TestCase):
         ):
             with self.subTest(station=station):
                 truck = _at_road_point(sim.road.at(station), lateral, dimensions)
-                boundary = _road_boundary(sim.road, truck)
+                boundary = sim.road.pavement_boundary(_footprint(truck), station, include_open=True)
                 self.assertEqual(boundary.kind, edge)
                 self.assertAlmostEqual(boundary.gap_m, gap, delta=0.001)
-                self.assertEqual(_road_contact(sim.road, _footprint(truck), near_station_m=station),
-                                 edge if gap < 0 else None)
+                # The left pavement edge here borders a shoulder, not a visible wall.
+                self.assertIsNone(_road_contact(sim.road, _footprint(truck), near_station_m=station))
 
     def test_actual_stacked_crossing_keeps_each_vehicle_on_its_own_deck(self):
         _, sim = build_delivery("long", ai_truck=None)

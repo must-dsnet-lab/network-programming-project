@@ -66,6 +66,8 @@ static bool ReadPose(const FJsonObject& State, FStringView Key, FTianmenDelivery
         && Number(Car, TEXT("z_cm"), Pose.RoadCm.Z, -1.e6, 1.e6)
         && Number(Car, TEXT("yaw_deg"), Pose.Yaw, -180, 180)
         && Number(Car, TEXT("pitch_deg"), Pose.Pitch, -90, 90)
+        && (!Car.HasField(TEXT("roll_deg")) || Number(Car, TEXT("roll_deg"), Pose.Roll, -70, 70))
+        && (!Car.HasField(TEXT("off_road")) || Flag(Car, TEXT("off_road"), Pose.bOffRoad))
         && Number(Car, TEXT("s_m"), Pose.StationM, 0, 6000)
         && Number(Car, TEXT("speed_mps"), Pose.SpeedMps, 0, 1000)
         && Number(Car, TEXT("steer"), Pose.Steer, -1, 1)
@@ -177,7 +179,7 @@ bool FTianmenDeliveryLink::Open(int32 Port, const FString& SessionToken, const F
 }
 
 void FTianmenDeliveryLink::Send(double Throttle, double Steer, bool bBrake, int32 Limit, bool bFocused,
-    int32 ActionId, const FString& Action, bool bFinishedAck)
+    int32 ActionId, const FString& Action, bool bFinishedAck, bool bMenu)
 {
     if (!Socket || LastSent == MAX_int32 || !FMath::IsFinite(Throttle) || !FMath::IsFinite(Steer)) { return; }
     FString Packet;
@@ -191,9 +193,10 @@ void FTianmenDeliveryLink::Send(double Throttle, double Steer, bool bBrake, int3
     if (Trip.Difficulty != TEXT("normal")) { Writer->WriteValue(TEXT("difficulty"), Trip.Difficulty); }
     Writer->WriteValue(TEXT("token"), Token);
     Writer->WriteValue(TEXT("seq"), LastSent + 1);
-    Writer->WriteValue(TEXT("throttle"), bFocused ? FMath::Clamp(Throttle, -1.0, 1.0) : 0.0);
-    Writer->WriteValue(TEXT("steer"), bFocused ? FMath::Clamp(Steer, -1.0, 1.0) : 0.0);
-    Writer->WriteValue(TEXT("brake"), bBrake || !bFocused);
+    if (bMenu) { Writer->WriteValue(TEXT("menu"), true); }
+    Writer->WriteValue(TEXT("throttle"), bFocused && !bMenu ? FMath::Clamp(Throttle, -1.0, 1.0) : 0.0);
+    Writer->WriteValue(TEXT("steer"), bFocused && !bMenu ? FMath::Clamp(Steer, -1.0, 1.0) : 0.0);
+    Writer->WriteValue(TEXT("brake"), bBrake || !bFocused || bMenu);
     Writer->WriteValue(TEXT("limit"), Limit);
     Writer->WriteValue(TEXT("focused"), bFocused);
     Writer->WriteValue(TEXT("action_id"), ActionId);

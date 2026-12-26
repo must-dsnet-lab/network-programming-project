@@ -477,6 +477,58 @@ class TestMountainLanWindow(unittest.TestCase):
         self.assertIn("AI 接管", window.notice)
         self.assertEqual(window.simulation.ai_truck, "B")
 
+    @staticmethod
+    def _hud_lines(window):
+        with patch.object(window, "_text") as text:
+            window._draw_transport_hud(Mock(), window.simulation)
+        return [call.args[3] for call in text.call_args_list]
+
+    def test_hud_distinguishes_waiting_disconnect_fault_and_recovery_over_parked_snapshot(self):
+        session, link, window = self._room_window(elapsed_s=0)
+        view = link.consume_snapshot.return_value
+        self.assertIn("B 车未入场", self._hud_lines(window))
+        view["state"]["elapsed_s"] = 1.0
+        other = view["controls"]["B"]
+        other.update(connected=True)
+        session._poll()
+        self.assertIn("B 车已驻车 · 待会车", self._hud_lines(window))
+        other.update(connected=False, fault_latched=True)
+        session._poll()
+        window.notice_until = 0.0  # The permanent teammate row must survive the temporary notice.
+        self.assertIn("B 车已断线", self._hud_lines(window))
+        other.update(connected=True)
+        session._poll()
+        self.assertIn("B 车控制中断", self._hud_lines(window))
+        other.update(connected=False, left=True, ai=True)
+        session._poll()
+        self.assertIn("B 车 AI 驾驶 · 待会车", self._hud_lines(window))
+        other.update(connected=True, left=False, ai=False, fault_latched=False)
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("B 车已驻车 · 待会车", labels)
+        self.assertFalse(any("已退出" in line for line in labels))
+        self.assertFalse(window.reconnect_button.isVisible())
+
+    def test_hud_own_interruption_hides_stale_motion_and_peer_until_recovered(self):
+        session, link, window = self._room_window()
+        link.done.set()
+        link.error = "连接中断"
+        link.consume_snapshot.return_value = None
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("暂无数据", labels)
+        self.assertIn("控制中断", labels)
+        self.assertNotIn("驻车制动", labels)
+        self.assertNotIn("00.0", labels)
+        self.assertNotIn("B 车已驻车 · 待会车", labels)
+        self.assertEqual(window.reconnect_button.text(), "重连本局")
+        link.reset_required = True
+        session._poll()
+        labels = self._hud_lines(window)
+        self.assertIn("本车已保护停车", labels)
+        self.assertIn("保护停车", labels)
+        self.assertEqual(window.reconnect_button.text(), "复位并重连")
+
     def test_both_voluntary_exits_show_the_authoritative_failure_reason(self):
         session, peer, window = self._room_window()
         _, authoritative = build_delivery("short", ai_truck=None)

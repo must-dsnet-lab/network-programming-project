@@ -8,6 +8,7 @@ import socket
 import subprocess
 from time import monotonic
 
+from rover.desktop.tianmen_dual_windows import place_game_window, primary_windows
 from rover.desktop.tianmen_ue_process import (
     _DISCONNECT, _PAUSE, _TRIAL_ROOTS, _read_controls, resolve_ue_game,
 )
@@ -24,6 +25,7 @@ class UEPeer:
         if difficulty not in ("easy", "normal", "hard") or check not in (None, "route", "render", "input"):
             raise ValueError("Invalid UE difficulty or probe")
         self.player = player
+        self._dual = dual
         self._trip = player, route, difficulty
         self._game = resolve_ue_game(game, shared=True)
         folder = (log_dir or _TRIAL_ROOTS.get(self._game, self._game.parent) / "Logs").resolve()
@@ -34,9 +36,23 @@ class UEPeer:
                       f"-TianmenRoute={route}", f"-TianmenDifficulty={difficulty}"]
         if player == "B":
             self._args.append("-TianmenPlayerB")
+        self._initial_frame = None
         if dual:
-            self._args += ["-Windowed", "-ResX=1280", "-ResY=800", "-WinY=70",
-                           "-WinX=0" if player == "A" else "-WinX=1280"]
+            self._args += ["-TianmenDual", "-Windowed"]
+            if check:
+                # Preserve the resolution of the reproducible offscreen performance probe.
+                self._args += ["-ResX=1280", "-ResY=800"]
+            else:
+                plan = primary_windows()[0 if player == "A" else 1]
+                self._initial_frame = plan.outer
+                x, y, width, height = plan.client
+                settings = "[/Script/EngineSettings.GeneralProjectSettings]"
+                self._args += [
+                    "-ini:Engine:[/Script/Engine.UserInterfaceSettings]:bAllowHighDPIInGameMode=True",
+                    f"-ini:Game:{settings}:MinWindowWidth={min(width, 640)},"
+                    f"{settings}:MinWindowHeight={min(height, 480)}",
+                    f"-ResX={width}", f"-ResY={height}", f"-WinX={x}", f"-WinY={y}",
+                ]
         else:
             self._args += ["-ResX=2560", "-ResY=1600", "-WindowedFullscreen"]
         if check:
@@ -122,7 +138,7 @@ class UEPeer:
                 break
             if address[0] != "127.0.0.1" or self._address not in (None, address):
                 continue
-            msg = _read_controls(data, self._token, shared=True)
+            msg = _read_controls(data, self._token, shared=True, dual=self._dual)
             if msg is None or msg["seq"] <= self._seq:
                 continue
             if (msg.get("player", "A"), msg.get("route", "short"), msg.get("difficulty", "normal")) != self._trip:
@@ -140,6 +156,9 @@ class UEPeer:
             self.acknowledged |= msg["finished_ack"]
             latest = msg
         if latest:
+            if self._initial_frame is not None:
+                place_game_window(self._child.pid, self._initial_frame)
+                self._initial_frame = None
             # Preserve a blur edge even when focus returns in the same socket batch.
             latest["focused"] = not lost_focus
             if self._blocked or lost_focus:

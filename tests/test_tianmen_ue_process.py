@@ -130,6 +130,30 @@ class TestTianmenUEProcess(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.host.watchdog(12)
 
+    def test_menu_freezes_physics_and_input_without_stopping_a_moving_truck(self):
+        self.send(1, 0)
+        self.send(2, .04)
+        for seq in range(3, 21):
+            frame = self.send(seq, seq * .05, menu=True, action_id=1, action="park")
+            self.assertEqual(frame["action_ack"], 1)
+        self.send(21, 1.08, action_id=1)
+        self.sim.halt.assert_not_called()
+        self.assertEqual(self.sim.advance.call_count, 2)
+        self.send(22, 1.1, action_id=1)
+        self.assertEqual(self.sim.advance.call_count, 3)
+        self.assertEqual(self.sim.advance.call_args.kwargs["action"], "")
+        self.send(23, 1.12, menu=True, action_id=1, focused=False)
+        self.sim.halt.assert_called_once()
+
+    def test_restart_requires_open_menu_and_runs_only_once(self):
+        self.send(1, 0)
+        self.assertIsNone(self.send(2, .01, menu=1))
+        self.assertIsNone(self.send(2, .01, action_id=1, action="restart"))
+        for seq in (2, 3):
+            self.assertEqual(self.send(seq, seq / 60, menu=True, action_id=1, action="restart")["action_ack"], 1)
+        self.sim.simulation.reset.assert_called_once()
+        self.sim.advance.assert_not_called()
+
     def test_final_result_needs_a_matching_acknowledgement(self):
         self.assertIsNone(self.send(1, 0, finished_ack=True))
         self.send(1, 0)
@@ -278,6 +302,14 @@ class TestTianmenUEProcess(unittest.TestCase):
                 first = self.send(1, 0)
                 self.assertAlmostEqual(first["elapsed_s"], 0 if check == "input" else 12 / 60)
                 self.assertEqual(self.send(2, .05)["a"]["parked"], check == "input")
+
+    def test_escape_menu_probe_runs_offscreen_and_stops_on_pause(self):
+        args = self._check_launch("menu")
+        self.assertIn("-TianmenPauseCheck", args)
+        self.assertIn("-RenderOffscreen", args)
+        self.assertAlmostEqual(self.send(1, 0)["elapsed_s"], .2)
+        self.assertAlmostEqual(self.send(2, .02, menu=True)["elapsed_s"], .2)
+        self.assertAlmostEqual(self.send(3, .04)["elapsed_s"], .4)
 
     def test_delivery_selects_the_daily_package_and_keeps_each_builds_logs_separate(self):
         preflight = Path("F:/RoverUE5/TianmenGraybox/Preflight")

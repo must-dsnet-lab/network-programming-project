@@ -367,6 +367,7 @@ def mountain_remote_server(
     control_ports: tuple[int, int] = (0, 0),
     on_status: RoomStatusListener | None = None,
     verify_account_ticket: VerifyAccountTicket | None = None,
+    redeem_guest_invite: Callable[[str], str | None] | None = None,
     on_event: RoomEventListener | None = None,
     host_network_available: Callable[[], bool] | None = None,
     host_seat: TruckId | None = None,
@@ -437,6 +438,11 @@ def mountain_remote_server(
                     partial(authenticate_driver, vehicle_id) if verify_account_ticket is not None else None
                 ),
                 claim_account_seat=partial(claim_driver, vehicle_id) if verify_account_ticket is not None else None,
+                redeem_guest_invite=(
+                    redeem_guest_invite
+                    if verify_account_ticket is not None and host_seat is not None and vehicle_id != host_seat
+                    else None
+                ),
                 reuse_address=True,
             ))
             control_socket = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))

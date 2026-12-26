@@ -8,14 +8,15 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from PySide6.QtWidgets import QApplication, QCheckBox, QLabel
+from PySide6.QtWidgets import QApplication, QCheckBox, QLabel, QMessageBox
 
 from rover.core.tianmen_delivery import DELIVERY_ROUTES, build_delivery
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
 from rover.desktop.mountain_lan_invite import DeliveryRoomInvite
 from rover.desktop.mountain_lan_session import DeliveryLanSession
 from rover.protocol.mountain_delivery_codec import encode_delivery_snapshot
-from rover.protocol.tianmen_accounts import TianmenLogin
+from rover.protocol.tianmen_accounts import TianmenAccountProfile, TianmenLogin
+from rover.vehicle.managed_tls import ensure_vehicle_certificate
 from tests.qt_fixture import dispose_widget
 
 
@@ -34,6 +35,8 @@ class TestReturnFlow(unittest.TestCase):
         self.settings = Mock()
         self.settings.value.return_value = ""
         self.enterContext(patch(f"{_UI}.QSettings", return_value=self.settings))
+        self.enterContext(patch(f"{_UI}.QStandardPaths.writableLocation", return_value=str(self.folder)))
+        self.enterContext(patch(f"{_UI}.probe_tianmen_account", create=True))
         self.profile = Mock(host="127.0.0.1", port=19476)
         self.source = self.enterContext(patch(f"{_UI}.TianmenAccountProfile.from_environment", return_value=self.profile))
         self.enterContext(patch(f"{_UI}.local_ipv4_addresses", return_value=[]))
@@ -106,6 +109,59 @@ class TestReturnFlow(unittest.TestCase):
         self.assertIsNotNone(self.session._ue_game)
         self.assertEqual(self.session.connection.config.ca_file, peer.room.ca_file)
         self.assertIsNone(self.session.connection.host)
+
+    def test_owner_can_confirm_close_from_lobby_after_leaving_an_interrupted_room(self):
+        self._enter_ue(hosting=True)
+        room = self._leave().room
+        room.lan_available = False
+        self.session.open()
+        dialog = self.session.dialog
+        self.assertTrue(dialog.close_room_button.isVisible())
+        dialog.close_room_button.click()
+        confirm = dialog.findChild(QMessageBox)
+        self.assertIsNotNone(confirm)
+        confirm.button(QMessageBox.StandardButton.Cancel).click()
+        self.assertTrue(dialog.return_button.isVisible())
+        room.close.assert_not_called()
+        dialog.close_room_button.click()
+        confirm = next(box for box in dialog.findChildren(QMessageBox) if box.isVisible())
+        # The room stops accepting returns as soon as shutdown is requested.
+        room.close.side_effect = lambda: setattr(room, "can_resume", False)
+        confirm.button(QMessageBox.StandardButton.Yes).click()
+        room.close.assert_called_once_with()
+        self.assertFalse(dialog.return_button.isVisible())
+        self.assertFalse(dialog.close_room_button.isVisible())
+        self.assertIn(room, self.session._retired_rooms)
+        room.done.set()
+        room.archive_warning = None
+        self.session._poll()
+        self.assertNotIn(room, self.session._retired_rooms)
+        self.assertIn("已关闭", dialog.error.text())
+
+    def test_guest_and_stale_owner_confirmation_cannot_close_a_room(self):
+        self._enter_ue()
+        self._leave()
+        self.session.open()
+        dialog = self.session.dialog
+        self.assertFalse(dialog.close_room_button.isVisible())
+        dialog.create_choice.click()
+        dialog.host_address.setEditText("127.0.0.1")
+        dialog.confirm_button.click()
+        self.session._poll()
+        self.app.processEvents()
+        self.session.invite.accept()
+        self.session._poll()
+        room = self._leave().room
+        self.session.open()
+        dialog = self.session.dialog
+        dialog.close_room_button.click()
+        confirm = dialog.findChild(QMessageBox)
+        room.can_resume = False
+        self.session._refresh_return_rooms()
+        self.assertIsNone(dialog.selected_return().room)
+        self.assertFalse(dialog.close_room_button.isVisible())
+        confirm.button(QMessageBox.StandardButton.Yes).click()
+        room.close.assert_not_called()
 
     def test_cancelling_pending_host_return_does_not_close_teammates_room(self):
         self._enter_ue(hosting=True)
@@ -249,39 +305,43 @@ class TestReturnFlow(unittest.TestCase):
 
     def test_selected_profile_survives_disappearing_import_file_but_not_a_changed_service(self):
         path = self.folder / "account.json"
+        ca = (ensure_vehicle_certificate(self.folder / "tls", "127.0.0.1") / "ca.pem").read_text("ascii")
+        profile = TianmenAccountProfile("127.0.0.1", 19476, ca)
+        path.write_text(profile.to_json(), encoding="utf-8")
         self.session._login = None
         self.session.open()
-        with (patch(f"{_UI}.QFileDialog.getOpenFileName", return_value=(str(path), "")),
-              patch(f"{_UI}.TianmenAccountProfile.load", return_value=self.profile)):
+        with patch(f"{_UI}.QFileDialog.getOpenFileName", return_value=(str(path), "")):
             self.session.login_dialog.profile_button.click()
+        path.unlink()
         self.session.close(notify=False)
         self.session._login = self.login
         self.session.open()
         self.assertIsNotNone(self.session.dialog)
         self.assertIs(self.session._login, self.login)
         self.session.close(notify=False)
-        other = Mock(host="127.0.0.1", port=19476)
-        with patch(f"{_UI}.TianmenAccountProfile.load", return_value=other):
-            self.session.open()
+        other = replace(profile, port=19477)
+        self.session._servers.remember(other)
+        self.session.open()
         self.assertIsNone(self.session._login)
-        self.assertIs(self.session.login_dialog.profile, other)
+        self.assertEqual(self.session.login_dialog.profile, other)
 
-    def test_cached_profile_requires_the_same_file_path_and_rejects_invalid_edits(self):
+    def test_legacy_profile_is_migrated_once_and_invalid_internal_edits_require_import(self):
         path = self.folder / "configured.json"
+        ca = (ensure_vehicle_certificate(self.folder / "tls", "127.0.0.1") / "ca.pem").read_text("ascii")
+        profile = TianmenAccountProfile("127.0.0.1", 19476, ca)
+        path.write_text(profile.to_json(), encoding="utf-8")
+        self.session._profile = profile
         self.source.return_value = None
         self.settings.value.return_value = str(path)
-        with patch(f"{_UI}.TianmenAccountProfile.load", return_value=self.profile):
-            self.session.open()
+        self.session.open()
+        self.assertEqual(self.session._servers.entries(), [profile])
         self.session.close(notify=False)
+        path.unlink()
         self.session.open()
         self.assertIsNotNone(self.session.dialog)
         self.session.close(notify=False)
-        self.settings.value.return_value = str(self.folder / "other.json")
+        next(self.folder.rglob("tianmen-servers.json")).write_text("{}", encoding="utf-8")
         self.session.open()
         self.assertIsNone(self.session._login)
-        self.session.close(notify=False)
-        self.session._profile_override = path
-        self.session._profile, self.session._login = self.profile, self.login
-        path.write_text("{}", encoding="utf-8")
-        self.session.open()
-        self.assertIsNone(self.session._login)
+        self.assertFalse(self.session.login_dialog.login_button.isEnabled())
+        self.assertIn("重新导入", self.session.login_dialog.status.text())

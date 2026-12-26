@@ -1,6 +1,8 @@
 #include "TianmenGrayboxGameMode.h"
 
 #include "Camera/CameraComponent.h"
+#include "AudioDevice.h"
+#include "Scalability.h"
 #include "CanvasItem.h"
 #include "Components/ChildActorComponent.h"
 #include "Components/InputComponent.h"
@@ -14,6 +16,8 @@
 #include "Engine/TargetPoint.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "Fonts/CompositeFont.h"
+#include "Fonts/SlateFontInfo.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerInput.h"
 #include "HAL/PlatformMisc.h"
@@ -22,16 +26,19 @@
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "ProceduralMeshComponent.h"
 #include "TimerManager.h"
 #include "TianmenCabDisplays.h"
 #include "TianmenDeliveryLink.h"
+#include "TianmenDeliveryMenu.h"
 #include "TianmenBridgeProbe.h"
 #include "TianmenGrayboxHUD.h"
 #include "TianmenDriveHUD.h"
 #include "TianmenDriveModel.h"
 #include "TianmenGrayboxPlayerController.h"
 #include "TianmenGrayboxRenderProbe.h"
+#include "TianmenMenuScene.h"
 #include "TianmenGrayboxTruck.h"
 
 namespace TianmenDriveHUD
@@ -45,9 +52,28 @@ public:
     using FCanvasTextItem::GetTextSize;
 };
 
+// The cab font is a small dashboard subset. Never use it to lay out the pause pages.
+TSharedPtr<const FCompositeFont> LoadMenuFont()
+{
+#if PLATFORM_WINDOWS
+    const FString Root = FPlatformMisc::GetEnvironmentVariable(TEXT("WINDIR"));
+    for (const TCHAR* Face : {TEXT("msyh.ttc"), TEXT("simhei.ttf"), TEXT("simsun.ttc")})
+    {
+        const FString File = FPaths::Combine(Root, TEXT("Fonts"), Face);
+        if (!Root.IsEmpty() && FPaths::FileExists(File))
+        {
+            return MakeShared<FCompositeFont>(FName(TEXT("Regular")), File,
+                EFontHinting::Default, EFontLoadingPolicy::LazyLoad);
+        }
+    }
+#endif
+    return nullptr;
+}
+
 // Rasterize at the viewport size. The public graybox also runs without the Chinese asset.
 void Label(UCanvas& Canvas, UFont& Font, const FString& Value, double X, double CenterY,
-    double Width, double Points, FLinearColor Color, bool bCentered = false)
+    double Width, double Points, FLinearColor Color, bool bCentered = false,
+    const TSharedPtr<const FCompositeFont>& Face = nullptr)
 {
     const FText Text = FText::FromString(Value);
     const auto Paint = [&](FHUDLabel& Item)
@@ -61,9 +87,11 @@ void Label(UCanvas& Canvas, UFont& Font, const FString& Value, double X, double 
     };
     if (Font.FontCacheType == EFontCacheType::Runtime)
     {
-        auto Raster = Font.GetLegacySlateFontInfo();
+        auto Raster = Face ? FSlateFontInfo(Face, 12.0f, FName(TEXT("Regular"))) : Font.GetLegacySlateFontInfo();
         Raster.Size = FMath::Max(1.0f, FMath::RoundToFloat(Points));
         FHUDLabel Item(FVector2D::ZeroVector, Text, Raster, Color);
+        // Canvas reads UFont's cache type even with an explicit Slate face.
+        Item.Font = &Font;
         Paint(Item);
     }
     else
@@ -92,6 +120,7 @@ const TCHAR* TrialLocation(FName Name, bool bChinese)
 void ATianmenGrayboxHUD::DrawHUD()
 {
     Super::DrawHUD();
+    if (FParse::Param(FCommandLine::Get(), TEXT("TianmenMenu"))) { return; }
     using namespace TianmenDriveHUD;
     const ATianmenGrayboxTruck* Truck = Cast<ATianmenGrayboxTruck>(GetOwningPawn());
     if (!Canvas || !Truck || Canvas->ClipX <= 0 || Canvas->ClipY <= 0) { return; }
@@ -99,12 +128,23 @@ void ATianmenGrayboxHUD::DrawHUD()
     // Match SetupPlayerInputComponent even while waiting for the first simulation frame.
     const EMode Mode = SelectMode(Truck->IsInCabView(), Truck->IsInOverview(),
         FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")));
-    if (Mode == EMode::Cab) { return; }
+    const auto* Menu = Truck->DeliveryMenu();
+    if (Mode == EMode::Cab && !Menu) { return; }
     const bool bMap = Mode == EMode::Overview;
     const auto* Frame = Truck->GetDeliveryFrame();
     const bool bChinese = Truck->RuntimeDashboardFont != nullptr;
     UFont* Font = bChinese ? Truck->RuntimeDashboardFont.Get() : UEngine::GetMediumFont();
     if (!Font) { return; }
+    if (Menu && Frame)
+    {
+        static const TSharedPtr<const FCompositeFont> MenuFont = LoadMenuFont();
+        Menu->Draw({Canvas->ClipX, Canvas->ClipY}, *Frame,
+            MenuFont.IsValid() && Font->FontCacheType == EFontCacheType::Runtime,
+            [&](const FString& Value, double X, double Y, double W, double Points, FLinearColor Color, bool bCenter)
+            { Label(*Canvas, *Font, Value, X, Y, W, Points, Color, bCenter, MenuFont); },
+            [&](double X, double Y, double W, double H, FLinearColor Color) { DrawRect(Color, X, Y, W, H); });
+        return;
+    }
 
     const FRows Rows = Controls(Mode, bChinese, Truck->IsParked(), Frame);
     const FString Alert = ObstacleLabel(Truck->GetObstacle(), bChinese);
@@ -267,11 +307,43 @@ APawn* ATianmenGrayboxGameMode::SpawnDefaultPawnAtTransform_Implementation(ACont
 
 void ATianmenGrayboxGameMode::InitializeScene()
 {
+    const FString Preset = FPlatformMisc::GetEnvironmentVariable(TEXT("ROVER_TIANMEN_PRESET"));
+    if (Preset == TEXT("epic") || Preset == TEXT("high") || Preset == TEXT("medium"))
+    {
+        Scalability::FQualityLevels Quality;
+        Quality.SetFromSingleQualityLevel(Preset == TEXT("epic") ? 3 : Preset == TEXT("high") ? 2 : 1);
+        Quality.ResolutionQuality = 100.f;
+        Scalability::SetQualityLevels(Quality);
+        int32 Volume = 100;
+        if (LexTryParseString(Volume, *FPlatformMisc::GetEnvironmentVariable(TEXT("ROVER_TIANMEN_VOLUME"))))
+        {
+            if (FAudioDeviceHandle Audio = GetWorld()->GetAudioDevice())
+            {
+                Audio->SetTransientPrimaryVolume(FMath::Clamp(Volume, 0, 100) * .01f);
+            }
+        }
+        UE_LOG(LogTemp, Display, TEXT("TIANMEN_PREFERENCES quality=%s volume=%d"), *Preset, Volume);
+    }
     APlayerController* Player = GetWorld()->GetFirstPlayerController();
     ATianmenGrayboxTruck* Truck = Player == nullptr ? nullptr : Cast<ATianmenGrayboxTruck>(Player->GetPawn());
     if (Truck == nullptr)
     {
         UE_LOG(LogTemp, Error, TEXT("Graybox player has no truck pawn after scene startup"));
+    }
+    if (FParse::Param(FCommandLine::Get(), TEXT("TianmenMenu")))
+    {
+        FString Channel;
+        OpenScenario(Truck, TEXT("Start"));
+        if (!Truck || !Truck->HasRoadSupport()
+            || !FParse::Value(FCommandLine::Get(), TEXT("TianmenSurface="), Channel))
+        {
+            FPlatformMisc::RequestExitWithStatus(false, 1);
+            return;
+        }
+        Truck->DisableInput(Player);
+        Truck->SetActorTickEnabled(false);
+        StartTianmenMenuScene(*Truck->Camera, Truck->TwinmotionCargo, Channel);
+        return;
     }
     if (FParse::Param(FCommandLine::Get(), TEXT("TianmenDelivery")))
     {

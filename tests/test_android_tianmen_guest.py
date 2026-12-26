@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
 from json import loads
@@ -5,7 +6,7 @@ from pathlib import Path
 from queue import Queue
 from runpy import run_path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Barrier, Event
 from time import monotonic, sleep
 from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
@@ -54,6 +55,129 @@ class AndroidTianmenGuestTest(TestCase):
         self.assertFalse(loads(guest.action("invalid"))["ok"])
         self.assertEqual(loads(guest.state())["status"], "idle")
         self.assertIsNone(loads(guest.map_data()))
+    def test_server_history_survives_restart_without_credentials_and_switch_requires_login(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            cert = ensure_vehicle_certificate(root / "account-certs", _HOST)
+            ca = (cert / "ca.pem").read_text(encoding="ascii")
+            files = root / "files"
+            with tianmen_account_listener(cert, (_HOST, 0), root / "accounts.sqlite3") as address:
+                guest = self.guest(folder, str(files))
+                self.assertEqual(loads(guest.profiles())["servers"], [])
+                profile = TianmenAccountProfile(*address, ca)
+                second = TianmenAccountProfile(_HOST, 12000 if profile.port != 12000 else 12001, ca)
+                for config in (second, profile):
+                    self.assertTrue(loads(guest.configure(config.to_json()))["ok"])
+                self.assertTrue(loads(guest.check_server())["ok"])
+                self.assertTrue(loads(guest.register("road-user", "private-test-password"))["ok"])
+                self.assertTrue(loads(guest.login("road-user", "private-test-password"))["ok"])
+                self.assertEqual(loads(guest.configure(profile.to_json()))["username"], "road-user")
+                guest._login = replace(guest._login, token="0" * 64)
+                expired = loads(guest.join_code("123456"))
+                self.assertTrue(expired["login_expired"])
+                self.assertIn("重新登录", expired["message"])
+                self.assertNotIn("username", loads(guest.state()))
+                self.assertTrue(loads(guest.login("road-user", "private-test-password"))["ok"])
+                self.assertTrue(loads(guest.logout())["ok"])
+                self.assertNotIn("username", loads(guest.state()))
+                self.assertTrue(loads(guest.login("road-user", "private-test-password"))["ok"])
+                again = self.guest(folder, str(files))
+                endpoints = [f"{item.host}:{item.port}" for item in (profile, second)]
+                self.assertEqual(loads(again.profiles())["servers"], endpoints)
+                self.assertTrue(loads(again.check_server())["ok"])
+                self.assertNotIn("username", loads(again.state()))
+                for path in files.rglob("*"):
+                    if path.is_file():
+                        data = path.read_bytes()
+                        for value in ("road-user", "private-test-password", guest._login.token):
+                            self.assertNotIn(value.encode(), data)
+                self.assertFalse(loads(guest.select_profile(-1))["ok"])
+                self.assertTrue(loads(guest.select_profile(1))["ok"])
+                self.assertNotIn("username", loads(guest.state()))
+                self.assertEqual(loads(self.guest(folder, str(files)).profiles())["servers"], endpoints[::-1])
+            self.assertFalse(loads(again.check_server())["ok"])
+
+    def test_manual_join_uses_same_validation_as_import_and_clears_invite_on_logout(self):
+        with TemporaryDirectory() as folder:
+            cert = ensure_vehicle_certificate(Path(folder), _HOST)
+            ca = (cert / "ca.pem").read_text(encoding="ascii")
+            session = self.guest(folder)
+            for bad in ((0, "A", "key", ca), (19477, "Q", "key", ca),
+                        (19477, "A", "", ca), (19477, "A", "key", "bad")):
+                self.assertFalse(loads(session.manual_invite(_HOST, *bad))["ok"])
+            self.assertTrue(loads(session.manual_invite(_HOST, 19477, "A", "key", ca))["ok"])
+            self.assertEqual(session._invite, DeliveryRoomInvite(_HOST, 19477, "A", "key", ca))
+            self.assertTrue(loads(session.logout())["ok"])
+            self.assertIsNone(session._invite)
+
+    def test_android_host_reissues_six_digit_code_guest_joins_existing_driving_channel(self):
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            cert = ensure_vehicle_certificate(root / "account-certs", _HOST)
+            address = stack.enter_context(tianmen_account_listener(cert, (_HOST, 0), root / "accounts.sqlite3"))
+            profile = TianmenAccountProfile(*address, (cert / "ca.pem").read_text(encoding="ascii"))
+            owner = self.guest(folder, certificate_provider=ensure_vehicle_certificate)
+            peer = self.guest(folder)
+            self.assertFalse(loads(peer.join_code("123456"))["ok"])
+            self.assertFalse(loads(owner.issue_code())["ok"])
+            for session, user in ((owner, "owner"), (peer, "peer")):
+                stack.callback(session.close)
+                self.assertTrue(loads(session.configure(profile.to_json()))["ok"])
+                self.assertTrue(loads(session.register(user, "temporary-test-password"))["ok"])
+                self.assertTrue(loads(session.login(user, "temporary-test-password"))["ok"])
+            self.assertTrue(loads(owner.host(_HOST, _available_base_port(), "B", "short", "normal"))["ok"])
+            def owner_state():
+                return loads(owner.state())
+
+            self.wait_for(owner_state, lambda s: s.get("view", {}).get("controls", {}).get("B", {}).get("receiving"))
+            pending, release = Event(), Event()
+
+            def unavailable():
+                pending.set()
+                if not release.wait(timeout=3):
+                    raise AssertionError("invite blocked the driving worker")
+                raise TianmenAccountError("账号服务暂不可用")
+
+            with patch.object(owner._hosted.room, "issue_invite_code", side_effect=unavailable):
+                try:
+                    self.assertTrue(loads(owner.issue_code())["ok"])
+                    self.assertTrue(pending.wait(timeout=1))
+                    self.assertTrue(owner_state()["code_pending"])
+                    self.assertFalse(loads(owner.issue_code())["ok"])
+                    self.assertTrue(loads(owner.host_invite())["ok"])
+                finally:
+                    release.set()
+                failed = self.wait_for(owner_state, lambda s: not s["code_pending"])
+                self.assertEqual(failed["code_error"], "账号服务暂不可用")
+
+            def issue():
+                self.assertTrue(loads(owner.issue_code())["ok"])
+                issued = self.wait_for(owner_state, lambda s: not s.get("code_pending"))
+                self.assertRegex(issued.get("invite_code", ""), r"^[0-9]{6}$", issued.get("code_error"))
+                return issued["invite_code"]
+
+            first = issue()
+            owner._hosted.code_expires = monotonic() - 1
+            self.assertFalse(owner_state()["invite_code"])
+            second = issue()
+            self.assertNotEqual(first, second)
+            self.assertFalse(loads(peer.join_code(first))["ok"])
+            self.assertTrue(loads(peer.join_code(second))["ok"])
+            self.assertFalse(loads(peer.logout())["ok"])
+            driving = self.wait_for(lambda: loads(peer.state()), lambda s: (
+                s.get("view", {}).get("state", {}).get("elapsed_s", 0) > 0
+            ), tick=owner_state)
+            self.assertEqual(driving["seat"], "A")
+            self.assertNotIn("invite_code", driving)
+            self.assertNotIn("invite_code", self.wait_for(owner_state, lambda s: not s["offer_code"]))
+            self.assertFalse(loads(owner.issue_code())["ok"])
+            self.assertTrue(loads(owner.host_invite())["ok"])
+            self.assertTrue(loads(peer.set_lan_available(False))["ok"])
+            self.wait_for(lambda: loads(peer.state()), lambda s: s["guest_reconnect"] and peer._connection is None)
+            self.assertTrue(loads(peer.set_lan_available(True))["ok"])
+            state = loads(peer.state())
+            self.assertTrue(loads(peer.reconnect(state["reset_required"]))["ok"])
+            self.wait_for(lambda: loads(peer.state()), lambda s: s["status"] == "joined", tick=owner_state)
 
     def test_guest_link_loss_requests_brake_and_disconnects_without_voluntary_leave(self):
         guest = self.guest()
@@ -201,6 +325,25 @@ class AndroidTianmenGuestTest(TestCase):
                 self.assertNotIn("AI", reply["message"])
                 self.assertNotIn("view", reply)
 
+    def test_unconfirmed_leave_does_not_hide_a_lost_link_or_infer_a_seat_departure(self):
+        for before_click in (False, True):
+            with self.subTest(before_click=before_click):
+                guest, connection, _ = self._menu_room()
+                guest._invite = Mock(seat="B")
+                guest._login = Mock(username="guest")
+                connection.error = "连接已中断。"
+                connection.reset_required = True
+                if before_click:
+                    connection.done.set()
+                self.assertEqual(loads(guest.leave())["ok"], not before_click)
+                connection.done.set()
+                state = loads(guest.state())
+                self.assertTrue(state["recovery_active"])
+                self.assertTrue(state["reset_required"])
+                self.assertTrue(state["guest_reconnect_ready"])
+                self.assertNotIn("departure_title", state)
+                self.assertFalse(connection.left_voluntarily.is_set())
+
     def test_final_received_frame_can_report_own_lock_after_socket_closes(self):
         guest = self.guest()
         guest._invite = Mock(seat="A")
@@ -275,6 +418,86 @@ class AndroidTianmenGuestTest(TestCase):
         self.assertEqual(resumed["status"], "joined")
         self.assertFalse(resumed["reset_required"])
         reconnect.close.assert_not_called()
+
+    def test_mobile_3d_geometry_preserves_cliff_gaps_and_terrain_coordinates(self):
+        scene, sim = build_delivery("short", ai_truck=None)
+        road = loads(run_path(str(_GUEST_FILE))["_route_map"](sim))
+        self.assertEqual(road.get("rail_gaps"), [list(gap) for gap in scene.road.guardrail_gaps_m])
+        self.assertEqual(road["terrain"]["step"], scene.terrain.spacing_m)
+        self.assertEqual(road["terrain"]["heights"][2], list(scene.terrain.heights_m[2]))
+        self.assertEqual(road["water"][0], list(scene.watercourse[0]))
+
+    def _menu_room(self):
+        guest = self.guest()
+        connection = DeliveryLanConnection(DeliveryLanConfig(_HOST, 19477, "B", Path("test-ca.pem"), "driver"))
+        guest._connection, guest._status = connection, "joining"
+        _, simulation = build_delivery("short", ai_truck=None)
+        simulation.toggle_parking_brake("B")
+
+        def frame(speed=0., *, receiving=True, parked=False):
+            vehicle = simulation.vehicle("B")
+            simulation._vehicles["B"] = replace(vehicle, parking_brake=parked,
+                                                truck=replace(vehicle.truck, speed_mps=speed))
+            control = {"connected": True, "enabled": True, "receiving": True,
+                       "fault_latched": False, "ai": False, "left": False}
+            connection._latest = {"seat": "B", "state": encode_delivery_snapshot(simulation),
+                                  "controls": {"A": control, "B": dict(control, receiving=receiving)}}
+            self.assertEqual(loads(guest.state())["status"], "joined")
+
+        frame()
+        return guest, connection, frame
+
+    def test_lan_menu_brakes_only_this_seat_and_parks_once_after_fresh_stopped_frames(self):
+        guest, connection, frame = self._menu_room()
+        self.assertTrue(loads(guest.input(1., 0., .2, False))["ok"])
+        self.assertTrue(loads(guest.action("cargo"))["ok"])
+        self.assertTrue(loads(guest.menu(True))["ok"])
+        self.assertEqual(connection._current_input(), MountainDriveInput(0., 1., 0.))
+        self.assertFalse(loads(guest.input(1., 0., 0., False))["ok"])
+        self.assertFalse(loads(guest.action("park"))["ok"])
+        frame()
+        guest.state()
+        guest.state()
+        frame(2.)
+        frame(receiving=False)
+        frame(parked=True)
+        self.assertTrue(connection._actions.empty())
+        frame()
+        self.assertEqual(connection._actions.get_nowait(), "park")
+        self.assertTrue(loads(guest.menu(True))["ok"])
+        frame()
+        frame()
+        self.assertTrue(connection._actions.empty())
+        self.assertTrue(loads(guest.menu(False))["ok"])
+        self.assertTrue(loads(guest.input(1., 0., 0., False))["ok"])
+        self.assertEqual(connection._current_input().throttle, 1.)
+        self.assertTrue(loads(guest.action("cargo"))["ok"])
+
+    def test_lan_menu_cancels_pending_park_on_disconnect_or_leave(self):
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                guest, connection, frame = self._menu_room()
+                self.assertTrue(loads(guest.menu(True))["ok"])
+                frame()
+                frame()
+                self.assertFalse(connection._actions.empty())
+                if disconnect:
+                    guest.set_lan_available(False)
+                else:
+                    guest.leave()
+                self.assertTrue(connection._actions.empty())
+                self.assertFalse(loads(guest.menu(True))["ok"])
+                self.assertFalse(loads(guest.input(1., 0., 0., False))["ok"])
+
+    def test_lan_gear_matches_desktop_and_rejects_invalid_gear(self):
+        guest = self.guest()
+        connection = DeliveryLanConnection(DeliveryLanConfig(_HOST, 19477, "A", Path("test-ca.pem"), "owner"))
+        with patch.object(guest, "_drive_connection", return_value=connection):
+            self.assertTrue(loads(guest.input(1.0, 0.0, 0.0, False, 100, "1"))["ok"])
+            self.assertEqual(connection._current_input().gear.value, "1")
+            self.assertEqual(connection._current_input().forward_speed_limit_mps, 2.)
+            self.assertFalse(loads(guest.input(1.0, 0.0, 0.0, False, 100, "9"))["ok"])
+            self.assertEqual(connection._current_input().gear.value, "1")
 
     def test_android_input_moves_a_loaded_truck_uphill_using_the_shared_speed_band(self):
         guest = self.guest()
@@ -441,6 +664,76 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertEqual(len(matches), 1)
             self.assertEqual(matches[0]["result"]["reason"], "both_left")
 
+    def test_windows_owner_and_android_leave_together_or_preserve_guest_outage(self):
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            root = Path(folder)
+            cert = ensure_vehicle_certificate(root / "accounts", _HOST)
+            endpoint = stack.enter_context(tianmen_account_listener(cert, (_HOST, 0), root / "accounts.sqlite3"))
+            profile = TianmenAccountProfile(*endpoint, (cert / "ca.pem").read_text(encoding="ascii"))
+            for username in ("owner", "guest"):
+                register_tianmen_account(profile, username, f"{username}-test-password")
+            owner = login_tianmen_account(profile, "owner", "owner-test-password")
+            guest = self.guest()
+            stack.callback(guest.close)
+            self.assertTrue(loads(guest.configure(profile.to_json()))["ok"])
+            self.assertTrue(loads(guest.login("guest", "guest-test-password"))["ok"])
+            for index, outage in enumerate((False, True), start=1):
+                with self.subTest(outage=outage):
+                    config = DeliveryLanConfig(_HOST, _available_base_port(), "A", None, f"owner-{index}",
+                                               accounts=profile, login=owner)
+                    host = DeliveryLanConnection(config, DeliveryLanHost("short", "normal", root / "tls", f"guest-{index}"))
+                    stack.callback(host.close, wait=True)
+                    host.start()
+                    self.wait_for(host.consume_snapshot, lambda view: view["seat"] == "A")
+                    host.activate_input()
+                    self.assertTrue(loads(guest.manual_invite(_HOST, config.base_port, "B", f"guest-{index}",
+                                                             host.ca_file.read_text("ascii")))["ok"])
+                    self.assertTrue(loads(guest.join())["ok"])
+                    state = lambda: loads(guest.state())
+                    self.wait_for(state, lambda value: value.get("view", {}).get("state", {}).get("elapsed_s", 0) > 0)
+                    if outage:
+                        guest.set_lan_available(False)
+                        self.wait_for(state, lambda value: value["recovery_active"] and guest._connection is None)
+                        frame = self.wait_for(host.consume_snapshot, lambda view: not view["controls"]["B"]["connected"])
+                        self.assertFalse(frame["controls"]["B"]["left"])
+                        host.leave()
+                        self.assertTrue(host.done.wait(3))
+                        self.assertTrue(host.room.can_resume)
+                        self.assertIsNone(host.leave_snapshot["state"]["result"])
+                        self.assertTrue(host.leave_snapshot["controls"]["A"]["ai"])
+                        # A distinct, confirmed owner action is required to abort the retained room.
+                        host.room.close()
+                    else:
+                        gate = Barrier(2, timeout=3)
+
+                        def simultaneous_leave():
+                            gate.wait()
+                            host.leave()
+
+                        with ThreadPoolExecutor(1) as executor:
+                            host_exit = executor.submit(simultaneous_leave)
+                            gate.wait()
+                            self.assertTrue(loads(guest.leave())["ok"])
+                            host_exit.result()
+                        self.assertTrue(host.done.wait(3))
+                        self.assertTrue(host.left_voluntarily.is_set(), host.error)
+                        final = self.wait_for(state, lambda value: value["status"] == "closed")
+                        self.assertFalse(final["recovery_active"])
+                        self.assertTrue(final.get("departure_title"))
+                    self.assertTrue(host.room.done.wait(6))
+                    self.assertFalse(host.room.can_resume)
+                    self.assertIsNone(host.room.archive_warning)
+                    matches = list_player_matches(profile, owner)
+                    self.assertEqual(matches, loads(guest.history())["records"])
+                    self.assertEqual(len(matches), index)
+                    self.assertIsNotNone(matches[0]["closed_at"])
+                    if outage:
+                        self.assertEqual(matches[0]["status"], "aborted")
+                        self.assertIsNone(matches[0]["result"])
+                    else:
+                        self.assertEqual(matches[0]["status"], "finished")
+                        self.assertEqual(matches[0]["result"]["reason"], "both_left")
+
     def test_host_network_pause_locks_only_a_playing_owner_and_guest_can_return_first(self):
         with TemporaryDirectory() as folder, ExitStack() as stack:
             root = Path(folder)
@@ -559,6 +852,14 @@ class AndroidTianmenGuestTest(TestCase):
             left = self.wait_for(state, lambda value: value["status"] == "closed" and value["host_returnable"])
             self.assertIn("AI 已接管 B 车", left["message"])
             self.wait_for(windows.consume_snapshot, lambda view: view["controls"]["B"]["ai"])
+            self.assertFalse(loads(host.configure(profile.to_json()))["ok"])
+            self.assertTrue(loads(host.logout())["ok"])
+            self.assertTrue(state()["host_active"])
+            self.assertFalse(state()["host_returnable"])
+            self.assertFalse(loads(host.return_to_host())["ok"])
+            self.assertFalse(loads(host.host_invite())["ok"])
+            self.assertNotIn("invite_code", state())
+            self.assertTrue(loads(host.login("android", "android-test-password"))["ok"])
             self.assertFalse(loads(host.return_to_host(True))["ok"])
             with patch("rover.desktop.mountain_lan_client.issue_login_seat_ticket",
                        side_effect=TianmenAccountError("test account explicitly denied")):
@@ -597,6 +898,7 @@ class AndroidTianmenGuestTest(TestCase):
             self.assertTrue(loads(host.dismiss_recovery())["ok"])
             self.assertTrue(loads(host.login("windows", "windows-test-password"))["ok"])
             self.assertFalse(loads(host.return_to_host())["ok"])
+            self.assertFalse(state()["host_returnable"])
             self.assertFalse(state()["recovery_ready"])
             self.assertTrue(loads(host.login("android", "android-test-password"))["ok"])
             self.assertTrue(state()["recovery_ready"])
@@ -688,10 +990,12 @@ class AndroidTianmenGuestTest(TestCase):
             result = driver_view["state"]["result"]
             self.assertTrue(result["succeeded"])
             self.assertEqual(result, host_view["view"]["state"]["result"])
+            self.assertTrue(host_view.get("destinations", {}).get("A", {}).get("ready"))
             self.assertTrue(all(vehicle["cargo_serviced"] for vehicle in result["vehicles"]))
 
             matches = self.wait_for(lambda: list_player_matches(profile, windows_login),
                                     lambda value: value and value[0]["status"] == "finished")
+            self.assertEqual(loads(host.history())["records"][0]["result"], matches[0]["result"])
             self.assertEqual(matches[0]["members"], {"A": "android", "B": "windows"})
             self.assertEqual(matches[0]["result"], result)
             android_login = login_tianmen_account(profile, "android", "android-test-password")

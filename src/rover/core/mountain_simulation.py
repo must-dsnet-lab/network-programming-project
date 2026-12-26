@@ -107,6 +107,7 @@ class TruckState:
     dimensions: TruckDimensions
     pitch_rad: float = 0.0
     reversing: bool = False
+    roll_rad: float = 0.0  # Positive when the truck's right side is lower.
 
 
 def _at_road_point(

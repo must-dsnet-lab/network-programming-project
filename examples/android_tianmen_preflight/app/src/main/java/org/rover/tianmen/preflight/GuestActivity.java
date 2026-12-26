@@ -3,6 +3,8 @@ package org.rover.tianmen.preflight;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.res.ColorStateList;
@@ -15,9 +17,10 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.text.InputType;
 import android.util.Log;
-import android.view.MotionEvent;
+import android.widget.Toast;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
@@ -34,6 +37,7 @@ import com.chaquo.python.PyObject;
 import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -44,7 +48,6 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -57,20 +60,15 @@ public final class GuestActivity extends Activity {
     private static final int PICK_ACCOUNT = 1;
     private static final int PICK_INVITE = 2;
     private static final int EXPORT_INVITE = 3;
+    private static final int PICK_CA = 4;
     private static final int DEFAULT_ROOM_PORT = 19477;
     private static final String[] ROUTES = {"short", "medium", "long"};
     private static final String[] DIFFICULTIES = {"easy", "normal", "hard"};
     private static final String[] SEATS = {"A", "B"};
-    private static final String[] FORWARD_SPEED_LIMITS = {"6 km/h", "14 km/h", "24 km/h", "36 km/h", "48 km/h"};
+    private static final int EXPORT_CSV = 5;
     private static final int MAX_FILE_BYTES = 16_384;
-    private static final int POLL_MS = 65;
     private static final int HOST_LOBBY_POLL_MS = 500;
     private static final int LAN_CHECK_MS = 125;
-    private static final int LEFT = 0;
-    private static final int RIGHT = 1;
-    private static final int FORWARD = 2;
-    private static final int BRAKE = 3;
-    private static final int REVERSE = 4;
     private static final int BACKGROUND = Color.rgb(20, 34, 36);
     private static final int SURFACE = Color.rgb(32, 50, 53);
     private static final int CONTROL = Color.rgb(62, 84, 79);
@@ -82,26 +80,45 @@ public final class GuestActivity extends Activity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private final int[] fingers = {-1, -1, -1, -1, -1};
-    private final Button[] touchButtons = new Button[fingers.length];
     private final Runnable pollTask = this::poll;
     private final Runnable lanCheck = this::refreshLanAvailability;
     private final LanAddresses lan = new LanAddresses();
-    private int forwardSpeedIndex = 2;
+    private FrameLayout page, roadSpace;
+    private TransportHome home;
+    private TextView lobbyTitle;
+    private LinearLayout hostCard, joinCard;
+    private LocalTrip offline;
+    private View records;
+    private boolean accountOnly, onlineHistoryPending;
+    private String accountName = "";
+    private PyObject local;
+    private DrivePane pane;
+    private SeatCommand input = SeatCommand.BRAKE;
+    private AlertDialog driveMenu;
+    private long noticeUntil;
+    private int recordGeneration;
     private PyObject guest;  // The worker owns the Python bridge.
     private ScrollView lobby;
     private LinearLayout driving;
-    private DriveMap map;
     private TextView accountInfo;
+    private TextView serverInfo;
+    private String[] servers = new String[0];
+    private LinearLayout loginForm;
+    private Button switchServer;
+    private Button refreshServer;
+    private Button logout;
     private TextView inviteInfo;
     private TextView lobbyNotice;
-    private TextView dashboard;
     private TextView driveNotice;
     private TextView hostInfo;
     private EditText username;
     private EditText password;
     private Button importAccount;
     private Button importInvite;
+    private Button manualInvite;
+    private EditText manualCertificate;
+    private EditText roomCode;
+    private Button joinByCode;
     private Button register;
     private Button login;
     private Button join;
@@ -111,11 +128,15 @@ public final class GuestActivity extends Activity {
     private Button resetHost;
     private Button closeHost;
     private Button exportInvite;
-    private Button speedLimit;
-    private Button park;
-    private Button cargo;
+    private LinearLayout inviteBar;
+    private Button copyCode;
+    private Button refreshCode;
+    private boolean codeRequested;
+    private boolean codePending;
+    private boolean codeAvailable;
+    private String invitationCode = "";
+    private String codeError = "";
     private Button leave;
-    private LinearLayout driveControls;
     private LinearLayout recoveryBar;
     private TextView recoveryStatus;
     private Button reconnect;
@@ -161,12 +182,22 @@ public final class GuestActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().setStatusBarColor(BACKGROUND);
         getWindow().setNavigationBarColor(BACKGROUND);
-        FrameLayout page = new FrameLayout(this);
+        page = new FrameLayout(this);
         page.setBackgroundColor(BACKGROUND);
         page.setFitsSystemWindows(true);
         lobby = buildLobby();
         driving = buildDriving();
+        home = new TransportHome(this, new TransportHome.Actions() {
+            public void drive(String route, String difficulty, String seat, boolean both) {
+                startOffline(route, difficulty, seat, both);
+            }
+            public void network(boolean account) { openNetwork(account); }
+            public void records() { openRecords(false); }
+            public void exit() { confirmExit(); }
+        });
+        page.addView(home);
         page.addView(lobby);
+        lobby.setVisibility(View.GONE);
         page.addView(driving);
         driving.setVisibility(View.GONE);
         setContentView(page);
@@ -174,7 +205,180 @@ public final class GuestActivity extends Activity {
         refreshLanAvailability();
         updateButtons();
         if (isDebuggable() && getIntent().getBooleanExtra("load_test_files", false)) {
+            home.setVisibility(View.GONE);
+            lobby.setVisibility(View.VISIBLE);
             loadTestFiles();
+        }
+    }
+
+    private void mainMenu() {
+        if (roomTracked || offline != null) return;
+        hideKeyboard();
+        password.setText("");
+        onlineHistoryPending = false;
+        recordGeneration++;
+        if (records != null) page.removeView(records);
+        records = null;
+        lobby.setVisibility(View.GONE);
+        home.home();
+        home.setVisibility(View.VISIBLE);
+        updateButtons();
+    }
+
+    private void openNetwork(boolean account) {
+        if (working || offline != null || roomTracked) return;
+        mainMenu();
+        accountOnly = account;
+        home.setVisibility(View.GONE);
+        lobby.setVisibility(View.VISIBLE);
+        lobby.scrollTo(0, 0);
+        updateButtons();
+        refreshServers(-1);
+    }
+
+    private void startOffline(String route, String difficulty, String seat, boolean both) {
+        if (roomTracked || offline != null || destroyed) return;
+        if (working) {
+            toast("正在处理上一项请求，请稍候。");
+            return;
+        }
+        if (hostActive) {
+            toast("自建房间仍在运行，请先在局域网联机中关闭房间。");
+            return;
+        }
+        home.setVisibility(View.GONE);
+        offline = new LocalTrip(this, worker, this::localCall, () -> {
+            page.removeView(offline);
+            offline = null;
+            mainMenu();
+        }, home, route, difficulty, seat, both);
+        page.addView(offline);
+    }
+
+    private void confirmExit() {
+        if (hostActive) { confirmCloseHost(); return; }
+        new AlertDialog.Builder(this).setTitle("退出天门山运输？")
+            .setNegativeButton("取消", null).setPositiveButton("退出游戏", (d, b) -> finish()).show();
+    }
+
+    private void networkMenu() {
+        if (!roomTracked || leaving || destroyed || (driveMenu != null && driveMenu.isShowing())) return;
+        if (recovering) {
+            driveMenu = new AlertDialog.Builder(this).setTitle("驾驶连接已中断")
+                .setMessage("返回大厅只保留本局信息。若要交给 AI 或与队友一起结束本局，请先重连，再确认离开。")
+                .setNegativeButton("留在驾驶室", null)
+                .setPositiveButton("返回大厅", (d,b) -> exitRoom()).show();
+            return;
+        }
+        suspendInput();
+        worker.execute(() -> request("menu", true));
+        showNetworkDialog(new AlertDialog.Builder(this).setTitle("局域网联机   ·   本车制动中")
+            .setItems(new String[]{"继续驾驶","房间信息","操作说明","暂时离开房间"}, (d, item) -> {
+                if (item == 1 || item == 2) {
+                    String info = hosting ? "本机为房主" : "本机为队友";
+                    info += invitationCode.isEmpty() ? "" : "\n邀请口令   " + invitationCode;
+                    info += "\n打开菜单后本车制动，停稳后驻车。房间继续运行。";
+                    showNetworkDialog(new AlertDialog.Builder(this).setTitle(item == 1 ? "房间信息" : "操作说明")
+                        .setMessage(item == 1 ? info : TransportHome.HELP)
+                        .setPositiveButton("继续驾驶", null).show());
+                } else if (item == 3) {
+                    showNetworkDialog(new AlertDialog.Builder(this).setTitle("暂时离开房间？")
+                        .setMessage("运输开始后，由 AI 接替已离开的驾驶席。双方都主动离开将结束本局。")
+                        .setNegativeButton("继续驾驶", null)
+                        .setPositiveButton("确认离开", (v,b) -> exitRoom()).show());
+                }
+            }).show());
+    }
+
+    private void showNetworkDialog(AlertDialog dialog) {
+        driveMenu = dialog;
+        dialog.setOnDismissListener(d -> {
+            // Opening a child dialog dismisses the old one. Keep braking across that handoff.
+            if (destroyed || driveMenu != dialog) return;
+            driveMenu = null;
+            worker.execute(() -> request("menu", false));
+            updateButtons();
+        });
+        updateButtons();
+    }
+
+    private void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+    }
+
+    private void openRecords(boolean online) {
+        if (working || roomTracked || offline != null) return;
+        if (online && !signedIn) {
+            openNetwork(false);
+            onlineHistoryPending = true;
+            return;
+        }
+        onlineHistoryPending = false;
+        int generation = ++recordGeneration;
+        setWorking(true);
+        worker.execute(() -> {
+            JSONObject reply = online ? request("history") : localCall("history");
+            post(() -> {
+                setWorking(false);
+                if (generation != recordGeneration) return;
+                if (!passed(reply)) {
+                    if (reply.optBoolean("login_expired")) {
+                        signedIn = false;
+                        openNetwork(false);
+                        onlineHistoryPending = true;
+                    }
+                    toast(message(reply));
+                    return;
+                }
+                if (records != null) page.removeView(records);
+                records = TripRecords.records(this, online, reply.optJSONArray("records"),
+                        this::mainMenu, () -> openRecords(!online), this::exportCsv);
+                page.addView(records);
+                home.setVisibility(View.GONE);
+                lobby.setVisibility(View.GONE);
+            });
+        });
+    }
+
+    private void exportCsv() {
+        Intent create = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/csv").putExtra(Intent.EXTRA_TITLE, "Tianmen-local.csv");
+        try { startActivityForResult(create, EXPORT_CSV); }
+        catch (ActivityNotFoundException e) { toast("请安装可保存文件的文档管理器。"); }
+    }
+
+    private void saveCsv(Uri target) {
+        worker.execute(() -> {
+            JSONObject reply = localCall("csv_export");
+            if (!passed(reply)) { post(() -> toast(message(reply))); return; }
+            try (OutputStream out = getContentResolver().openOutputStream(target, "wt")) {
+                if (out == null) throw new IOException("Unavailable output");
+                out.write(reply.optString("csv").getBytes(StandardCharsets.UTF_8));
+            } catch (IOException | RuntimeException e) {
+                post(() -> toast("未能导出本机记录，请检查保存位置。"));
+                return;
+            }
+            post(() -> toast("本机记录已导出。"));
+        });
+    }
+
+    private JSONObject localCall(String action, Object... args) {
+        try {
+            if (local == null) {
+                ensurePython();
+                local = Python.getInstance().getModule("local_delivery")
+                    .callAttr("LocalDelivery", getFilesDir().getAbsolutePath());
+            }
+            return new JSONObject(local.callAttr(action, args).toString());
+        } catch (RuntimeException | JSONException e) {
+            debug("offline=FAIL operation=" + action + " type=" + e.getClass().getSimpleName());
+            return new JSONObject();
+        }
+    }
+
+    private void ensurePython() {
+        synchronized (Python.class) {
+            if (!Python.isStarted()) Python.start(new AndroidPlatform(getApplicationContext()));
         }
     }
 
@@ -183,22 +387,43 @@ public final class GuestActivity extends Activity {
         LinearLayout content = column(18);
         scroll.addView(content);
         content.setFocusableInTouchMode(true);
-        add(content, label("天门山 · 局域网运输", 26, TEXT, true), 0);
+        LinearLayout top = row();
+        Button back = button("←  返回主菜单", false);
+        back.setOnClickListener(v -> mainMenu());
+        top.addView(back, dp(129), dp(46));
+        lobbyTitle = label("   局域网联机", 21, TEXT, true);
+        fillRow(top, lobbyTitle, 8);
+        add(content, top, 0);
 
         LinearLayout accounts = card();
         add(content, accounts, 14);
         add(accounts, label("玩家账号", 17, TEXT, true), 0);
-        importAccount = button("导入账号服务配置", false);
+        serverInfo = label("", 14, MUTED, false);
+        add(accounts, serverInfo, 6);
+        LinearLayout serversRow = row();
+        importAccount = button("导入服务配置", false);
         importAccount.setOnClickListener(view -> pick(PICK_ACCOUNT));
-        add(accounts, importAccount, 8);
-        accountInfo = label("选择开发端提供的 tianmen-accounts.json。", 14, MUTED, false);
+        switchServer = button("切换服务器", false);
+        switchServer.setOnClickListener(view -> new AlertDialog.Builder(this)
+                .setTitle("选择服务器 · 切换后需重新登录")
+                .setItems(servers, (dialog, index) -> refreshServers(index))
+                .setNegativeButton("取消", null).show());
+        refreshServer = button("刷新状态", false);
+        refreshServer.setOnClickListener(view -> refreshServers(-1));
+        fillRow(serversRow, importAccount, 0);
+        fillRow(serversRow, switchServer, 8);
+        fillRow(serversRow, refreshServer, 8);
+        add(accounts, serversRow, 8);
+        accountInfo = label("首次连接请导入 tianmen-accounts.json。", 14, MUTED, false);
         add(accounts, accountInfo, 6);
+        loginForm = column(0);
+        add(accounts, loginForm, 0);
         LinearLayout fields = row();
         username = field("用户名", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         password = field("密码", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         fillRow(fields, username, 0);
         fillRow(fields, password, 8);
-        add(accounts, fields, 6);
+        add(loginForm, fields, 6);
         LinearLayout accountButtons = row();
         login = button("登录", true);
         register = button("注册并登录", false);
@@ -206,12 +431,25 @@ public final class GuestActivity extends Activity {
         register.setOnClickListener(view -> signIn(true));
         fillRow(accountButtons, login, 0);
         fillRow(accountButtons, register, 8);
-        add(accounts, accountButtons, 6);
+        add(loginForm, accountButtons, 6);
+        logout = button("退出登录 / 切换账号", false);
+        logout.setOnClickListener(view -> {
+            if (hostActive || invitationReady) {
+                new AlertDialog.Builder(this).setTitle("退出登录")
+                        .setMessage(hostActive ? "自建房间会保留，重新登录原账号后可返回。"
+                                : "本机保存的本局邀请会清除，已保存的账号服务器会保留。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("退出登录", (dialog, which) -> signOut()).show();
+            } else {
+                signOut();
+            }
+        });
+        add(accounts, logout, 6);
 
-        LinearLayout hostRoom = card();
+        LinearLayout hostRoom = hostCard = card();
         add(content, hostRoom, 12);
         add(hostRoom, label("创建房间", 17, TEXT, true), 0);
-        hostInfo = label("登录后选择路线和座位，建房后可导出邀请。", 14, MUTED, false);
+        hostInfo = label("", 14, MUTED, false);
         add(hostRoom, hostInfo, 6);
         createRoom = button("创建房间", true);
         createRoom.setOnClickListener(view -> showCreateRoom());
@@ -226,13 +464,34 @@ public final class GuestActivity extends Activity {
         closeHost.setOnClickListener(view -> confirmCloseHost());
         add(hostRoom, closeHost, 4);
 
-        LinearLayout room = card();
+        LinearLayout room = joinCard = card();
         add(content, room, 12);
         add(room, label("加入队友房间", 17, TEXT, true), 0);
+        LinearLayout codeRow = row();
+        // Keep the numeric keyboard without silently filtering pasted text before validation.
+        roomCode = field("六位邀请口令", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        roomCode.setRawInputType(InputType.TYPE_CLASS_NUMBER);
+        joinByCode = button("口令加入", true);
+        joinByCode.setOnClickListener(view -> {
+            String code = roomCode.getText().toString().trim();
+            if (code.isEmpty() || code.length() > 100) {
+                roomCode.setError("请输入六位数字");
+                return;
+            }
+            requestDrive(false, "join_code", code);
+        });
+        fillRow(codeRow, roomCode, 0);
+        fillRow(codeRow, joinByCode, 8);
+        add(room, codeRow, 6);
+        LinearLayout otherMethods = row();
+        manualInvite = button("手动输入", false);
+        manualInvite.setOnClickListener(view -> showManualInvite());
         importInvite = button("导入房间邀请", false);
         importInvite.setOnClickListener(view -> pick(PICK_INVITE));
-        add(room, importInvite, 8);
-        inviteInfo = label("选择房主发来的 .rover-room。", 14, MUTED, false);
+        fillRow(otherMethods, manualInvite, 0);
+        fillRow(otherMethods, importInvite, 8);
+        add(room, otherMethods, 8);
+        inviteInfo = label("口令由房主生成，双方需使用同一台账号服务器。", 14, MUTED, false);
         add(room, inviteInfo, 6);
         join = button("加入房间", true);
         join.setOnClickListener(view -> joinRoom());
@@ -247,52 +506,40 @@ public final class GuestActivity extends Activity {
     }
 
     private LinearLayout buildDriving() {
-        LinearLayout panel = column(10);
-        LinearLayout header = row();
-        dashboard = label("正在进入房间…", 18, TEXT, true);
-        fillRow(header, dashboard, 0);
-        speedLimit = button("限速 " + FORWARD_SPEED_LIMITS[forwardSpeedIndex], false);
-        speedLimit.setOnClickListener(view -> chooseForwardSpeed());
-        header.addView(speedLimit, new LinearLayout.LayoutParams(dp(126), dp(46)));
-        leave = button("退出房间", false);
-        leave.setOnClickListener(view -> exitRoom());
-        header.addView(leave, new LinearLayout.LayoutParams(dp(114), dp(46)));
-        add(panel, header, 0);
+        LinearLayout panel = column(0);
+        panel.setBackgroundColor(BACKGROUND);
+        inviteBar = row();
+        copyCode = button("邀请口令", true);
+        copyCode.setOnClickListener(view -> copyInviteCode());
+        refreshCode = button("刷新口令", false);
+        refreshCode.setOnClickListener(view -> issueInviteCode());
         exportInvite = button("导出房间邀请", false);
         exportInvite.setOnClickListener(view -> exportHostInvite());
-        add(panel, exportInvite, 4);
-        map = new DriveMap(this);
-        panel.addView(map, new LinearLayout.LayoutParams(-1, 0, 1f));
+        fillRow(inviteBar, copyCode, 0);
+        fillRow(inviteBar, refreshCode, 8);
+        fillRow(inviteBar, exportInvite, 8);
+        add(panel, inviteBar, 4);
+        roadSpace = new FrameLayout(this);
+        panel.addView(roadSpace, new LinearLayout.LayoutParams(-1, 0, 1f));
+        // Overlay occasional messages. Relayout of the GL surface used to move the
+        // steering centre while a finger was turning it.
+        LinearLayout messages = column(0);
+        roadSpace.addView(messages, new FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM));
         driveNotice = label("", 14, MUTED, false);
-        add(panel, driveNotice, 6);
-
-        driveControls = row();
-        LinearLayout steering = row();
-        addTouch(steering, LEFT, "左转", 0, false);
-        addTouch(steering, RIGHT, "右转", 6, false);
-        fillRow(driveControls, steering, 0);
-        LinearLayout operations = row();
-        park = button("解除驻车", false);
-        cargo = button("装卸货", false);
-        park.setOnClickListener(view -> vehicleAction("park"));
-        cargo.setOnClickListener(view -> vehicleAction("cargo"));
-        fillRow(operations, park, 0);
-        fillRow(operations, cargo, 6);
-        fillRow(driveControls, operations, 15);
-        LinearLayout pedals = row();
-        addTouch(pedals, REVERSE, "倒车", 0, false);
-        addTouch(pedals, BRAKE, "制动", 6, false);
-        addTouch(pedals, FORWARD, "油门", 6, true);
-        fillRow(driveControls, pedals, 15);
-        add(panel, driveControls, 6);
-
-        // Replace just the pedals and steering. Keep the last road view and camera in place.
+        driveNotice.setGravity(android.view.Gravity.CENTER);
+        driveNotice.setPadding(dp(8), dp(2), dp(8), dp(3));
+        driveNotice.setBackgroundColor(0xee102326);
+        driveNotice.setVisibility(View.GONE);
+        add(messages, driveNotice, 0);
         recoveryBar = row();
         recoveryBar.setBackground(rounded(SURFACE));
-        recoveryBar.setPadding(dp(14), dp(6), dp(6), dp(6));
+        recoveryBar.setPadding(dp(3), dp(4), dp(3), dp(4));
         recoveryStatus = label("", 17, FAIL, true);
         recoveryStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
         fillRow(recoveryBar, recoveryStatus, 0);
+        leave = button("返回大厅", false);
+        leave.setOnClickListener(v -> exitRoom());
+        recoveryBar.addView(leave, new LinearLayout.LayoutParams(dp(85), dp(48)));
         reconnect = button("重连本局", true);
         reconnect.setOnClickListener(view -> retryDrive(false));
         recoveryBar.addView(reconnect, new LinearLayout.LayoutParams(dp(146), dp(48)));
@@ -301,49 +548,25 @@ public final class GuestActivity extends Activity {
         resetAndReconnect.setOnClickListener(view -> retryDrive(true));
         recoveryBar.addView(resetAndReconnect, new LinearLayout.LayoutParams(dp(146), dp(48)));
         recoveryBar.setVisibility(View.GONE);
-        add(panel, recoveryBar, 6);
+        add(messages, recoveryBar, 0);
         return panel;
     }
 
-    private void chooseForwardSpeed() {
-        clearTouches();
-        new AlertDialog.Builder(this).setTitle("前进限速")
-                .setSingleChoiceItems(FORWARD_SPEED_LIMITS, forwardSpeedIndex, (dialog, choice) -> {
-                    forwardSpeedIndex = choice;
-                    speedLimit.setText("限速 " + FORWARD_SPEED_LIMITS[choice]);
-                    dialog.dismiss();
-                }).setNegativeButton("取消", null).show();
-    }
-
-    private void addTouch(LinearLayout group, int control, String name, int gap, boolean primary) {
-        Button button = button(name, primary);
-        touchButtons[control] = button;
-        button.setOnTouchListener((view, event) -> {
-            if (!mayDrive()) return false;
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    fingers[control] = event.getPointerId(0);
-                    button.setPressed(true);
-                    break;
-                case MotionEvent.ACTION_POINTER_UP:
-                    if (event.getPointerId(event.getActionIndex()) != fingers[control]) break;
-                    releaseButton(control);
-                    break;
-                case MotionEvent.ACTION_UP:
-                    releaseButton(control);
-                    button.performClick();
-                    break;
-                case MotionEvent.ACTION_CANCEL:
-                    releaseButton(control);
-                    break;
-                default:
-                    break;
-            }
-            return true;
-        });
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(60), 1f);
-        params.leftMargin = dp(gap);
-        group.addView(button, params);
+    private void installPane(String seat, JSONObject road) {
+        if (pane == null) {
+            pane = new DrivePane(this, seat, false, new DrivePane.Listener() {
+                @Override public void onInput(String driver, float throttle, float brake, float steer,
+                                              boolean reverse, int limit, String gear) {
+                    input = new SeatCommand(throttle, brake, steer, reverse, limit, gear);
+                }
+                @Override public void onAction(String driver, String action) { vehicleAction(action); }
+                @Override public void onMenu(String driver) { networkMenu(); }
+            });
+            pane.setOnline(true);
+            pane.setDrivingEnabled(false);
+            roadSpace.addView(pane, 0, new FrameLayout.LayoutParams(-1, -1));
+        }
+        pane.setRoad(road);
     }
 
     private void pick(int requestCode) {
@@ -361,23 +584,165 @@ public final class GuestActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         super.onActivityResult(code, result, data);
+        if (code == EXPORT_CSV) {
+            if (result == RESULT_OK && data != null && data.getData() != null) saveCsv(data.getData());
+            return;
+        }
         if (code == EXPORT_INVITE) {
             finishExport(result == RESULT_OK && data != null ? data.getData() : null);
             return;
         }
-        if ((code != PICK_ACCOUNT && code != PICK_INVITE) || result != RESULT_OK || data == null) return;
+        if ((code != PICK_ACCOUNT && code != PICK_INVITE && code != PICK_CA)
+                || result != RESULT_OK || data == null) return;
         Uri selected = data.getData();
         if (selected == null) return;
         setWorking(true);
         worker.execute(() -> {
             try (InputStream file = getContentResolver().openInputStream(selected)) {
-                JSONObject resultJson = request(code == PICK_ACCOUNT ? "configure" : "invite", readDocument(file));
+                String text = readDocument(file);
+                if (code == PICK_CA) {
+                    post(() -> {
+                        if (manualCertificate != null) manualCertificate.setText(text);
+                    });
+                    return;
+                }
+                JSONObject resultJson = request(code == PICK_ACCOUNT ? "configure" : "invite", text);
                 post(() -> applyImport(code, resultJson));
+                if (code == PICK_ACCOUNT && passed(resultJson)) detectServer();
             } catch (IOException | RuntimeException error) {
-                post(() -> show(lobbyNotice, "读取文件失败。请核对文件类型及大小后重试。", FAIL));
+                post(() -> {
+                    if (code == PICK_CA && manualCertificate != null) {
+                        manualCertificate.setError("读取失败，请选择房主提供的公开 CA 文件。");
+                    } else {
+                        show(code == PICK_ACCOUNT ? serverInfo : lobbyNotice, "读取文件失败。请核对文件类型及大小后重试。", FAIL);
+                    }
+                });
             } finally {
                 post(() -> setWorking(false));
             }
+        });
+    }
+
+    private void refreshServers(int selected) {
+        setWorking(true);
+        show(serverInfo, "正在检测账号服务器…", MUTED);
+        worker.execute(() -> {
+            if (selected >= 0) {
+                JSONObject result = request("select_profile", selected);
+                post(() -> applyImport(PICK_ACCOUNT, result));
+                if (!passed(result)) {
+                    post(() -> setWorking(false));
+                    return;
+                }
+            }
+            detectServer();
+            post(() -> setWorking(false));
+        });
+    }
+
+    private void detectServer() {
+        JSONObject reply = request("profiles");
+        JSONArray entries = reply.optJSONArray("servers");
+        if (!passed(reply) || entries == null || entries.length() == 0) {
+            post(() -> {
+                servers = new String[0];
+                profileReady = false;
+                show(serverInfo, passed(reply) ? "未保存服务器" : message(reply), passed(reply) ? MUTED : FAIL);
+            });
+            return;
+        }
+        String[] addresses = new String[entries.length()];
+        for (int i = 0; i < addresses.length; i++) addresses[i] = entries.optString(i);
+        post(() -> {
+            servers = addresses;
+            profileReady = true;
+            if (!signedIn) show(accountInfo, "请登录或注册账号。", MUTED);
+            show(serverInfo, addresses[0] + " · 正在检测…", MUTED);
+        });
+        JSONObject status = request("check_server");
+        post(() -> show(serverInfo, addresses[0] + " · " + (passed(status) ? "可连接" : message(status)),
+                passed(status) ? GOOD : FAIL));
+    }
+
+    private void clearAccount() {
+        signedIn = invitationReady = guestReconnect = guestReconnectReady = false;
+        if (!hostActive) resetRequired = false;
+        password.setText("");
+        username.setText("");
+        roomCode.setText("");
+        show(accountInfo, "请登录或注册账号。", MUTED);
+        show(inviteInfo, "口令由房主生成，双方需使用同一台账号服务器。", MUTED);
+    }
+
+    private void signOut() {
+        setWorking(true);
+        worker.execute(() -> {
+            JSONObject reply = request("logout");
+            post(() -> {
+                if (passed(reply)) {
+                    clearAccount();
+                    show(lobbyNotice, "", MUTED);
+                } else {
+                    show(accountInfo, message(reply), FAIL);
+                }
+                setWorking(false);
+            });
+        });
+    }
+
+    private void showManualInvite() {
+        LinearLayout fields = column(18);
+        EditText host = field("房主的局域网 IPv4", InputType.TYPE_CLASS_TEXT);
+        EditText port = field("房间基准端口", InputType.TYPE_CLASS_NUMBER);
+        port.setText(String.valueOf(DEFAULT_ROOM_PORT));
+        add(fields, host, 0);
+        add(fields, port, 6);
+        Spinner seat = choice(fields, "分配给你的座位", SEATS, 1);
+        EditText credential = field("座位凭据", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        add(fields, credential, 6);
+        EditText pem = field("粘贴房间公开 CA 证书（PEM）", InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        manualCertificate = pem;
+        pem.setSingleLine(false);
+        pem.setMaxLines(3);
+        add(fields, pem, 6);
+        Button select = button("选择房间公开 CA 文件", false);
+        select.setOnClickListener(view -> pick(PICK_CA));
+        add(fields, select, 6);
+        TextView error = label("", 14, FAIL, false);
+        add(fields, error, 4);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(fields);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("手动输入房间信息")
+                .setView(scroll).setPositiveButton("确认", null).setNegativeButton("取消", null).create();
+        dialog.setOnDismissListener(d -> manualCertificate = null);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            if (working) return;
+            int base;
+            try {
+                base = Integer.parseInt(port.getText().toString().trim());
+            } catch (NumberFormatException invalid) {
+                port.setError("请输入房间基准端口");
+                return;
+            }
+            String ip = host.getText().toString().trim();
+            String seatName = SEATS[seat.getSelectedItemPosition()];
+            String key = credential.getText().toString().trim();
+            String ca = pem.getText().toString().trim();
+            setWorking(true);
+            worker.execute(() -> {
+                JSONObject reply = request("manual_invite", ip, base, seatName, key, ca);
+                post(() -> {
+                    if (passed(reply)) {
+                        dialog.dismiss();
+                        applyImport(PICK_INVITE, reply);
+                    } else {
+                        show(error, message(reply), FAIL);
+                    }
+                    setWorking(false);
+                });
+            });
         });
     }
 
@@ -548,20 +913,52 @@ public final class GuestActivity extends Activity {
         });
     }
 
+    private void issueInviteCode() {
+        if (!hosting || !hostInviteReady || !codeAvailable || codePending || recovering || leaving || working) return;
+        long generation = roomViewGeneration;
+        codeRequested = codePending = true;
+        invitationCode = codeError = "";
+        notice = "";
+        updateButtons();
+        worker.execute(() -> {
+            JSONObject reply = request("issue_code");
+            post(() -> {
+                if (generation != roomViewGeneration || passed(reply)) return;
+                codePending = false;
+                notice = message(reply);
+                updateButtons();
+            });
+        });
+    }
+
+    private void copyInviteCode() {
+        if (invitationCode.isEmpty() || !codeAvailable || codePending) return;
+        ClipData clip = ClipData.newPlainText("房间邀请口令", invitationCode);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            PersistableBundle flags = new PersistableBundle();
+            flags.putBoolean("android.content.extra.IS_SENSITIVE", true);
+            clip.getDescription().setExtras(flags);
+        }
+        try {
+            getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+            notice = "已复制口令，请只发给队友。";
+        } catch (SecurityException error) {
+            notice = "无法复制，请直接告诉队友六位口令。";
+        }
+    }
+
     private void applyImport(int code, JSONObject result) {
         if (!passed(result)) {
-            show(lobbyNotice, message(result), FAIL);
+            show(code == PICK_ACCOUNT ? serverInfo : lobbyNotice, message(result), FAIL);
             return;
         }
-        if (!hostActive) resetRequired = false;
         if (code == PICK_ACCOUNT) {
             profileReady = true;
-            signedIn = false;
-            guestReconnect = false;
-            show(accountInfo, "账号服务已配置，请登录。", GOOD);
+            if (result.optBoolean("changed")) clearAccount();
         } else {
             invitationReady = true;
-            guestReconnect = false;
+            guestReconnect = result.optBoolean("guest_reconnect");
+            resetRequired = result.optBoolean("reset_required");
             show(inviteInfo, "房主 " + result.optString("host") + " · " + result.optString("seat") + " 车", GOOD);
         }
         show(lobbyNotice, "", MUTED);
@@ -587,14 +984,16 @@ public final class GuestActivity extends Activity {
             post(() -> {
                 signedIn = passed(reply);
                 if (signedIn) {
-                    show(accountInfo, "已登录 " + reply.optString("username"), GOOD);
+                    accountName = reply.optString("username");
+                    show(accountInfo, "已登录 " + accountName, GOOD);
+                    if (servers.length > 0) show(serverInfo, servers[0] + " · 可连接", GOOD);
                     debug("login=PASS");
                 } else {
-                    show(accountInfo, "账号服务已配置，请登录。", MUTED);
-                    show(lobbyNotice, message(reply), FAIL);
+                    show(accountInfo, message(reply), FAIL);
                     debug("login=FAIL");
                 }
                 setWorking(false);
+                if (signedIn && onlineHistoryPending && lobby.getVisibility() == View.VISIBLE) openRecords(true);
             });
         });
     }
@@ -643,12 +1042,23 @@ public final class GuestActivity extends Activity {
             post(() -> {
                 if (passed(result)) {
                     if (ownsRoom) hostedAddress = roomAddress;
+                    if ("join_code".equals(action)) {
+                        invitationReady = true;
+                        roomCode.setText("");
+                        show(inviteInfo, "已获取房间信息，可返回本局。", GOOD);
+                    }
                     roomLocalAddresses = local;
                     lanAvailable = true;
                     showDriving(ownsRoom, creating);
                     refreshLanAvailability();
                 } else {
                     updateHostState(state);
+                    if (result.optBoolean("login_expired")) {
+                        signedIn = false;
+                        show(accountInfo, message(result), FAIL);
+                    } else if ("join_code".equals(action)) {
+                        roomCode.setError(message(result));
+                    }
                     show(lobbyNotice, message(result), FAIL);
                 }
                 setWorking(false);
@@ -660,6 +1070,9 @@ public final class GuestActivity extends Activity {
         roomViewGeneration++;
         roomTracked = true;
         hosting = ownsRoom;
+        if (creating) codeRequested = false;
+        codePending = codeAvailable = false;
+        invitationCode = codeError = "";
         recovering = recoveryPending = recoveryReady = false;
         retryError = "";
         hostInviteReady = false;
@@ -671,9 +1084,8 @@ public final class GuestActivity extends Activity {
         movedLogged = false;
         settledLogged = false;
         notice = "";
-        map.setRoad(null);
-        map.setSnapshot(new JSONObject());
-        show(dashboard, creating ? "正在创建房间…" : "正在进入房间…", TEXT);
+        dropPane();
+        driveNotice.setVisibility(View.VISIBLE);
         show(driveNotice, creating ? "正在准备房间和邀请。" : "正在核对本局和驾驶连接，请稍候。", MUTED);
         lobby.setVisibility(View.GONE);
         driving.setVisibility(View.VISIBLE);
@@ -690,15 +1102,11 @@ public final class GuestActivity extends Activity {
         }
         long generation = roomViewGeneration;
         reading = true;
-        boolean active = mayDrive();
-        double steering = active ? (held(LEFT) ? 1 : 0) - (held(RIGHT) ? 1 : 0) : 0;
-        boolean brake = !active || held(BRAKE) || (held(FORWARD) && held(REVERSE));
-        boolean reverse = !brake && held(REVERSE);
-        double throttle = brake ? 0.0 : held(FORWARD) ? 1.0 : reverse ? 0.50 : 0.0;
-        int speedBand = (forwardSpeedIndex + 1) * 20;
+        SeatCommand sample = mayDrive() ? input : SeatCommand.BRAKE;
         boolean needsRoad = tracking && !roadShown;
         worker.execute(() -> {
-            if (tracking && lanAvailable) request("input", throttle, brake ? 1.0 : 0.0, steering, reverse, speedBand);
+            if (tracking && lanAvailable) request("input", sample.throttle, sample.brake,
+                    sample.steering, sample.reverse, sample.limit, sample.gear);
             JSONObject state = request("state");
             JSONObject road = needsRoad && state.optJSONObject("view") != null ? roadData() : null;
             post(() -> {
@@ -706,7 +1114,7 @@ public final class GuestActivity extends Activity {
                 if (generation == roomViewGeneration) {
                     if (tracking) {
                         if (road != null) {
-                            map.setRoad(road);
+                            installPane(state.optString("seat","A"), road);
                             roadShown = true;
                         }
                         renderState(state);
@@ -742,6 +1150,8 @@ public final class GuestActivity extends Activity {
         boolean wasRecovering = recovering;
         recovering = state.optBoolean("recovery_active");
         if (recovering) {
+            if (pane != null) pane.setState(state);
+            if (!wasRecovering && driveMenu != null) driveMenu.dismiss();
             clearTouches();
             joined = canDrive = leaving = false;
             notice = "";
@@ -759,6 +1169,7 @@ public final class GuestActivity extends Activity {
                 else detail = "房间已暂停，请恢复建房时的局域网地址。";
             }
             if (!signedIn) detail = "登录已过期，请返回大厅重新登录原账号。";
+            driveNotice.setVisibility(View.VISIBLE);
             show(driveNotice, detail, FAIL);
             updateButtons();
             return;
@@ -791,7 +1202,7 @@ public final class GuestActivity extends Activity {
             updateButtons();
             return;
         }
-        map.setSnapshot(state);
+        if (pane != null) pane.setState(state);
         String seat = state.optString("seat");
         JSONObject world = object(view, "state");
         JSONObject car = object(object(world, "vehicles"), seat);
@@ -801,6 +1212,7 @@ public final class GuestActivity extends Activity {
         JSONObject peer = object(controls, "A".equals(seat) ? "B" : "A");
         JSONObject result = world.optJSONObject("result");
         joined = "joined".equals(status);
+        if (hosting && receiving && codeAvailable && !codeRequested) issueInviteCode();
         boolean started = world.optDouble("elapsed_s", 0.0) > 0 || peer.optBoolean("receiving");
         boolean takingSeat = mine.optBoolean("left");
         String pauseReason = view.optString("pause_reason", "");
@@ -818,20 +1230,11 @@ public final class GuestActivity extends Activity {
             movedLogged = true;
             debug("drive=MOVED seat=" + ("A".equals(seat) ? "A" : "B"));
         }
-        double health = object(car, "impact").optDouble("health", 100.0);
-        boolean parked = car.optBoolean("parking_brake");
-        String trip = switch (world.optString("route")) {
-            case "short" -> "短途";
-            case "medium" -> "中途";
-            case "long" -> "长途";
-            default -> "运输";
-        };
-        String direction = truck.optBoolean("reversing") ? "倒车" : "前进";
-        show(dashboard, String.format(Locale.ROOT, "%s车 · %s   %.1f km/h   耐久 %.0f%%   %s",
-                seat, trip, speed * 3.6, health, parked ? "驻车" : direction), TEXT);
-        park.setText(parked ? "解除驻车" : "驻车");
         String current = state.optString("feedback");
-        if (!current.isEmpty()) notice = current;
+        if (!current.isEmpty()) {
+            notice = current;
+            noticeUntil = android.os.SystemClock.uptimeMillis() + 2400;
+        } else if (started && android.os.SystemClock.uptimeMillis() > noticeUntil) notice = "";
         String guidance;
         if (leaving) {
             guidance = "正在退出房间，等待房主确认。";
@@ -841,31 +1244,24 @@ public final class GuestActivity extends Activity {
             if (!settledLogged) {
                 settledLogged = true;
                 debug("room=SETTLED");
+                if (driveMenu != null) driveMenu.dismiss();
+                driveMenu = TripRecords.result(this, result, "局域网联机   ·   " + seat + " 车",
+                        state.optString("archive_warning", "请在我的联机记录中查看归档结果。"), this::exitRoom, null);
             }
-        } else if (paused) {
-            guidance = "host_network_unavailable".equals(pauseReason) ? "房主网络中断，房间已暂停。"
-                    : "双方驾驶通道中断，房间已暂停，等待驾驶员重连。";
-        } else if (mine.optBoolean("fault_latched")) {
-            guidance = "本车已保护停车，正在确认驾驶权限。";
         } else if (takingSeat) {
             guidance = "本车正在由 AI 停稳，等待交还驾驶权。";
-        } else if (!receiving) {
+        } else if (!receiving && !started && !paused) {
             guidance = "正在核对本车驾驶权限。";
-        } else if (!started) {
-            guidance = hosting ? "等待队友加入。可以导出邀请发给队友。" : "等待另一台设备就绪。";
-        } else if (car.optBoolean("cargo_serviced")) {
-            guidance = "本车装卸已完成，等待房间结算。";
+        } else if (!started && hosting && codeAvailable) {
+            guidance = "口令有效 10 分钟，刷新后旧口令失效。";
         } else {
-            String destination = "A".equals(seat) ? "工程站卸货" : "出发站装货";
-            guidance = parked ? "已驻车 · 可在装卸区操作，或解除驻车继续前往" + destination + "。"
-                    : "前往" + destination + "，到站后停稳并驻车。";
-        }
-        if (started && result == null && !leaving && !paused) {
-            if (peer.optBoolean("ai")) guidance += "  队友车辆由 AI 代驾。";
-            else if (peer.optBoolean("fault_latched")) guidance += "  队友已保护停车，等待队友复位。";
-            else if (!peer.optBoolean("connected")) guidance += "  队友连接已中断。";
+            guidance = "";
         }
         String archiveWarning = state.optString("archive_warning");
+        if (codeAvailable && !codeError.isEmpty()) {
+            guidance = codeError + " 可重试或导出房间邀请。";
+            notice = "";
+        }
         if (!archiveWarning.isEmpty() && !leaving) guidance += "  " + archiveWarning;
         show(driveNotice, notice.isEmpty() || result != null || leaving ? guidance : guidance + "  " + notice,
                 paused ? FAIL : result != null && result.optBoolean("succeeded") ? GOOD : MUTED);
@@ -899,7 +1295,7 @@ public final class GuestActivity extends Activity {
                 post(() -> {
                     if (passed(result)) {
                         updateHostState(state);
-                        showLobby(signedIn ? "房间信息已保留，可手动重连本局。" : "请重新登录原账号。", false);
+                        showLobby(signedIn ? "本局已保留。若要主动退席，请重连后从菜单确认离开。" : "请重新登录原账号。", false);
                     } else {
                         renderState(state);
                     }
@@ -937,6 +1333,7 @@ public final class GuestActivity extends Activity {
         leaving = false;
         canDrive = false;
         clearTouches();
+        dropPane();
         driving.setVisibility(View.GONE);
         lobby.setVisibility(View.VISIBLE);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -947,16 +1344,13 @@ public final class GuestActivity extends Activity {
     private void queuePoll() {
         handler.removeCallbacks(pollTask);
         if (resumed && !destroyed && (roomTracked || hostActive || guestReconnect)) {
-            handler.postDelayed(pollTask, roomTracked ? POLL_MS : HOST_LOBBY_POLL_MS);
+            handler.postDelayed(pollTask, roomTracked ? home.interval() : HOST_LOBBY_POLL_MS);
         }
     }
 
-    private boolean held(int control) {
-        return fingers[control] >= 0;
-    }
-
     private boolean mayDrive() {
-        return roomTracked && canDrive && lanAvailable && resumed && hasWindowFocus() && !leaving && !working;
+        return roomTracked && canDrive && lanAvailable && resumed && hasWindowFocus()
+                && !leaving && !working && (driveMenu == null || !driveMenu.isShowing());
     }
 
     private Set<String> localAddresses() {
@@ -992,14 +1386,17 @@ public final class GuestActivity extends Activity {
         updateButtons();
     }
 
-    private void releaseButton(int control) {
-        fingers[control] = -1;
-        touchButtons[control].setPressed(false);
+    private void clearTouches() {
+        if (pane != null) pane.releaseInputs();
+        input = SeatCommand.BRAKE;
     }
 
-    private void clearTouches() {
-        Arrays.fill(fingers, -1);
-        for (Button button : touchButtons) button.setPressed(false);
+    private void dropPane() {
+        if (driveMenu != null) driveMenu.dismiss();
+        driveMenu = null;
+        if (pane != null) roadSpace.removeView(pane);
+        pane = null;
+        input = SeatCommand.BRAKE;
     }
 
     private void suspendInput() {
@@ -1014,6 +1411,7 @@ public final class GuestActivity extends Activity {
     protected void onResume() {
         super.onResume();
         resumed = true;
+        if (offline != null) offline.background(false);
         refreshLanAvailability();
         queuePoll();
         updateButtons();
@@ -1022,6 +1420,7 @@ public final class GuestActivity extends Activity {
     @Override
     protected void onPause() {
         resumed = false;
+        if (offline != null) offline.background(true);
         handler.removeCallbacks(pollTask);
         suspendInput();
         super.onPause();
@@ -1030,21 +1429,24 @@ public final class GuestActivity extends Activity {
     @Override
     public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (touchButtons[0] == null || destroyed) return;
+        if (home == null || destroyed) return;
         if (focus) updateButtons();
         else suspendInput();
     }
 
     @Override
     public void onBackPressed() {
-        if (roomTracked) exitRoom();
-        else if (hostActive) confirmCloseHost();
-        else super.onBackPressed();
+        if (offline != null) offline.back();
+        else if (roomTracked) networkMenu();
+        else if (lobby.getVisibility() == View.VISIBLE || records != null) mainMenu();
+        else if (!home.back()) confirmExit();
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (offline != null) offline.close();
+        dropPane();
         if (stopLanObservation != null) stopLanObservation.run();
         handler.removeCallbacks(lanCheck);
         handler.removeCallbacks(pollTask);
@@ -1086,13 +1488,9 @@ public final class GuestActivity extends Activity {
 
     private PyObject session() {
         if (guest == null) {
-            synchronized (Python.class) {
-                if (!Python.isStarted()) {
-                    Python.start(new AndroidPlatform(getApplicationContext()));
-                }
-            }
+            ensurePython();
             guest = Python.getInstance().getModule("guest")
-                    .callAttr("GuestSession", getCacheDir().getAbsolutePath());
+                    .callAttr("GuestSession", getCacheDir().getAbsolutePath(), getFilesDir().getAbsolutePath());
         }
         return guest;
     }
@@ -1157,6 +1555,10 @@ public final class GuestActivity extends Activity {
         hostClosing = state.optBoolean("host_closing");
         hostReturnable = state.optBoolean("host_returnable");
         hostInviteReady = state.optBoolean("host_invite_ready");
+        codeAvailable = state.optBoolean("offer_code");
+        codePending = state.optBoolean("code_pending");
+        invitationCode = state.optString("invite_code");
+        codeError = state.optString("code_error");
         hostReconnect = state.optBoolean("host_reconnect");
         guestReconnect = state.optBoolean("guest_reconnect");
         guestReconnectReady = state.optBoolean("guest_reconnect_ready");
@@ -1164,15 +1566,28 @@ public final class GuestActivity extends Activity {
     }
 
     private void updateButtons() {
-        importAccount.setEnabled(!working);
-        importInvite.setEnabled(!working);
+        home.account(signedIn ? accountName : null);
+        lobbyTitle.setText(accountOnly ? "   联机账号" : signedIn ? "   局域网联机" : "   局域网登录");
+        hostCard.setVisibility(signedIn && !accountOnly ? View.VISIBLE : View.GONE);
+        joinCard.setVisibility(signedIn && !accountOnly && !hostActive ? View.VISIBLE : View.GONE);
+        boolean editable = !working && !hostActive && !roomTracked;
+        importAccount.setEnabled(editable);
+        switchServer.setEnabled(editable && servers.length > 1);
+        refreshServer.setEnabled(!working && !roomTracked && profileReady);
+        logout.setVisibility(signedIn ? View.VISIBLE : View.GONE);
+        logout.setEnabled(!working && !roomTracked);
+        loginForm.setVisibility(signedIn ? View.GONE : View.VISIBLE);
+        importInvite.setEnabled(editable && signedIn);
+        manualInvite.setEnabled(editable && signedIn);
+        roomCode.setEnabled(editable && signedIn);
+        joinByCode.setEnabled(editable && signedIn && lanAvailable);
         login.setEnabled(profileReady && !working);
         register.setEnabled(profileReady && !working);
         join.setText(guestReconnect ? "重连本局" : "加入房间");
         boolean canJoin = signedIn && invitationReady && !working && !hostActive && lanAvailable
                 && (!guestReconnect || guestReconnectReady);
         boolean needsGuestReset = guestReconnect && resetRequired;
-        join.setVisibility(needsGuestReset ? View.GONE : View.VISIBLE);
+        join.setVisibility(needsGuestReset || !invitationReady ? View.GONE : View.VISIBLE);
         join.setEnabled(canJoin && !needsGuestReset);
         resetGuest.setVisibility(needsGuestReset ? View.VISIBLE : View.GONE);
         resetGuest.setEnabled(canJoin && needsGuestReset);
@@ -1180,9 +1595,10 @@ public final class GuestActivity extends Activity {
         createRoom.setVisibility(hostActive ? View.GONE : View.VISIBLE);
         String status = hostClosing ? "正在关闭自建房间。"
                 : hostActive && !lanAvailable ? "房间已暂停，请恢复建房时使用的局域网地址。"
+                : hostActive && !hostInviteReady && !roomTracked ? "自建房间已保留，请用建房时的账号返回。"
                 : hostReconnect && hostReturnable ? "房间已保留，请手动重连本局。"
                 : hostActive ? "这台设备的房间还在运行。"
-                : "登录后选择路线和座位，建房后可导出邀请。";
+                : signedIn ? "选好路线和座位后，可复制口令或导出邀请。" : "登录后可创建或加入房间。";
         show(hostInfo, status, hostActive && !hostClosing ? GOOD : MUTED);
         boolean needsHostReset = hostReconnect && resetRequired;
         returnToHost.setVisibility(!needsHostReset && (hostReturnable || hostReconnect) ? View.VISIBLE : View.GONE);
@@ -1193,14 +1609,17 @@ public final class GuestActivity extends Activity {
         resetHost.setEnabled(canReturn && needsHostReset);
         closeHost.setVisibility(hostActive && !roomTracked ? View.VISIBLE : View.GONE);
         closeHost.setEnabled(!working && !hostClosing);
-        exportInvite.setVisibility(hosting ? View.VISIBLE : View.GONE);
+        inviteBar.setVisibility(hosting && !recovering && (codeAvailable || !canDrive && !settledLogged) ? View.VISIBLE : View.GONE);
+        boolean offer = hosting && codeAvailable && hostInviteReady;
+        copyCode.setVisibility(offer ? View.VISIBLE : View.GONE);
+        refreshCode.setVisibility(offer ? View.VISIBLE : View.GONE);
+        String caption = codePending ? "正在生成…" : invitationCode.isEmpty() ? "暂无口令" : invitationCode + " · 复制";
+        if (!caption.contentEquals(copyCode.getText())) copyCode.setText(caption);
+        boolean readyToIssue = offer && !codePending && !working && !leaving && lanAvailable;
+        copyCode.setEnabled(readyToIssue && !invitationCode.isEmpty());
+        refreshCode.setEnabled(readyToIssue);
         exportInvite.setEnabled(hostInviteReady && !leaving && !working && !recovering);
-        speedLimit.setEnabled(joined && !leaving && !working);
-        boolean enabled = mayDrive();
-        for (Button button : touchButtons) button.setEnabled(enabled);
-        park.setEnabled(enabled);
-        cargo.setEnabled(enabled);
-        driveControls.setVisibility(recovering ? View.GONE : View.VISIBLE);
+        if (pane != null) pane.setDrivingEnabled(mayDrive());
         recoveryBar.setVisibility(recovering ? View.VISIBLE : View.GONE);
         if (recovering) {
             String hint = !signedIn ? "登录已过期" : !lanAvailable ? "网络已断开" : recoveryPending ? "正在重连…"
@@ -1306,7 +1725,8 @@ public final class GuestActivity extends Activity {
         return view;
     }
 
-    private static void show(TextView view, String text, int color) {
+    private void show(TextView view, String text, int color) {
+        if (view == driveNotice) view.setVisibility(text.trim().isEmpty() ? View.GONE : View.VISIBLE);
         view.setText(text);
         view.setTextColor(color);
     }

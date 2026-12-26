@@ -235,6 +235,7 @@ class DeliveryLanRoom:
         self._host_fault = Event()
         self._lifecycle_lock = Lock()
         self._owner_name = config.login.username if config.login is not None else None
+        self._publisher: RoomArchivePublisher | None = None
         self._owner_session: tuple[str, bytes, float] | None = None
         self._return_ticket: tuple[str, float] | None = None
         self._thread = Thread(target=self._run, name="tianmen-lan-room", daemon=True)
@@ -257,6 +258,27 @@ class DeliveryLanRoom:
 
     def local_driver_left(self) -> None:
         self._detached.set()
+
+    def issue_invite_code(self) -> str:
+        publisher, ca = self._publisher, self.ca_file
+        if not self.can_resume or not self.lan_available or publisher is None or ca is None:
+            raise TianmenAccountError("请在联网且房间就绪后生成邀请口令。")
+        try:
+            pem = ca.read_text(encoding="ascii")
+        except (OSError, UnicodeError) as exc:
+            raise TianmenAccountError("无法读取房间公开 CA。") from exc
+        return publisher.issue_invite_code(self._config.host, self._config.base_port, pem)
+
+    def _redeem_invite(self, grant: str) -> str | None:
+        publisher = self._publisher
+        if not self.can_resume or not self.lan_available or publisher is None:
+            return None
+        try:
+            if publisher.redeem_invite(grant) and self.can_resume and self.lan_available:
+                return self._host.guest_credential
+        except TianmenAccountError:
+            pass
+        return None
 
     def _matches_owner(self, config: DeliveryLanConfig, login: TianmenLogin, address: str) -> bool:
         return (self.can_resume and self.lan_available and login.username == self._owner_name
@@ -375,6 +397,7 @@ class DeliveryLanRoom:
                 management_ports=(config.base_port, config.base_port + 1),
                 control_ports=(config.base_port + 2, config.base_port + 3), on_status=self._observe,
                 verify_account_ticket=verify_ticket if accounts is not None else None,
+                redeem_guest_invite=self._redeem_invite if archive is not None else None,
                 on_event=archive.enqueue if archive is not None else None,
                 host_network_available=lambda: self.lan_available, host_seat=config.seat,
                 on_host_fault=self._observe_host_fault,
@@ -386,6 +409,7 @@ class DeliveryLanRoom:
                         self._guest: seat_ticket_scope(self._guest, host.guest_credential),
                     })
                     opened = True
+                    self._publisher = archive
                 del login
                 self.ca_file = directory / "ca.pem"
                 self.ready.set()
@@ -403,6 +427,7 @@ class DeliveryLanRoom:
             self.login_expired = isinstance(error, TianmenLoginExpired)
             self.error = _room_error(error)
         finally:
+            self._publisher = None
             with self._lifecycle_lock:
                 self._owner_session = self._return_ticket = None
             if opened and archive is not None:

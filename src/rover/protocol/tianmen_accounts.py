@@ -58,7 +58,7 @@ class TianmenAccountProfile:
             raise TianmenAccountError("账号配置中的服务器端口无效。")
         certificate = self.ca_pem.strip() if isinstance(self.ca_pem, str) else ""
         if (
-            len(certificate) > 8192
+            len(certificate) > 8192 or not certificate.isascii()
             or not certificate.startswith("-----BEGIN CERTIFICATE-----")
             or not certificate.endswith("-----END CERTIFICATE-----")
             or certificate.count("-----") != 4

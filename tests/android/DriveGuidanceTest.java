@@ -1,0 +1,93 @@
+package org.rover.tianmen.preflight;
+
+/** Initial frames from the shared simulation, plus seat and priority boundaries. */
+public final class DriveGuidanceTest {
+    public static void main(String[] args) {
+        assert args.length == 42;
+        for (int i = 0; i < args.length; i += 7) {
+            DriveGuidance hud = new DriveGuidance(args[i]);
+            hud.bayStart = Double.parseDouble(args[i + 1]);
+            hud.bayEnd = Double.parseDouble(args[i + 2]);
+            hud.station = Double.parseDouble(args[i + 3]);
+            hud.parked = Boolean.parseBoolean(args[i + 4]);
+            hud.phase = args[i + 5];
+            hud.assigned = args[i + 6];
+            assert hud.text().equals("点解除驻车") && !hud.warning;
+            hud.parked = false;
+            assert hud.text().equals("点限速升档");
+            hud.limit = 40;
+            boolean up = args[i].equals("A");
+            String self = args[i], other = up ? "B" : "A";
+            hud.online = true;
+            hud.peerParked = true;
+            assert hud.partner().equals(other + " 车未入场");
+            hud.connected = true;
+            assert hud.partner().startsWith(other + " 车已驻车");
+            hud.connected = false;
+            hud.fault = true;
+            assert hud.partner().equals(other + " 车已断线") && hud.peerWarning;
+            hud.connected = true;
+            assert hud.partner().equals(other + " 车控制中断") && hud.peerWarning;
+            hud.left = true;
+            assert hud.partner().equals(other + " 车已退出");
+            hud.ai = true;
+            assert hud.partner().startsWith(other + " 车 AI 驾驶") && !hud.peerWarning;
+            hud.ai = hud.left = hud.fault = hud.peerParked = false;
+            assert hud.partner().contains("已停稳");
+            hud.peerSpeed = 1;
+            assert hud.partner().contains("行驶中");
+            hud.peerServiced = true;
+            assert hud.partner().equals(other + (up ? " 车已装货" : " 车已卸货"));
+            hud.peerServiced = false;
+            hud.offline = true;
+            assert hud.partner().equals("暂无数据") && hud.text().contains("断线");
+            hud.offline = false;
+            DriveGuidance rejoin = new DriveGuidance(self);
+            rejoin.online = true;
+            rejoin.started = true;
+            assert rejoin.partner().contains("已断线");
+            hud.assigned = other;
+            assert !hud.text().contains("停") && !hud.warning;
+            hud.station = up ? hud.bayStart - 45.1 : hud.bayEnd + 45.1;
+            assert hud.text().equals("会车湾 46 m") && !hud.warning;
+            hud.station = up ? hud.bayStart - 45 : hud.bayEnd + 45;
+            hud.assigned = "";
+            assert hud.text().startsWith("接近会车湾") && !hud.warning;
+            hud.assigned = other;
+            assert hud.text().contains("等 " + other) && hud.warning;
+            hud.assigned = self;
+            assert hud.text().contains("入湾") && hud.warning;
+            hud.paused = true;
+            assert hud.text().equals("运输已暂停");
+            hud.locked = true;
+            assert hud.text().equals("本车已保护停车");
+            hud.falling = other;
+            assert hud.text().equals(other + " 车正在坠落");
+            hud.falling = "";
+            hud.locked = hud.paused = false;
+            hud.phase = "passing";
+            assert hud.text().contains("等 " + other) && !hud.warning;
+            hud.assigned = other;
+            assert hud.text().contains("通过");
+            hud.phase = "ready_to_merge";
+            hud.assigned = self;
+            assert hud.partner().contains("已通过");
+            assert hud.text().contains("并线");
+            hud.parked = true;
+            assert hud.text().contains("解除驻车");
+            hud.ready = true;
+            assert hud.text().equals(up ? "请卸货" : "请装货");
+            hud.parked = false;
+            assert hud.text().equals("请驻车");
+            hud.speed = 1;
+            assert hud.text().contains("停稳");
+            hud.serviced = true;
+            assert hud.text().contains("已完成");
+            hud.finished = true;
+            hud.succeeded = false;
+            assert hud.text().equals("运输失败") && hud.warning;
+            hud.succeeded = true;
+            assert hud.text().equals("运输完成") && !hud.warning;
+        }
+    }
+}

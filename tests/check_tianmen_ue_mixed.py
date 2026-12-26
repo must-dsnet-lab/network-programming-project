@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from rover.core.tianmen_delivery import DELIVERY_ROUTES
 from rover.desktop.mountain_delivery_launch import DeliveryLaunchDialog
@@ -201,8 +201,22 @@ class MixedRoom(unittest.TestCase):
         host._start_connection(DeliveryLanConfig(_HOST, port, "A", None, token_urlsafe()),
                                DeliveryLanHost("short", "normal", self.temp / "room", key))
         self.wait("host invitation", lambda: host.invite is not None)
-        host.invite.accept()
-        guest._start_connection(DeliveryLanConfig(_HOST, port, "B", host.connection.ca_file, key))
+        if options.invite_code:
+            self.wait("invitation issued", host.invite.findChild(QPushButton, "copyCode").isEnabled)
+            code = host.invite.findChild(QLabel, "roomCode").text()
+            self.assertRegex(code, r"^[0-9]{6}$")
+            host.invite.accept()
+            form = guest.dialog
+            form.join_choice.click()
+            form.join_method.setCurrentIndex(form.join_method.findData("code"))
+            form.invite_code.setText(code)
+            form.confirm_button.click()
+            self.wait("guest accepted by code", lambda: guest.connection is not None)
+            self.assertEqual(guest.connection.config.base_port, port)
+            self.assertEqual(guest.connection.config.seat, "B")
+        else:
+            host.invite.accept()
+            guest._start_connection(DeliveryLanConfig(_HOST, port, "B", host.connection.ca_file, key))
         self.wait("both seats active", lambda: self.script.frame and not self.script.status and all(
             s.window and s.window.seat_confirmed and s.window.simulation.elapsed_s > 0 for s in (host, guest)
         ), timeout=105)
@@ -278,6 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("--game", type=Path)
     parser.add_argument("--output", type=Path, help="Where to keep UE logs and screenshots")
     parser.add_argument("--render", action="store_true", help="Render instead of NullRHI with --game")
+    parser.add_argument("--invite-code", action="store_true", help="Use the six-digit invitation through the lobby UI")
     parser.add_argument("--audio", action="store_true", help="Enable the UE mixer for verification during --render")
     options, remaining = parser.parse_known_args()
     if options.audio and not (options.game and options.render):

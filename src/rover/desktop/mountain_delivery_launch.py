@@ -12,12 +12,12 @@ from PySide6.QtWidgets import (
 from rover.core.mountain_traffic import TruckId
 from rover.desktop.appearance import desktop_font
 from rover.desktop.mountain_cargo import cargo_name
+from rover.desktop.tianmen_history_store import DIFFICULTIES as _DIFFICULTIES
 
 if TYPE_CHECKING:
     from rover.core.tianmen_delivery import DeliveryRoute
 
 
-_DIFFICULTIES = {"easy": "简单", "normal": "普通", "hard": "困难"}
 _STYLE = """
 QDialog { background: #142224; }
 QLabel { color: #e8eddf; }

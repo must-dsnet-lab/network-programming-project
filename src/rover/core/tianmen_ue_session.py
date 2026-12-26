@@ -1,6 +1,6 @@
 """Tianmen UE driver controls, read-only views and a local single-player simulation."""
 
-from math import atan, degrees, remainder, tau
+from math import atan, degrees, hypot, remainder, tau
 
 from rover.core.mountain_simulation import MAX_STEP_S, MountainDriveInput, TruckState
 from rover.core.mountain_traffic import BayPassingPhase, DeliveryResult, MountainTrafficSimulation, TrafficVehicle, TruckId
@@ -68,12 +68,13 @@ def _vehicle_state(sim: MountainTrafficSimulation, role: TruckId, steer: float) 
     vehicle = sim.vehicle(role)
     truck = vehicle.truck
     origin = sim.road.samples[0]
-    return {
+    pose = {
         "x_cm": (truck.x_m - origin.x_m) * 100,
         "y_cm": (origin.y_m - truck.y_m) * 100,
         "z_cm": (truck.z_m - origin.z_m) * 100,
         "yaw_deg": degrees(remainder(-truck.heading_rad, tau)),
         "pitch_deg": degrees(truck.pitch_rad),
+        "roll_deg": degrees(truck.roll_rad),  # Right side down is positive in both frames.
         "s_m": truck.s_m,
         "speed_mps": truck.speed_mps,
         "steer": steer,
@@ -85,6 +86,13 @@ def _vehicle_state(sim: MountainTrafficSimulation, role: TruckId, steer: float) 
         "serviced": vehicle.cargo_serviced,
         "in_zone": sim.in_destination(role),
     }
+    fall = vehicle.fall
+    if fall is not None:
+        pose["off_road"] = True
+        if not fall.landed and not fall.out_of_bounds:
+            # The speedometer can read zero as the chassis drops or slides.
+            pose["fall_speed_mps"] = hypot(*fall.horizontal_velocity, fall.downward_speed_mps)
+    return pose
 
 
 def ue_snapshot(sim: MountainTrafficSimulation, steering: dict[TruckId, float]) -> dict:

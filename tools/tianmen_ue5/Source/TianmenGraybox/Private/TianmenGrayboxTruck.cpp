@@ -230,7 +230,7 @@ void ATianmenGrayboxTruck::Tick(float DeltaSeconds)
             StepBudget -= TianmenDrive::FixedStepSeconds;
         }
     }
-    ApplyViewMouseInput(*Player, ViewportSize());
+    if (!DeliveryMenu()) { ApplyViewMouseInput(*Player, ViewportSize()); }
     UpdateCamera(DeltaSeconds, false);
     if (bCabView)
     {
@@ -370,7 +370,7 @@ void ATianmenGrayboxTruck::SetupPlayerInputComponent(UInputComponent* PlayerInpu
         PlayerInputComponent->BindKey(EKeys::E, IE_Pressed, this, &ThisClass::ServiceDelivery);
         PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ThisClass::ReconnectDelivery);
         PlayerInputComponent->BindKey(EKeys::Enter, IE_Pressed, this, &ThisClass::RecoverDelivery);
-        PlayerInputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &ThisClass::BeginLeaveDelivery);
+        // The controller routes Esc and menu input before gameplay bindings.
         return;
     }
     PlayerInputComponent->BindKey(EKeys::R, IE_Pressed, this, &ThisClass::ResetScenario);

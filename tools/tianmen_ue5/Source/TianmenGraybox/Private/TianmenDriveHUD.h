@@ -63,7 +63,7 @@ inline FRows Controls(EMode Mode, bool bChinese, bool bParked, const FTianmenDel
                 ? L(TEXT("到站驻车后装货"), TEXT("Load when parked at destination"))
                 : L(TEXT("到站驻车后卸货"), TEXT("Unload when parked at destination"))});
         }
-        Job.Items.Add({TEXT("Esc"), L(TEXT("返回大厅"), TEXT("Return to lobby"))});
+        Job.Items.Add({TEXT("Esc"), L(TEXT("打开菜单"), TEXT("Menu"))});
         Rows.Add(MoveTemp(Job));
     }
     else
