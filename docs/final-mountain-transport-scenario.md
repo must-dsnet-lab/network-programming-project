@@ -1,5 +1,7 @@
 # 盘山便道远程运输仿真 · 场景审阅稿
 
+**当前课程交付**　[Rover 0.4.2 正式版](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2) · [启动与源码构建](../START_HERE.md) · [实录与构建验证](verification.md#rover-042)。Windows UE 5.9 与 Android 0.4.2 使用六位口令进入同一房间。下文按开发阶段保留当时的流程与测试条件。
+
 完整地图以天门山上段约 4.4 km 的实景为原型，保留折返群、峡谷水系和广场。当前运输任务使用约 5.98 km 的比例货车场景，包含短途、中途和长途三种起点。 [天门山实景场景](#tianmen-reference-scene) · [期末规划](development-roadmap.md#final-remote-delivery-scenario)
 
 ## 1. 一轮运输怎么跑

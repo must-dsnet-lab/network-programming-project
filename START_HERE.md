@@ -2,7 +2,7 @@
 
 [Release and downloads](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2) · [Repository](https://github.com/must-dsnet-lab/network-programming-project) · [Source at v0.4.2](https://github.com/must-dsnet-lab/network-programming-project/tree/v0.4.2) · [Player guide](scripts/portable/START-HERE.txt)
 
-A takes cement uphill. B drives downhill empty, passes A and collects the next load. A single host decides who can control each vehicle and when each cargo operation counts. This release pairs the Windows UE 5.9.0 client and Android 0.4.2 (version code 15). The simulation and LAN messages match the filmed course run. The public scene uses a graybox truck. Locally licensed cab art, mirrors and instrument details may differ. The archived two-dimensional presentation shows an earlier development milestone.
+A takes cement uphill. B drives downhill empty, passes A and collects the next load. A single host decides who can control each vehicle and when each cargo operation counts. This release pairs the Windows UE 5.9.0 client and Android 0.4.2 (version code 15). The simulation and LAN messages match the filmed course run. The public scene uses a graybox truck. Locally licensed cab art, mirrors and instrument details may differ. The original classroom presentation documents the earlier shared-rover milestone.
 
 ## Play without compiling
 
@@ -17,6 +17,8 @@ If only a quick technical check is needed, use the automated drive below. The do
 
 ### 1. Python and the deterministic trip
 
+The program files in this branch match the [v0.4.2 release commit](https://github.com/must-dsnet-lab/network-programming-project/commit/b294c1f6dd2ba8ad77c27ff5f22fc566834bbf2b). The course ZIP adds a verification folder with redacted observations and a file manifest.
+
 Run PowerShell from the extracted directory containing `src` and `tests`. Choose a short path. Install Python 3.12 and OpenSSL 3 first. Put `openssl.exe` on PATH or set `ROVER_OPENSSL` to that executable's full path. The tested Windows interpreter was Python 3.12.10. Keep any Python environment and game output outside the source directory if comparing file hashes.
 
 ```powershell
@@ -29,7 +31,13 @@ $env:PYTHONPATH = Join-Path $PWD 'src'
 & $py -B -X utf8 -m examples.demo_mountain_prototype --check --delivery --role ab --route short --difficulty normal
 ```
 
-On the verified Windows build the first check completed a 134 m road in 46.36 s. The second command simulates both roles without networking. Look for two serviced cargo flags and a passed delivery. The reference run took 240.5 s of simulated time with a 57.4 s wait. The recorded players drove manually, so their times differ. To open the mountain application without the UE toolchain, run the following command and choose a single delivery. A local trip needs no account. The PySide6 edition can also join a LAN room.
+If it is present, run the following integrity check from the extracted source root.
+
+```powershell
+if (Test-Path .\verification\verify.py) { & $py -B -X utf8 .\verification\verify.py }
+```
+
+On the verified Windows build the first check completed a 134 m road in 46.36 s. The second command simulates both roles without networking. Look for two serviced cargo flags and a passed delivery. The reference run took 240.5 s of simulated time with a 57.4 s wait. The filmed run took 379.32 s with a 91.54 s wait. The recorded players drove manually, so their times differ. To open the mountain application without the UE toolchain, run the following command and choose a single delivery. A local trip needs no account. The PySide6 edition can also join a LAN room.
 
 ```powershell
 & $py -B -X utf8 -m examples.demo_mountain_prototype --delivery --edition pyside6
@@ -137,6 +145,8 @@ $checks = Join-Path $env:TEMP ('RoverChecks-' + [guid]::NewGuid().ToString('N'))
 & $py -B -X utf8 -m tests.check_tianmen_ue_mixed --game $env:ROVER_TIANMEN_UE_GAME --output "$checks\Mixed" --invite-code
 & $py -B -X utf8 -m tests.check_tianmen_ue_shared --game $env:ROVER_TIANMEN_UE_GAME --output "$checks\Shared" --invite-code
 ```
+
+[Recorded build and test results](docs/verification.md#rover-042) · [Published checksums](https://github.com/must-dsnet-lab/network-programming-project/releases/download/v0.4.2/SHA256SUMS.txt)
 
 ## Code map
 

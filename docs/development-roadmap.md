@@ -1,5 +1,7 @@
 # 后续开发路线与组内验收约定
 
+**当前课程交付**　[Rover 0.4.2 正式版](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2) · [启动与源码构建](../START_HERE.md) · [实录与构建验证](verification.md#rover-042)。Windows UE 5.9 与 Android 0.4.2 使用六位口令进入同一房间。下文按开发阶段保留当时的流程与测试条件。
+
 **高级回归基线** `74dbee0` · PR #26<br>
 **P7 对照基线** `846cded` · PR #34
 

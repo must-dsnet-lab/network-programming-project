@@ -1,4 +1,32 @@
-# 高级版验收补充
+# Rover · Verification
+
+<a id="rover-042"></a>
+
+## Rover 0.4.2 · 26 December 2026
+
+[Release](https://github.com/must-dsnet-lab/network-programming-project/releases/tag/v0.4.2) · [Program source](https://github.com/must-dsnet-lab/network-programming-project/commit/b294c1f6dd2ba8ad77c27ff5f22fc566834bbf2b) · [Commands](../START_HERE.md)
+
+| Check | Observation |
+| --- | --- |
+| Exported source | Windows x64, Python 3.12.10, PySide6 6.12.0, OpenSSL 3, UE 5.9.0 and Gradle 9.5.0. A fresh export built the Win64 client and the ARM64 guest. The staged game passed the level and collision check. |
+| Automated drive | A and B completed the short normal route in 240.5 s of simulated time and waited 57.4 s at the bay. |
+| Windows process and seats | 47 tests passed in 8.311 s. These overlap discovery. |
+| Full discovery | 1,298 tests in 431.081 s. No failures. One class skipped native OpenGL setup offscreen. All six methods passed on the Windows platform in 1.898 s. |
+| Local client pairs | Two mixed UE and PySide6 tests passed in 24.433 s. Four shared UE tests passed in 39.646 s. Both used the game extracted from the public ZIP. |
+| Portable build | Both menus and the bundled OpenSSL loaded with development paths removed. A local TLS probe, registration and sign-in with two separate test accounts succeeded. |
+| Android | The 0.4.2 APK uses version code 15 and arm64-v8a. Its release signature verified. All 115 Python modules in the packaged application matched the compiled sources. |
+| Physical demonstration | Windows UE 5.9 hosted A. Android 0.4.2 joined as B. B loaded before going offline. A unloaded, and the room finished at 379.32 s with 91.54 s spent waiting. Both result screens showed 379.3 s and 91.5 s. |
+
+The physical recording used an earlier installation with local cab art. The published runtime uses the clean graybox scene. Reinstalling the signed release and repeating the physical drive remain separate checks. No account profiles, private signing keys or raw session logs are included here.
+
+### Published file hashes
+
+```text
+2f1943acdd1e079a38daf84040dbfd701cc777bb0fdeb12ca33e648d921e9ff0  Rover-Android-arm64-0.4.2.apk
+3570592a6ccc52c046836b816b1342a018a0212b1224c449444d2cc6a4c820dc  Rover-Windows-x64-0.4.2.zip
+```
+
+## 高级版验收补充
 
 [README 实验与验收](../README.md#advanced-acceptance-status) · [组内待办与分工](development-roadmap.md)
 
